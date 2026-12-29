@@ -330,6 +330,15 @@ class Store:
             model_key(r["provider"], r["model"]): {"count": r["n"], "today": r["today"],
                                                    "last_at": r["last"]} for r in rows}}
 
+    def last_errors(self, limit=20):
+        """Most recent failed attempts (model, time, message), newest first."""
+        with self.tx() as db:
+            rows = db.execute("""SELECT model, ts, error FROM events
+                WHERE success=0 AND error IS NOT NULL ORDER BY id DESC LIMIT ?""",
+                              (limit,)).fetchall()
+        return [{"model": r["model"], "at": r["ts"], "error": (r["error"] or "")[:300]}
+                for r in rows]
+
     def ranking(self, models):
         now = self.clock()
         r = self.cfg["ranking"]
