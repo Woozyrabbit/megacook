@@ -1,5 +1,8 @@
 # megacook: free providers only. One existing account/key per provider.
 # API keys belong ONLY in ~/.config/megacook/env (chmod 600), never in this file.
+# The router hot-reloads this file when it changes (a valid change needs no
+# restart; an invalid change refuses requests until fixed).
+# Restart the autoscaler after editing: systemctl --user restart megacook-autoscaler
 # Restart both services after editing: systemctl --user restart megacook-router megacook-autoscaler
 #
 # To add another free OpenAI-compatible provider without code changes, declare its
