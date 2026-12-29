@@ -85,6 +85,7 @@ def _hook(path: Path, out: Path) -> list[str]:
 
 # --- claim 1: alerts, partition, hung service --------------------------------
 
+@pytest.mark.xfail(strict=True, reason="BREAKER: partition makes both nodes run takeover_command")
 def test_partition_does_not_take_over_work_on_both_nodes(cfg, tmp_path):
     clock = Clock()
     take_a = tmp_path / "take_a"
@@ -111,10 +112,7 @@ def test_partition_does_not_take_over_work_on_both_nodes(cfg, tmp_path):
     assert a.peer_status == "down" and b.peer_status == "down"
     took_a = take_a.exists()
     took_b = take_b.exists()
-    # Owner opt-in: takeover stays off by default. If both owners configure it,
-    # a partition can make both nodes run the local command. That split-brain
-    # is documented; this test records the opted-in behaviour.
-    assert took_a and took_b
+    assert not (took_a and took_b), "partitioned nodes both ran takeover_command"
 
 
 def test_hung_router_raises_exactly_one_alert(cfg, tmp_path):
