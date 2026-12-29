@@ -100,8 +100,15 @@ def inspect_event(event):
     return False, finished, True
 
 
+MAX_TOKENS = 2 ** 63 - 1
+
+
 def extract_usage(obj):
-    """Normalise a chat-completion `usage` block into integer token counts, or None."""
+    """Normalise a chat-completion `usage` block into integer token counts, or None.
+
+    Non-finite (NaN/Infinity), negative or out-of-int64 values are dropped, so a
+    malformed usage block can never fail an already-received completion.
+    """
     if not isinstance(obj, dict):
         return None
     u = obj.get("usage")
@@ -111,8 +118,13 @@ def extract_usage(obj):
     def num(v):
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             return None
-        v = int(v)
-        return v if v >= 0 else None
+        if isinstance(v, float):
+            if not math.isfinite(v):
+                return None
+            v = int(v)
+        if v < 0 or v > MAX_TOKENS:
+            return None
+        return v
 
     prompt = num(u.get("prompt_tokens"))
     completion = num(u.get("completion_tokens"))
@@ -120,7 +132,7 @@ def extract_usage(obj):
     if prompt is None and completion is None and total is None:
         return None
     if total is None:
-        total = (prompt or 0) + (completion or 0)
+        total = min(MAX_TOKENS, (prompt or 0) + (completion or 0))
     cdetails = u.get("completion_tokens_details")
     pdetails = u.get("prompt_tokens_details")
     reasoning = num(cdetails.get("reasoning_tokens")) if isinstance(cdetails, dict) else None
@@ -133,22 +145,32 @@ def extract_usage(obj):
             "reasoning_tokens": reasoning, "cached_tokens": cached}
 
 
+def safe_usage(obj):
+    """Best-effort extract_usage for the response path: never raises."""
+    try:
+        return extract_usage(obj)
+    except Exception:  # noqa: BLE001 - usage must never fail a delivered completion
+        log.debug("usage extraction failed", exc_info=True)
+        return None
+
+
 def event_usage(event):
-    """Usage from one SSE event (final stream chunk), or None."""
+    """Usage from one SSE event (final stream chunk), or None. Never raises."""
     if b'"usage"' not in event:
         return None
-    data = []
-    for line in event.decode("utf-8").splitlines():
-        if line.startswith("data:"):
-            data.append(line[5:].lstrip())
-    if not data:
-        return None
-    text = chr(10).join(data)
-    if text.strip() == "[DONE]":
-        return None
     try:
+        data = []
+        for line in event.decode("utf-8").splitlines():
+            if line.startswith("data:"):
+                data.append(line[5:].lstrip())
+        if not data:
+            return None
+        text = chr(10).join(data)
+        if text.strip() == "[DONE]":
+            return None
         return extract_usage(json.loads(text))
-    except ValueError:
+    except Exception:  # noqa: BLE001 - usage must never abort the stream
+        log.debug("stream usage extraction failed", exc_info=True)
         return None
 
 
@@ -362,7 +384,7 @@ class Router:
                     raise_embedded(obj)
                     if not isinstance(obj.get("choices"), list) or not obj["choices"]:
                         raise UpstreamError(502, message="upstream response has no choices")
-                    finish(True, None, usage=extract_usage(obj))
+                    finish(True, None, usage=safe_usage(obj))
                     resp.close()
                     return model_key(provider, mid), obj
 

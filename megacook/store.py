@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import logging
 import os
 import sqlite3
 import time
@@ -9,6 +10,8 @@ from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+log = logging.getLogger("megacook")
 
 MARKER = "quota.initialized"
 
@@ -230,14 +233,17 @@ class Store:
             db.execute("""DELETE FROM events WHERE model=? AND id NOT IN
                 (SELECT id FROM events WHERE model=? ORDER BY id DESC LIMIT 200)""", (key, key))
             if usage is not None:
-                db.execute("""INSERT INTO usage(model,ts,success,prompt_tokens,completion_tokens,
-                    total_tokens,reasoning_tokens,cached_tokens) VALUES(?,?,?,?,?,?,?,?)""",
-                           (key, self.clock(), int(success),
-                            usage.get("prompt_tokens"), usage.get("completion_tokens"),
-                            usage.get("total_tokens"), usage.get("reasoning_tokens"),
-                            usage.get("cached_tokens")))
-                # Keep the table bounded; aggregates cover the retained window.
-                db.execute("DELETE FROM usage WHERE id <= (SELECT MAX(id) FROM usage) - 50000")
+                try:
+                    db.execute("""INSERT INTO usage(model,ts,success,prompt_tokens,completion_tokens,
+                        total_tokens,reasoning_tokens,cached_tokens) VALUES(?,?,?,?,?,?,?,?)""",
+                               (key, self.clock(), int(success),
+                                usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                                usage.get("total_tokens"), usage.get("reasoning_tokens"),
+                                usage.get("cached_tokens")))
+                    # Keep the table bounded; aggregates cover the retained window.
+                    db.execute("DELETE FROM usage WHERE id <= (SELECT MAX(id) FROM usage) - 50000")
+                except Exception:  # noqa: BLE001 - usage is best-effort, never fails a completion
+                    log.warning("usage row not recorded", exc_info=True)
             if success:
                 # A concurrent success must not clear an active cooldown imposed by another request.
                 db.execute("DELETE FROM cooldowns WHERE provider IN (?,?) AND until<=?",

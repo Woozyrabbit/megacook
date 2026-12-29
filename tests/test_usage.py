@@ -94,3 +94,51 @@ def test_extract_usage_normalises_counts():
     # An empty OpenAI usage block (3.1 style: all zeros) is still a valid usage row.
     zero = extract_usage({"usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
     assert zero["total_tokens"] == 0
+
+
+def test_extract_usage_drops_non_finite_negative_and_oversized_counts():
+    from megacook.router import MAX_TOKENS, event_usage
+    for bad in (float("nan"), float("inf"), float("-inf"), 1e30, 10 ** 30, -1, True):
+        assert extract_usage({"usage": {"prompt_tokens": bad, "completion_tokens": float("inf"),
+                                        "total_tokens": 1e30}}) is None
+    # a bad total falls back to the valid sum, clamped to int64
+    u = extract_usage({"usage": {"prompt_tokens": 5, "completion_tokens": 7,
+                                 "total_tokens": float("inf")}})
+    assert u["total_tokens"] == 12 and u["prompt_tokens"] == 5
+    capped = extract_usage({"usage": {"prompt_tokens": MAX_TOKENS, "completion_tokens": 5}})
+    assert capped["total_tokens"] == MAX_TOKENS
+    # event_usage never raises on malformed/NaN SSE data
+    assert event_usage(b"data: {\"usage\": {\"prompt_tokens\": NaN}}\n\n") is None
+    assert event_usage(b"data: {\"usage\": {\"prompt_tokens\": 1e400}}\n\n") is None
+    assert event_usage(b"data: {\"usage\": {\"prompt_tokens\": \"nan\"}}\n\n") is None
+
+
+def test_non_streaming_bad_usage_never_fails_the_completion(cfg, router, upstream):
+    usage = {"prompt_tokens": float("inf"), "completion_tokens": float("nan"),
+             "total_tokens": 1e30}
+    upstream.responses["openrouter"] = [{"body": completion(usage)}]
+    selected, obj = router.complete(request("openrouter/" + OR))
+    assert selected == "openrouter/" + OR
+    assert obj["choices"][0]["message"]["content"] == "hello"   # the completion is delivered
+    summary = router.stats()["usage"]
+    assert summary["requests"] == 0                              # no bad usage row recorded
+    assert not router.stats().get("cooldowns")                   # provider not cooled
+
+
+def test_streaming_bad_usage_never_aborts_the_stream(cfg, router, upstream):
+    bad = {"prompt_tokens": float("inf"), "completion_tokens": float("nan"),
+           "total_tokens": 1e30}
+    events = [
+        {"id": "fake", "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}]},
+        {"id": "fake", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"id": "fake", "choices": [], "usage": bad},
+        "[DONE]",
+    ]
+    upstream.responses["openrouter"] = [{"events": events}]
+    _, stream = router.complete(request("openrouter/" + OR, stream=True,
+                                        stream_options={"include_usage": True}))
+    chunks = list(stream)
+    assert chunks and b"[DONE]" in b"".join(chunks)               # stream ran to the end
+    summary = router.stats()["usage"]
+    assert summary["requests"] == 0 and summary["successful"] == 0
+    assert router.stats()["models"][0]["requests"] == 1           # completion still a success
