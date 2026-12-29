@@ -150,6 +150,15 @@ def main(argv=None):
     oc_submit.add_argument("--workdir")
     oc_submit.add_argument("--out")
     osub.add_parser("status", help="show the opencode worker pool state")
+    crew = sub.add_parser("crew", help="free-agent specialist crew (13 roles, free models only)")
+    csub = crew.add_subparsers(dest="crew_cmd", required=True)
+    crun = csub.add_parser("run", help="Helm plans, Forge builds, Wraith/Breaker/Receipt check")
+    crun.add_argument("goal")
+    crun.add_argument("--out-dir", help="base directory for run artifacts")
+    crun.add_argument("--coord-dir", help="zc board directory (default: bigz-zc if available)")
+    crun.add_argument("--router-url", default="http://127.0.0.1:8787")
+    crun.add_argument("--timeout", type=float, default=120.0)
+    csub.add_parser("roles", help="list the crew roles and their free model routes")
     # Accept --config before or after the subcommand.
     args_in = list(sys.argv[1:] if argv is None else argv)
     for i, value in enumerate(list(args_in)):
@@ -225,6 +234,19 @@ def main(argv=None):
             report = verify(cfg)
             print(json.dumps(report, indent=2))
             return 0 if report.get("ok") else 1
+        if args.command == "crew":
+            from .crew import CrewError, RouterClient, describe_roles, run_crew
+            if args.crew_cmd == "roles":
+                print(describe_roles(cfg))
+                return 0
+            try:
+                result = run_crew(args.goal, RouterClient(args.router_url, timeout=args.timeout),
+                                  cfg=cfg, out_root=args.out_dir, coord_dir=args.coord_dir)
+            except CrewError as e:
+                print(f"megacook crew: {e}", file=sys.stderr)
+                return 2
+            print(f"crew {result['status']}: {result['out_dir']}/crew-report.md")
+            return 0 if result["status"] == "complete" else 1
         from .router import Router
         from .store import Store
         store = Store(cfg)
