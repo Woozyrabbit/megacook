@@ -5,7 +5,7 @@ from megacook.router import RequestError, Router
 from megacook.store import Store, month_window
 
 
-COHERE = "cohere/north-mini-code-1.0"
+COHERE = "cohere/command-a-03-2025"
 ZAI = "zai/glm-4.7-flash"
 
 
@@ -22,6 +22,7 @@ def test_new_adapters_are_disabled_by_default(cfg, router):
     assert cfg["providers"]["cohere"]["enabled"] is False
     assert cfg["providers"]["zai"]["enabled"] is False
     ids = [m for p, m in router.models()]
+    assert "command-a-03-2025" not in ids
     assert "north-mini-code-1.0" not in ids
     assert "glm-4.7-flash" not in ids
     assert "sambanova" not in cfg["providers"]
@@ -32,7 +33,7 @@ def test_paid_or_unlisted_free_ids_are_refused(cfg):
     with pytest.raises(ConfigError, match="allowlisted free model"):
         validate(cfg)
     cfg["providers"]["zai"]["models"][0]["id"] = "glm-4.7-flash"
-    cfg["providers"]["cohere"]["models"][0]["id"] = "command-r7b-12-2024"
+    cfg["providers"]["cohere"]["models"][0]["id"] = "command-r-08-2024"
     with pytest.raises(ConfigError, match="allowlisted free model"):
         validate(cfg)
 
@@ -57,8 +58,9 @@ def test_cohere_monthly_cap_across_two_agents(cfg, store, clock, upstream, env):
     cfg["providers"]["cohere"]["monthly"] = 3
     cfg["providers"]["cohere"]["daily"] = 500
     cfg["providers"]["cohere"]["rpm"] = 10
-    cfg["providers"]["cohere"]["models"][0]["rpm"] = 10
-    cfg["providers"]["cohere"]["models"][0]["daily"] = 500
+    for model in cfg["providers"]["cohere"]["models"]:
+        model["rpm"] = 10
+        model["daily"] = 500
     cfg = validate(cfg)
     store = Store(cfg, clock)
     a = Router(cfg, store, transport=upstream.transport, env=env, rand=lambda: 0.5)
@@ -167,16 +169,16 @@ def test_cohere_falls_back_on_model_not_found(cfg, router, store, upstream):
         {"status": 404, "body": {"error": {"message": "model not found", "code": "not_found"}}},
     ]
     selected, _ = router.complete(request(COHERE, content="fallback-404"), headers=headers)
-    assert selected == "cohere/command-a-03-2025"
+    assert selected == "cohere/command-r7b-12-2024"
     assert [c["body"]["model"] for c in upstream.calls] == [
-        "north-mini-code-1.0", "command-a-03-2025"]
+        "command-a-03-2025", "command-r7b-12-2024"]
     assert store.quota_snapshot()["cohere"]["buckets"]["monthly:cohere"]["daily_used"] == 2
-    assert store.get_state("unavailable_model:cohere/north-mini-code-1.0")
+    assert store.get_state("unavailable_model:cohere/command-a-03-2025")
 
     upstream.calls.clear()
     selected, _ = router.complete(request(COHERE, content="fallback-skip"), headers=headers)
-    assert selected == "cohere/command-a-03-2025"
-    assert [c["body"]["model"] for c in upstream.calls] == ["command-a-03-2025"]
+    assert selected == "cohere/command-r7b-12-2024"
+    assert [c["body"]["model"] for c in upstream.calls] == ["command-r7b-12-2024"]
 
 
 def test_cohere_fallback_counts_against_monthly_cap(cfg, store, clock, upstream, env):
@@ -191,7 +193,7 @@ def test_cohere_fallback_counts_against_monthly_cap(cfg, store, clock, upstream,
     with pytest.raises(RequestError):
         router.complete(request(COHERE, content="cap-fallback"),
                         headers={"X-Megacook-Task": "review"})
-    assert [c["body"]["model"] for c in upstream.calls] == ["north-mini-code-1.0"]
+    assert [c["body"]["model"] for c in upstream.calls] == ["command-a-03-2025"]
     assert store.quota_snapshot()["cohere"]["buckets"]["monthly:cohere"]["daily_used"] == 1
 
 
@@ -203,7 +205,13 @@ def test_cohere_unrelated_400_does_not_fallback(cfg, router, upstream):
     with pytest.raises(RequestError):
         router.complete(request(COHERE, content="no-fallback"),
                         headers={"X-Megacook-Task": "second_opinion"})
-    assert [c["body"]["model"] for c in upstream.calls] == ["north-mini-code-1.0"]
+    assert [c["body"]["model"] for c in upstream.calls] == ["command-a-03-2025"]
+
+
+def test_default_cohere_order_excludes_north(cfg):
+    ids = [m["id"] for m in cfg["providers"]["cohere"]["models"]]
+    assert ids == ["command-a-03-2025", "command-r7b-12-2024"]
+    assert "north-mini-code-1.0" not in ids
 
 
 def test_smart_routing_prefers_class_model(cfg, router, upstream):
