@@ -1,13 +1,22 @@
 import copy
 import json
+import os
 import threading
+import tomllib
 import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from megacook.config import DEFAULT_TEMPLATE, load
+from megacook.config import DEFAULT_TEMPLATE, validate
+
+
+def lock_config(path):
+    path = str(path)
+    os.chmod(path, 0o444)
+    os.chmod(os.path.dirname(path) or ".", 0o555)
+    return path
 from megacook.router import Router, http_transport
 from megacook.store import Store
 
@@ -115,11 +124,13 @@ def no_external_network(monkeypatch):
 
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
-    c = copy.deepcopy(load(DEFAULT_TEMPLATE))
+    with DEFAULT_TEMPLATE.open("rb") as fh:
+        c = validate(tomllib.load(fh))
     c["server"]["state_dir"] = str(tmp_path / "state")
     c["autoscaler"]["pacing_minutes"] = 0
     # Existing quota and failover tests repeat identical bodies; cache tests re-enable this.
     c.setdefault("cache", {})["enabled"] = False
+    c.setdefault("security", {})["kill_switch_path"] = str(tmp_path / "kill-switch")
     return c
 
 

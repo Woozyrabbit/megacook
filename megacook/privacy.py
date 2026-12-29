@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from .sendguard import kill_switch_active
@@ -78,6 +79,9 @@ def content_private(body, cfg) -> bool:
     for marker in sec.get("private_markers") or []:
         if isinstance(marker, str) and marker and marker.lower() in lowered:
             return True
+    for pattern in sec.get("private_patterns") or []:
+        if isinstance(pattern, str) and pattern and re.search(pattern, blob, re.I):
+            return True
     return False
 
 
@@ -125,9 +129,20 @@ def redact_text(text: str, terms: list[str]) -> str:
     return out
 
 
-def redact_messages(messages, terms):
-    if not terms or not isinstance(messages, list):
+def redact_patterns(text: str, patterns) -> str:
+    if not isinstance(text, str):
+        return text
+    out = text
+    for pattern in patterns or []:
+        if isinstance(pattern, str) and pattern:
+            out = re.sub(pattern, "[REDACTED]", out, flags=re.I)
+    return out
+
+
+def redact_messages(messages, terms, patterns=None):
+    if (not terms and not patterns) or not isinstance(messages, list):
         return messages
+    terms = terms or []
     out = []
     for msg in messages:
         if not isinstance(msg, dict):
@@ -136,17 +151,17 @@ def redact_messages(messages, terms):
         item = dict(msg)
         content = item.get("content")
         if isinstance(content, str):
-            item["content"] = redact_text(content, terms)
+            item["content"] = redact_patterns(redact_text(content, terms), patterns)
         elif isinstance(content, list):
             parts = []
             for part in content:
                 if isinstance(part, dict):
                     p = dict(part)
                     if isinstance(p.get("text"), str):
-                        p["text"] = redact_text(p["text"], terms)
+                        p["text"] = redact_patterns(redact_text(p["text"], terms), patterns)
                     parts.append(p)
                 elif isinstance(part, str):
-                    parts.append(redact_text(part, terms))
+                    parts.append(redact_patterns(redact_text(part, terms), patterns))
                 else:
                     parts.append(part)
             item["content"] = parts

@@ -512,7 +512,8 @@ class Router:
             raise RequestError(403, "no free model is allowed for this task class", "task_class_refused")
         terms = load_denylist(self.cfg)
         if terms:
-            work["messages"] = redact_messages(work["messages"], terms)
+            work["messages"] = redact_messages(
+                work["messages"], terms, (self.cfg.get("security") or {}).get("private_patterns"))
         if trust == "private":
             allowed = set(self.cfg.get("security", {}).get("private_providers") or [])
             candidates = [(p, m) for p, m in candidates if p in allowed]
