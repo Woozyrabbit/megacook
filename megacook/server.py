@@ -81,6 +81,11 @@ def make_server(router, port=None):
             self.send_header("Cache-Control", "no-store")
             if selected:
                 self.send_header("X-Megacook-Model", selected)
+            flags = getattr(router, "last_flags", {}) or {}
+            if flags.get("send_tools"):
+                self.send_header("X-Megacook-Send-Tool", "flagged")
+            if flags.get("trust"):
+                self.send_header("X-Megacook-Trust", flags["trust"])
             self.end_headers()
             self.wfile.write(data)
 
@@ -143,8 +148,8 @@ def make_server(router, port=None):
                     body = json.loads(self.rfile.read(length))
                 except (ValueError, UnicodeDecodeError):
                     raise RequestError(400, "invalid JSON") from None
-                selected, result = router.complete(body)
-                if not isinstance(result, Stream):
+                selected, result = router.complete(body, self.headers)
+                if isinstance(result, dict):
                     self.send_json(200, result, selected)
                     return
                 stream = result
@@ -152,6 +157,9 @@ def make_server(router, port=None):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Megacook-Model", selected)
+                flags = getattr(router, "last_flags", {}) or {}
+                if flags.get("trust"):
+                    self.send_header("X-Megacook-Trust", flags["trust"])
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.close_connection = True
@@ -168,7 +176,14 @@ def make_server(router, port=None):
                 finally:
                     iterator.close()
             except RequestError as e:
-                if not started:
+                if started:
+                    try:
+                        payload = {"error": {"message": str(e), "type": "megacook_error", "code": e.code}}
+                        self.wfile.write(b"data: " + json.dumps(payload).encode() + bytes([10, 10]))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                else:
                     self.error(e)
             except (BrokenPipeError, ConnectionResetError):
                 pass
