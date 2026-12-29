@@ -147,6 +147,22 @@ def validate(cfg: dict) -> dict:
         _int(lim, "max_identical_requests_per_task", 1, 1000)
         cfg["limits"] = lim
 
+        tr = cfg.get("tool_results")
+        if tr is None:
+            tr = {}
+        if not isinstance(tr, dict):
+            raise ConfigError("tool_results must be a table")
+        tr.setdefault("enabled", False)
+        tr.setdefault("compact_over_chars", 4000)
+        tr.setdefault("keep_fields", [])
+        if not isinstance(tr["enabled"], bool):
+            raise ConfigError("tool_results.enabled must be boolean")
+        _int(tr, "compact_over_chars", 1, 10_000_000)
+        kf = tr["keep_fields"]
+        if not isinstance(kf, list) or any(not isinstance(x, str) or not x for x in kf):
+            raise ConfigError("tool_results.keep_fields must be a list of field names")
+        cfg["tool_results"] = tr
+
         providers = cfg["providers"]
         if not isinstance(providers, dict):
             raise ConfigError("providers must be a table")
