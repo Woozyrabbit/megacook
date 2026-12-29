@@ -23,6 +23,7 @@ from .sendtools import (
     assemble_tool_calls, check_send_call, enforce_completion, event_has_tool_calls,
     is_send_tool, parse_sse_obj, refusal_events, request_has_send_tools,
 )
+from .config import provider_allowed
 from .store import model_key
 from .untrusted import wrap_tool_messages
 
@@ -476,6 +477,8 @@ class Router:
         for name, p in self.cfg["providers"].items():
             if not p.get("enabled", True):
                 continue
+            if not provider_allowed(name):
+                continue  # hard free allowlist — never list or route anything else
             for m in p.get("models", []):
                 if m.get("enabled", True):
                     check_free(name, m)
