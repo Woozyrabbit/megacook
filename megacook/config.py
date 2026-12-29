@@ -67,6 +67,17 @@ def validate(cfg: dict) -> dict:
         if r["latency_penalty"] >= 1:
             raise ConfigError("latency_penalty must be < 1")
 
+        lim = cfg.get("limits")
+        if lim is None:
+            lim = {}
+        if not isinstance(lim, dict):
+            raise ConfigError("limits must be a table")
+        lim.setdefault("max_attempts_per_task", 6)
+        lim.setdefault("max_identical_requests_per_task", 3)
+        _int(lim, "max_attempts_per_task", 1, 1000)
+        _int(lim, "max_identical_requests_per_task", 1, 1000)
+        cfg["limits"] = lim
+
         providers = cfg["providers"]
         if not isinstance(providers, dict):
             raise ConfigError("providers must be a table")
