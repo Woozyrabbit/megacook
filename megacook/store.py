@@ -95,8 +95,16 @@ class Store:
             db.execute("""CREATE TABLE IF NOT EXISTS usage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL, ts REAL NOT NULL,
                 success INTEGER NOT NULL, prompt_tokens INTEGER, completion_tokens INTEGER,
-                total_tokens INTEGER, reasoning_tokens INTEGER, cached_tokens INTEGER)""")
+                total_tokens INTEGER, reasoning_tokens INTEGER, cached_tokens INTEGER,
+                task_id TEXT, role TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS usage_model ON usage(model, id)")
+            columns = {r[1] for r in db.execute("PRAGMA table_info(usage)")}
+            for name in ("task_id", "role"):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE usage ADD COLUMN {name} TEXT")
+            db.execute("""CREATE TABLE IF NOT EXISTS tasks (
+                task_id TEXT PRIMARY KEY, ts REAL NOT NULL, success INTEGER NOT NULL, role TEXT)
+                """)
             db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         if not initialised:
             self._write_marker(marker)
@@ -222,20 +230,22 @@ class Store:
                 (target, until, failures))
         return until - now
 
-    def record(self, provider, mid, success, latency, error=None, usage=None):
+    def record(self, provider, mid, success, latency, error=None, usage=None,
+               task_id=None, role=None):
         key = model_key(provider, mid)
         with self.tx() as db:
             db.execute("INSERT INTO events(model,ts,success,latency,error) VALUES(?,?,?,?,?)",
                        (key, self.clock(), int(success), max(0.0, latency), error))
             db.execute("""DELETE FROM events WHERE model=? AND id NOT IN
                 (SELECT id FROM events WHERE model=? ORDER BY id DESC LIMIT 200)""", (key, key))
-            if usage is not None:
+            if usage is not None or task_id is not None:
                 db.execute("""INSERT INTO usage(model,ts,success,prompt_tokens,completion_tokens,
-                    total_tokens,reasoning_tokens,cached_tokens) VALUES(?,?,?,?,?,?,?,?)""",
+                    total_tokens,reasoning_tokens,cached_tokens,task_id,role)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)""",
                            (key, self.clock(), int(success),
-                            usage.get("prompt_tokens"), usage.get("completion_tokens"),
-                            usage.get("total_tokens"), usage.get("reasoning_tokens"),
-                            usage.get("cached_tokens")))
+                            (usage or {}).get("prompt_tokens"), (usage or {}).get("completion_tokens"),
+                            (usage or {}).get("total_tokens"), (usage or {}).get("reasoning_tokens"),
+                            (usage or {}).get("cached_tokens"), task_id, role))
                 # Keep the table bounded; aggregates cover the retained window.
                 db.execute("DELETE FROM usage WHERE id <= (SELECT MAX(id) FROM usage) - 50000")
             if success:
@@ -331,6 +341,59 @@ class Store:
             out[f] = int(row[f])
         out["tokens_per_success"] = (round(out["total_tokens"] / out["successful"], 1)
                                      if out["successful"] else None)
+        return out
+
+    def record_task(self, task_id, success, role=None):
+        """Record a client-reported task outcome (POST /v1/megacook/task)."""
+        with self.tx() as db:
+            db.execute("""INSERT INTO tasks(task_id,ts,success,role) VALUES(?,?,?,?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    ts=excluded.ts, success=excluded.success,
+                    role=COALESCE(excluded.role, tasks.role)""",
+                       (task_id, self.clock(), int(success), role))
+
+    def task_summary(self):
+        """Success and cost per reported task, overall and by role.
+
+        Requests count every upstream attempt carrying a task id (including
+        failed attempts); retries = requests / successful tasks - 1.
+        """
+        fields = ("prompt_tokens", "completion_tokens", "total_tokens")
+        sums = ", ".join(f"COALESCE(SUM(u.{f}),0) AS {f}" for f in fields)
+
+        def merge(tasks, successful, row):
+            out = {"tasks": int(tasks), "successful": int(successful),
+                   "requests": int(row["requests"]) if row else 0}
+            for f in fields:
+                out[f] = int(row[f]) if row else 0
+            if out["successful"]:
+                out["requests_per_successful_task"] = round(out["requests"] / out["successful"], 2)
+                out["retries_per_successful_task"] = round(
+                    max(0.0, out["requests"] / out["successful"] - 1), 2)
+            else:
+                out["requests_per_successful_task"] = None
+                out["retries_per_successful_task"] = None
+            return out
+
+        with self.tx() as db:
+            total_t = db.execute(
+                "SELECT COUNT(*) AS tasks, COALESCE(SUM(success),0) AS successful FROM tasks"
+            ).fetchone()
+            total_u = db.execute(
+                "SELECT COUNT(*) AS requests, " + sums + " FROM usage u WHERE u.task_id IS NOT NULL"
+            ).fetchone()
+            merged = {}
+            for r in db.execute(
+                    "SELECT COALESCE(role,'') AS role, COUNT(*) AS tasks, "
+                    "COALESCE(SUM(success),0) AS successful FROM tasks GROUP BY 1").fetchall():
+                merged[r["role"]] = {"tasks": r["tasks"], "successful": r["successful"]}
+            for r in db.execute(
+                    "SELECT COALESCE(t.role,'') AS role, COUNT(*) AS requests, " + sums +
+                    " FROM usage u JOIN tasks t ON t.task_id = u.task_id GROUP BY 1").fetchall():
+                merged.setdefault(r["role"], {"tasks": 0, "successful": 0})["usage"] = r
+        out = merge(total_t["tasks"], total_t["successful"], total_u)
+        out["by_role"] = {name or "(none)": merge(m["tasks"], m["successful"], m.get("usage"))
+                          for name, m in sorted(merged.items())}
         return out
 
     def set_state(self, key, value):

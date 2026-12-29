@@ -290,7 +290,7 @@ class Router:
             )
         return payload, neurons
 
-    def complete(self, body):
+    def complete(self, body, task_id=None, role=None):
         if not isinstance(body, dict):
             raise RequestError(400, "request body must be a JSON object")
         requested = body.get("model", "auto")
@@ -342,15 +342,17 @@ class Router:
                 record_state = {"done": False}
 
                 def finish(success, error, provider=provider, mid=mid, started=started,
-                           record_state=record_state, usage=None):
+                           record_state=record_state, usage=None,
+                           task_id=task_id, role=role):
                     if record_state["done"]:
                         return
                     record_state["done"] = True
                     latency = time.monotonic() - started
                     if success:
-                        self.store.record(provider, mid, True, latency, usage=usage)
+                        self.store.record(provider, mid, True, latency, usage=usage,
+                                          task_id=task_id, role=role)
                     else:
-                        self._failure(provider, mid, latency, error)
+                        self._failure(provider, mid, latency, error, task_id=task_id, role=role)
 
                 if not streaming:
                     raw = resp.read(16 * 1024 * 1024 + 1)
@@ -397,7 +399,7 @@ class Router:
                 if resp is not None:
                     resp.close()
                 latency = time.monotonic() - started
-                errors.append(f"{model_key(provider, mid)}: {self._failure(provider, mid, latency, e)}")
+                errors.append(f"{model_key(provider, mid)}: {self._failure(provider, mid, latency, e, task_id=task_id, role=role)}")
 
         status = 503
         message = "no free model is currently available (missing credentials, quota, cooldown, or upstream failure)"
@@ -405,7 +407,7 @@ class Router:
             message += "; " + "; ".join(errors)
         raise RequestError(status, message, "no_free_model_available")
 
-    def _failure(self, provider, mid, latency, error):
+    def _failure(self, provider, mid, latency, error, task_id=None, role=None):
         if isinstance(error, UpstreamError):
             status = error.status
             message = str(error)
@@ -414,7 +416,7 @@ class Router:
             status, message, retry = 502, "invalid upstream response", None
         else:
             status, message, retry = 0, f"upstream connection error ({type(error).__name__})", None
-        self.store.record(provider, mid, False, latency, message)
+        self.store.record(provider, mid, False, latency, message, task_id=task_id, role=role)
         target = provider
         minimum = 0
         if status in (401, 402, 403):
@@ -443,6 +445,7 @@ class Router:
             "providers": self.store.quota_snapshot(),
             "autoscaler": json.loads(auto) if auto else None,
             "usage": self.store.usage_summary(),
+            "tasks": self.store.task_summary(),
         }
 
 

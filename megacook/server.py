@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import signal
 import socket
 import threading
@@ -11,6 +12,10 @@ from urllib.parse import urlsplit
 from .router import RequestError, Stream
 
 log = logging.getLogger("megacook")
+
+# Client-supplied task correlation headers (X-Megacook-Task-Id / X-Megacook-Task).
+TASK_ID_RE = re.compile(r"[A-Za-z0-9._:@-]{1,128}")
+ROLE_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")
 
 
 # Upper bound on simultaneously open client connections (each is a thread).
@@ -119,12 +124,32 @@ def make_server(router, port=None):
                 log.error("GET failed (%s)", type(e).__name__)
                 self.error(RequestError(500, "internal error", "internal_error"))
 
+        def task_header(self, name, pattern):
+            value = (self.headers.get(name) or "").strip()
+            return value if value and pattern.fullmatch(value) else None
+
+        def task_outcome(self, body):
+            if not isinstance(body, dict):
+                raise RequestError(400, "request body must be a JSON object")
+            task_id = body.get("task_id")
+            success = body.get("success")
+            role = body.get("role")
+            if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
+                raise RequestError(400, "task_id must match [A-Za-z0-9._:@-]{1,128}")
+            if not isinstance(success, bool):
+                raise RequestError(400, "success must be boolean")
+            if role is not None and (not isinstance(role, str) or not ROLE_RE.fullmatch(role)):
+                raise RequestError(400, "role must match [A-Za-z0-9._-]{1,32}")
+            router.store.record_task(task_id, success, role)
+            self.send_json(200, {"ok": True, "task_id": task_id, "success": success})
+
         def do_POST(self):
             stream = None
             started = False
             try:
                 self.guard()
-                if urlsplit(self.path).path != "/v1/chat/completions":
+                path = urlsplit(self.path).path
+                if path not in ("/v1/chat/completions", "/v1/megacook/task"):
                     raise RequestError(404, "not found", "not_found")
                 if self.headers.get("Transfer-Encoding"):
                     raise RequestError(400, "transfer encoding is not supported")
@@ -143,7 +168,13 @@ def make_server(router, port=None):
                     body = json.loads(self.rfile.read(length))
                 except (ValueError, UnicodeDecodeError):
                     raise RequestError(400, "invalid JSON") from None
-                selected, result = router.complete(body)
+                if path == "/v1/megacook/task":
+                    self.task_outcome(body)
+                    return
+                selected, result = router.complete(
+                    body,
+                    task_id=self.task_header("X-Megacook-Task-Id", TASK_ID_RE),
+                    role=self.task_header("X-Megacook-Task", ROLE_RE))
                 if not isinstance(result, Stream):
                     self.send_json(200, result, selected)
                     return
