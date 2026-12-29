@@ -67,12 +67,17 @@ override with `ZC_DIR` or `--dir`. Identity comes from `--bot` or `ZC_BOT`; `act
   When the holder changes, the outgoing bot's 5-line context note (if given) and a token
   line go to `timeline.jsonl`; another live holder is refused with exit code 3.
 - `zc claim|done|release <item> <note>` — append to `claims.jsonl`
-  (`claimed` / `done` / `released`).
-- `zc guard <item> [--on-behalf]` — exit 10 when `claims.jsonl` has a `done` for that item
-  in the last 48 hours, or another bot's latest line for it is a `claimed` in that window
-  (the caller's own live claim passes; with no caller identity any live claim blocks);
-  exit 0 otherwise. `--on-behalf` first runs the token check and exits 11 when another bot
-  holds a live token. Call it before any send, submit or call.
+  (`claimed` / `done` / `released`). `claim` enforces the guard inside its own lock:
+  exit 10 (nothing written) when the item has any `done` in the last 48h or another
+  bot's latest line is `claimed`. Re-claiming your own live claim is fine. `--force` is
+  a deliberate takeover: writes the claim with a `takeover:` note and a `takeover` line
+  in `timeline.jsonl`. `--on-behalf` also requires the token (exit 11 when another bot
+  holds a live token). `done` and `release` are unconditional.
+- `zc guard <item> [--on-behalf]` — read-only pre-check with the same rules: exit 10 on
+  any `done` in the last 48h (sticky — a later release does not erase it) or another
+  bot's latest line being `claimed` (the caller's own live claim passes; with no caller
+  identity any live claim blocks); `--on-behalf` first exits 11 when another bot holds a
+  live token. Useful before send/submit/call; `claim` re-checks atomically.
 - `zc token-check` — exit 11 when another bot holds a live token, 0 when none is live or
   the caller holds it.
 - `zc status <bot> <doing> [next]` — update `board.json` (per bot: doing, since, next,
