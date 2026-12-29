@@ -141,7 +141,8 @@ To watch a peer, set `[heartbeat] enabled = true` on both machines, give each a 
 `node_id` / `peer_id`, and put the **same** `MEGACOOK_HEARTBEAT_SECRET` in each env file.
 Use `transport = "file"` with a shared directory, or `transport = "http"` with `bind` set
 to the local LAN address and `peer_url` set to the peer (placeholders: `http://sentinel.local:8788`,
-`http://bigz.local:8788`). Restart `megacook-heartbeat` after editing.
+`http://bigz.local:8788`). Then enable the unit:
+`systemctl --user enable --now megacook-heartbeat`. Restart it after later edits.
 
 Missed-heartbeat response, in order: mark the peer degraded, then down; write one
 deduplicated local alert. Keep `on_peer_down` and `takeover_command` empty (the default).
@@ -180,7 +181,8 @@ and checks SQLite integrity plus row equality. It does not change the live datab
 
 `restore` rolls quota counters back to an earlier snapshot, so it can hide usage that
 already happened today. Live restore, in the library and the CLI, requires euid 0
-(`sudo` by the owner). Agents have no sudo. A TTY check is not a security boundary
+(`sudo` by the owner). Under sudo the process uid is 0, so restore accepts a
+backups directory owned by `SUDO_UID` or by root. Agents have no sudo. A TTY check is not a security boundary
 because an agent running as the same Unix user can fake a TTY. Restore still refuses
 when `MEGACOOK_AGENT` is set or when systemd markers such as `INVOCATION_ID` are
 present; those checks run first. This matches a root-owned config model. `verify`

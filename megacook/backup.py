@@ -26,6 +26,21 @@ def _owned_by(path: Path, uid: int) -> bool:
     return path.exists() and path.stat().st_uid == uid
 
 
+def _restore_owner_uids(uid: int, euid: int, env) -> set[int]:
+    """Owners allowed for a live restore.
+
+    sudo sets both uid and euid to 0, while the backups directory stays owned
+    by the invoking user in SUDO_UID. Accept that user or root.
+    """
+    allowed = {uid}
+    if euid == 0:
+        allowed.add(0)
+        raw = env.get("SUDO_UID", "")
+        if str(raw).isdigit():
+            allowed.add(int(raw))
+    return allowed
+
+
 def assert_owner_restore(cfg, i_am_owner=True, env=None, uid=None, require_tty=False, euid=None) -> None:
     """Refuse live restore unless the owner runs it as root.
 
@@ -47,13 +62,14 @@ def assert_owner_restore(cfg, i_am_owner=True, env=None, uid=None, require_tty=F
         raise BackupError("restore refused: live restore requires euid 0 (sudo)")
     if require_tty and not sys.stdin.isatty():
         raise BackupError("restore refused: interactive TTY required")
+    owners = _restore_owner_uids(uid, euid, env)
     root = backup_dir(cfg)
-    if not _owned_by(root, uid):
+    if not root.exists() or root.stat().st_uid not in owners:
         raise BackupError("restore refused: backups directory is missing or not owned by the running user")
     state = state_dir(cfg)
     db = state / "megacook.sqlite3"
     target = db if db.exists() else state
-    if target.exists() and not _owned_by(target, uid):
+    if target.exists() and target.stat().st_uid not in owners:
         raise BackupError("restore refused: quota database is not owned by the running user")
 
 

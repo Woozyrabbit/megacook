@@ -86,8 +86,15 @@ def test_retention_keeps_newest_snapshots(cfg, store, tmp_path, clock):
     assert snaps[1] not in remaining
 
 
-def test_restore_recovers_quota_and_config(cfg, store, tmp_path, monkeypatch):
+def _sudo_identity(monkeypatch):
+    real = os.getuid()
+    monkeypatch.setattr("megacook.backup.os.getuid", lambda: 0)
     monkeypatch.setattr("megacook.backup.os.geteuid", lambda: 0)
+    monkeypatch.setenv("SUDO_UID", str(real))
+
+
+def test_restore_recovers_quota_and_config(cfg, store, tmp_path, monkeypatch):
+    _sudo_identity(monkeypatch)
     for _ in range(5):
         assert store.consume("openrouter", OR)
     config_path = write_config(cfg, tmp_path)
@@ -117,7 +124,7 @@ def test_restore_rejects_missing_or_invalid_backup(cfg, tmp_path):
 def test_cli_backup_and_restore(cfg, store, tmp_path, capsys, monkeypatch):
     from megacook.cli import main
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    monkeypatch.setattr("megacook.backup.os.geteuid", lambda: 0)
+    _sudo_identity(monkeypatch)
     for _ in range(3):
         assert store.consume("openrouter", OR)
     config_path = write_config(cfg, tmp_path)
@@ -222,3 +229,15 @@ def test_restore_refuses_when_backups_or_db_not_owned(cfg, store, tmp_path, monk
     with pytest.raises(BackupError) as e:
         assert_owner_restore(loaded, True, env={}, euid=0)
     assert "owned" in str(e.value).lower()
+
+
+def test_sudo_restore_accepts_invoking_user_owned_backups(cfg, store, tmp_path):
+    from megacook.backup import assert_owner_restore
+    config_path = write_config(cfg, tmp_path)
+    backup(validate(cfg), config_path, clock=store.clock)
+    loaded = validate(cfg)
+    owner = Path(loaded["backup"]["dir"]).stat().st_uid
+    # sudo: real uid 0, euid 0, backups still owned by the invoking user.
+    assert_owner_restore(loaded, True, env={"SUDO_UID": str(owner)}, uid=0, euid=0)
+    with pytest.raises(BackupError):
+        assert_owner_restore(loaded, True, env={}, uid=0, euid=0)

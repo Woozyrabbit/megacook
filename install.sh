@@ -81,10 +81,10 @@ chmod 644 "$UNITS/megacook-router.service" "$UNITS/megacook-autoscaler.service" 
 
 systemctl --user daemon-reload
 systemctl --user enable megacook-router.service megacook-autoscaler.service \
-  megacook-heartbeat.service megacook-backup.timer
-systemctl --user restart megacook-router.service megacook-autoscaler.service \
-  megacook-heartbeat.service
+  megacook-backup.timer
+systemctl --user restart megacook-router.service megacook-autoscaler.service
 systemctl --user start megacook-backup.timer
+# Heartbeat stays installed but disabled until [heartbeat] enabled = true.
 
 linger_ok=1
 if ! loginctl enable-linger "$USER_NAME"; then
