@@ -194,12 +194,16 @@ Models are free-only: a role's `[roles.<role>].model` route in `config.toml` is 
 when it is a configured free model, then the role's built-in preferences, then other
 configured free models on failure. Wraith, Breaker and Receipt are required to run on a
 different model family (from the model id, e.g. `openai-gpt-oss`, `google-gemini`,
-`recursive-flint`) than Helm/Forge; both candidate selection and the model actually
-reported by the router are checked, and the run refuses rather than pretend independent
-gates agree. Before starting, the crew takes a claim on the shared `zc` board under the
-`bigz` identity (`--coord-dir DIR`, or the `bigz-zc` wrapper when present) so it cannot
-collide with Sentinel or Atlas; the item is marked `done` only on a complete run and
-`release`d otherwise, and a failed final update is printed in the report.
+`recursive-flint`) than Helm/Forge; checkers also avoid each other's families when the
+configuration offers enough distinct free families. Both candidate selection and the model
+actually reported by the router are checked, the plan and build are framed to checkers as
+untrusted data under test, and a reply's verdict counts only on its final non-empty line
+(else the gate fails closed). Before starting, the crew claims a stable item
+`crew-<goal-hash>` on the shared `zc` board under the `bigz` identity (`--coord-dir DIR`,
+or the `bigz-zc` wrapper when present), so another bot's live claim on the same goal
+blocks the run; same-bot claims still pass, so it is cross-bot coordination plus an audit
+trail, not a mutex. The item is marked `done` only on a complete run and `release`d
+otherwise, and a failed final update is printed in the report.
 
 Every role's system prompt carries the same hard limits: no sending to anyone (crew runs
 send nothing; outputs stay in local files), no spending or paid tiers, no GP/DWP/council
