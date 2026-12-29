@@ -65,7 +65,31 @@ See [PROVIDERS.md](PROVIDERS.md) for the configured providers, endpoints and lim
 `zc` (installed next to `megacook`) is a small shared-state CLI for the three Jarvis bots
 (`atlas`, `sentinel`, `bigz`) over one coordination directory — default `~/zenith-coord`,
 override with `ZC_DIR` or `--dir`. Identity comes from `--bot` or `ZC_BOT`; `active` and
-`status` take the bot as an argument.
+`status` take the bot as an argument. There is **no lead Jarvis**: every bot is Jarvis;
+whichever bot holds the live `active.json` token is simply the one Zenith is talking to at
+that moment and answers "Jarvis" until the token expires or moves.
+
+- `zc keygen [bot]` — generate this bot's Ed25519 keypair on its own machine: private key
+  in `~/.config/zc/keys/<bot>.ed25519` (0600, never copied to the shared directory or a
+  repo), public key in `<dir>/keys/<bot>.pub`, fingerprint recorded in `board.json`
+  `keys.<bot>`. `zc register-key <bot> <pub>` registers a public key generated elsewhere
+  (base64 or hex, 32 bytes; `-` or omitted reads stdin). `zc rotate-key [bot]` makes a new
+  key, marks the old one retired in `board.json` (old public/private files are kept, never
+  deleted; old signatures still verify), and logs the rotation.
+- Every write — `active`, `claim/done/release`, `event`, `handoff`, `review` — is signed
+  when this machine holds the bot's private key matching the registered current key.
+  The entry gains `key` (fingerprint = first 16 hex of sha256(public key)) and `sig`
+  (base64 Ed25519 over canonical JSON: sorted keys, no whitespace, entry without `sig`,
+  UTF-8). A bot whose key lives on another machine signs locally and passes `--ts`,
+  `--key-id`, `--sig` (and `--since` for `active`) so the exact bytes are reproducible.
+- Verification is **advisory and never blocks**: `zc verify [--json]` labels every entry
+  in `claims.jsonl`, `timeline.jsonl`, `reviews.jsonl` and `active.json` as `signed-ok`,
+  `unsigned` or `BAD-SIG` (forged bot name, unknown key, or tampered content), exits 0
+  regardless, and appends one `verify` timeline line when the flagged set changes;
+  `zc brief`/`zc status` carry a `ledger:` summary line. Unsigned writes stay accepted
+  during the grace period and are flagged on the timeline and in the brief/self-review.
+  `verify` lines themselves are tool audit notes and are skipped when verifying.
+  Optional builder flags (`--ts`, `--since`, `--key-id`, `--sig`) are hidden from `--help`.
 
 - `zc active <bot> [--channel C] [--handoff TEXT]` — take or renew the 20-minute token
   (`active.json`: holder, since, expires, channel). Renewing the same holder keeps `since`.
