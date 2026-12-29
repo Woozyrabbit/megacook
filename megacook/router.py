@@ -12,8 +12,9 @@ import urllib.error
 import urllib.request
 
 from .config import ConfigError, check_free
-from .config import provider_allowed
-from .store import model_key
+from .config import check_paid, provider_allowed
+from .config import PAID_PROVIDER
+from .store import day_window, model_key
 
 log = logging.getLogger("megacook")
 
@@ -346,11 +347,27 @@ class Router:
                 continue
             if not provider_allowed(name):
                 continue  # hard free allowlist — never list or route anything else
-            for m in p.get("models", []):
-                if m.get("enabled", True):
+            for m in p.get("models") or []:
+                if m.get("enabled", True) and m.get("paid") is not True:
                     check_free(name, m)
                     out.append((name, m["id"]))
         return out
+
+    def paid_model(self):
+        """(provider, model) for the single allowlisted paid model, or None."""
+        for name, p in self.cfg["providers"].items():
+            if not p.get("enabled", True) or name != PAID_PROVIDER:
+                continue
+            for m in p.get("models") or []:
+                if m.get("paid") is True and m.get("enabled", True):
+                    return name, m
+        return None
+
+    def model_entry(self, provider, mid):
+        for m in (self.cfg["providers"].get(provider) or {}).get("models") or []:
+            if m.get("id") == mid:
+                return m
+        return None
 
     def resolve(self, requested):
         models = self.models()
@@ -358,6 +375,11 @@ class Router:
             ranking = self.store.ranking(models)
             return [(r["provider"], r["id"]) for r in ranking]
         if isinstance(requested, str):
+            pm = self.paid_model()
+            if pm is not None:
+                pp, m = pm
+                if requested in (model_key(pp, m["id"]), m["id"]):
+                    return [(pp, m["id"])]
             qualified = [(p, m) for p, m in models if model_key(p, m) == requested]
             if qualified:
                 return qualified
@@ -378,9 +400,12 @@ class Router:
     def prepare(self, body, provider, mid, role=None):
         p = self.cfg["providers"][provider]
         m = next((m for m in p.get("models", []) if m["id"] == mid), None)
-        if m is None or (provider, mid) not in self.models():
+        if m is None or (m.get("paid") is not True and (provider, mid) not in self.models()):
             raise RequestError(400, "model refused", "model_not_allowed")
-        check_free(provider, m)
+        if m.get("paid") is True:
+            check_paid(provider, m)
+        else:
+            check_free(provider, m)
         payload = {k: v for k, v in body.items() if k in ALLOWED}
         payload["model"] = mid
         cap = m["max_output_tokens"]
@@ -389,6 +414,10 @@ class Router:
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
                 raise RequestError(400, "token limits must be positive integers")
         output = min([cap] + requested)
+        if m.get("paid") is True:
+            paid_cap = (self.cfg.get("paid") or {}).get("max_output_tokens")
+            if isinstance(paid_cap, int) and paid_cap > 0:
+                output = min(output, paid_cap)
         role_cfg = (self.cfg.get("roles") or {}).get(role) if role else None
         if isinstance(role_cfg, dict):
             role_cap = role_cfg.get("max_output_tokens")
@@ -429,6 +458,17 @@ class Router:
                     preferred = []
                 if preferred:
                     candidates = preferred + [c for c in candidates if c not in preferred]
+        pm = self.paid_model()
+        if pm is not None:
+            paid_key = (pm[0], pm[1]["id"])
+            if paid_key in candidates:
+                paid_roles = (self.cfg.get("paid") or {}).get("roles") or []
+                if role not in paid_roles:
+                    if requested != "auto":
+                        raise RequestError(
+                            403, f"paid model {model_key(*paid_key)} is limited to roles: "
+                            + ", ".join(paid_roles), "paid_role_required")
+                    candidates = [c for c in candidates if c != paid_key]
         if not isinstance(body.get("messages"), list) or not body["messages"]:
             raise RequestError(400, "messages must be a non-empty array")
         unknown = set(body) - ALLOWED - IGNORED
@@ -476,6 +516,12 @@ class Router:
                 errors.append(f"{model_key(provider, mid)}: request too large")
                 continue
             payload, neurons = prepared
+            paid_price = None
+            reservation = None
+            me = self.model_entry(provider, mid)
+            if me is not None and me.get("paid") is True:
+                reservation = self._paid_reserve(provider, me, payload)
+                paid_price = (float(me["input_usd_per_mtok"]), float(me["output_usd_per_mtok"]))
             if not self.store.consume(provider, mid, neurons):
                 continue
             started = time.monotonic()
@@ -505,6 +551,15 @@ class Router:
                     if success:
                         self.store.record(provider, mid, True, latency, usage=usage,
                                           task_id=task_id, role=role)
+                        if paid_price is not None:
+                            u = usage if isinstance(usage, dict) else {}
+                            if u.get("prompt_tokens") is not None or u.get("completion_tokens") is not None:
+                                usd = ((u.get("prompt_tokens") or 0) * paid_price[0]
+                                       + (u.get("completion_tokens") or 0) * paid_price[1]) / 1_000_000
+                            else:
+                                usd = reservation or 0.0
+                            self.store.add_paid_spend(provider, mid, usd,
+                                                      u.get("prompt_tokens"), u.get("completion_tokens"))
                     else:
                         self._failure(provider, mid, latency, error, task_id=task_id, role=role)
 
@@ -560,6 +615,44 @@ class Router:
         if errors:
             message += "; " + "; ".join(errors)
         raise RequestError(status, message, "no_free_model_available")
+
+    def _paid_reserve(self, provider, model, payload):
+        """Fail-closed paid cap check; returns the worst-case USD this call can cost.
+
+        The spend recorded for the call is actual usage when the response carries
+        it, otherwise this worst-case figure. Either way it never exceeds the
+        reservation, so recorded spend cannot cross a cap.
+        """
+        cfg_paid = self.cfg.get("paid")
+        if not isinstance(cfg_paid, dict):
+            raise RequestError(503, "paid route has no [paid] budget; refusing", "paid_cap_reached")
+        daily = float(cfg_paid["daily_usd"])
+        lifetime = float(cfg_paid["lifetime_usd"])
+        now = self.store.clock()
+        day_start, _ = day_window(now, "UTC", "00:00")
+        spent_day = self.store.paid_spent_since(day_start)
+        spent_all = self.store.paid_spent_total()
+        if spent_day >= daily:
+            raise RequestError(402, f"paid daily cap reached (${spent_day:.4f} of ${daily:.2f})",
+                               "paid_cap_reached")
+        if spent_all >= lifetime:
+            raise RequestError(402, f"paid lifetime cap reached (${spent_all:.4f} of ${lifetime:.2f})",
+                               "paid_cap_reached")
+        # Conservative token upper bound: one token per UTF-8 byte of the payload,
+        # plus the full max_tokens for the completion.
+        prompt_tokens_ub = len(json.dumps(payload, ensure_ascii=False).encode())
+        max_out = int(payload.get("max_tokens") or model.get("max_output_tokens") or 0)
+        worst = (prompt_tokens_ub * float(model["input_usd_per_mtok"])
+                 + max_out * float(model["output_usd_per_mtok"])) / 1_000_000
+        if spent_day + worst > daily:
+            raise RequestError(
+                402, f"paid daily cap would be exceeded: spent ${spent_day:.4f}, worst-case call "
+                     f"${worst:.4f}, cap ${daily:.2f}", "paid_cap_reached")
+        if spent_all + worst > lifetime:
+            raise RequestError(
+                402, f"paid lifetime cap would be exceeded: spent ${spent_all:.4f}, worst-case call "
+                     f"${worst:.4f}, cap ${lifetime:.2f}", "paid_cap_reached")
+        return worst
 
     def _check_prefix(self, body, scope):
         """Report-only stable-prefix guard: log when system+tools prefix changes per scope."""
@@ -621,8 +714,22 @@ class Router:
             r.update(configured=configured, available=configured and status["available"],
                      cooling_until=status["cooling_until"])
         auto = self.store.get_state("autoscaler")
+        paid_info = None
+        pcfg = self.cfg.get("paid")
+        if isinstance(pcfg, dict):
+            pm = self.paid_model()
+            day_start, _ = day_window(self.store.clock(), "UTC", "00:00")
+            paid_info = {
+                "model": model_key(pm[0], pm[1]["id"]) if pm else None,
+                "daily_usd": pcfg.get("daily_usd"),
+                "lifetime_usd": pcfg.get("lifetime_usd"),
+                "spent_today_usd": round(self.store.paid_spent_since(day_start), 6),
+                "spent_lifetime_usd": round(self.store.paid_spent_total(), 6),
+                "roles": pcfg.get("roles"),
+            }
         return {
             "free_only": True,
+            "paid": paid_info,
             "models": ranking,
             "providers": self.store.quota_snapshot(),
             "autoscaler": json.loads(auto) if auto else None,

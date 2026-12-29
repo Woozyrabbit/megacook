@@ -24,6 +24,10 @@ OFFICIAL = {
 # a hard config error, and the router never lists or routes the provider.
 PAID_PROVIDERS = frozenset({"nous"})
 
+# The one provider on which a single priced model may be explicitly allowlisted
+# (paid = true). Every other model must be free.
+PAID_PROVIDER = "openrouter"
+
 
 def provider_allowed(name: str) -> bool:
     """The hard free allowlist: a built-in endpoint that is not a paid provider."""
@@ -45,6 +49,21 @@ def check_free(provider: str, model: dict) -> None:
     if provider == "openrouter":
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:free", mid):
             raise ConfigError(f"{provider}/{mid}: refused; only model ids ending in :free are allowed")
+
+
+def check_paid(provider: str, model: dict) -> None:
+    """Validate the single allowlisted paid model: priced so the router can meter it."""
+    mid = model.get("id")
+    if provider != PAID_PROVIDER:
+        raise ConfigError(f"{provider}/{mid}: paid models are only allowed on {PAID_PROVIDER}")
+    if not isinstance(mid, str) or not mid or mid != mid.strip() or any(c.isspace() for c in mid):
+        raise ConfigError(f"{provider}: invalid model id")
+    if mid.endswith(":free"):
+        raise ConfigError(f"{provider}/{mid}: a paid model must not carry a :free id")
+    if model.get("free") is True:
+        raise ConfigError(f"{provider}/{mid}: paid model must not be marked free = true")
+    for key in ("input_usd_per_mtok", "output_usd_per_mtok"):
+        _num(model, key, 0, True)
 
 
 def _int(d, key, minimum=0, maximum=None):
@@ -136,9 +155,25 @@ def validate(cfg: dict) -> dict:
                 raise ConfigError(f"roles.{name}.reasoning_effort must be low/medium/high/none")
         cfg["roles"] = roles
 
+        paid_cfg = cfg.get("paid")
+        if paid_cfg is not None:
+            if not isinstance(paid_cfg, dict):
+                raise ConfigError("paid must be a table")
+            _num(paid_cfg, "daily_usd", 0, True)
+            _num(paid_cfg, "lifetime_usd", 0, True)
+            _int({"max_output_tokens": paid_cfg.setdefault("max_output_tokens", 4096)},
+                 "max_output_tokens", 1, 1_000_000)
+            paid_roles = paid_cfg.get("roles")
+            if (not isinstance(paid_roles, list) or not paid_roles
+                    or any(not isinstance(x, str) or not re.match(r"^[A-Za-z0-9._-]{1,32}$", x)
+                           for x in paid_roles)):
+                raise ConfigError("paid.roles must be a non-empty list of role names")
+            cfg["paid"] = paid_cfg
+
         providers = cfg["providers"]
         if not isinstance(providers, dict):
             raise ConfigError("providers must be a table")
+        paid_models = 0
         for name, p in providers.items():
             if name in PAID_PROVIDERS:
                 if not isinstance(p, dict):
@@ -167,7 +202,11 @@ def validate(cfg: dict) -> dict:
                 raise ConfigError(f"{name}: reset_time must be HH:MM")
             seen = set()
             for m in p.get("models", []):
-                check_free(name, m)
+                if m.get("paid") is True:
+                    check_paid(name, m)
+                    paid_models += 1
+                else:
+                    check_free(name, m)
                 if m["id"] in seen:
                     raise ConfigError(f"{name}: duplicate model {m['id']}")
                 seen.add(m["id"])
@@ -189,6 +228,11 @@ def validate(cfg: dict) -> dict:
                     _num(m, "output_neurons_per_million", 0, True)
             elif "neurons_daily" in p:
                 raise ConfigError("neurons_daily is only supported for Cloudflare")
+
+        if paid_models > 1:
+            raise ConfigError("at most one paid model is allowed (paid = true)")
+        if paid_models and "paid" not in cfg:
+            raise ConfigError("a paid model requires a [paid] table (daily_usd, lifetime_usd, roles)")
 
         a = cfg["autoscaler"]
         if not isinstance(a.get("dry_run"), bool):

@@ -117,6 +117,10 @@ class Store:
                 scope TEXT NOT NULL, reasons TEXT NOT NULL)
                 """)
             db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            db.execute("""CREATE TABLE IF NOT EXISTS paid_spend (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+                provider TEXT NOT NULL, model TEXT NOT NULL, usd REAL NOT NULL,
+                prompt_tokens INTEGER, completion_tokens INTEGER)""")
         if not initialised:
             self._write_marker(marker)
 
@@ -266,6 +270,23 @@ class Store:
                 # A concurrent success must not clear an active cooldown imposed by another request.
                 db.execute("DELETE FROM cooldowns WHERE provider IN (?,?) AND until<=?",
                            (provider, key, self.clock()))
+
+    def add_paid_spend(self, provider, mid, usd, prompt_tokens=None, completion_tokens=None):
+        with self.tx() as db:
+            db.execute("INSERT INTO paid_spend(ts,provider,model,usd,prompt_tokens,completion_tokens) "
+                       "VALUES(?,?,?,?,?,?)",
+                       (self.clock(), provider, mid, float(usd), prompt_tokens, completion_tokens))
+
+    def paid_spent_since(self, ts):
+        with self.tx() as db:
+            row = db.execute("SELECT COALESCE(SUM(usd),0) FROM paid_spend WHERE ts>=?",
+                             (ts,)).fetchone()
+            return float(row[0])
+
+    def paid_spent_total(self):
+        with self.tx() as db:
+            row = db.execute("SELECT COALESCE(SUM(usd),0) FROM paid_spend").fetchone()
+            return float(row[0])
 
     def ranking(self, models):
         now = self.clock()

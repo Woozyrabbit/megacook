@@ -122,6 +122,17 @@ free = true
 rpm = 5
 daily = 20
 
+# Optional paid brain (off by default): ONE allowlisted OpenRouter model, used only
+# by the roles listed here, never chosen by "auto". Hard caps in USD: calls are
+# refused (402) when spent + worst case would cross daily_usd or lifetime_usd.
+# Add a model entry with paid = true, its USD per million prices, and set
+# roles.<role>.model = "openrouter/<id>" for the allowed roles. See PROVIDERS.md.
+# [paid]
+# daily_usd = 0.50
+# lifetime_usd = 8.00
+# roles = ["planning", "review", "triage"]
+# max_output_tokens = 4096
+
 [autoscaler]
 interval_seconds = 60
 dry_run = true

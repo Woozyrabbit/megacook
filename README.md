@@ -8,6 +8,12 @@ provider tiers and decides how many local agent workers the machine can afford t
   OpenRouter model IDs must end in `:free`. Providers outside the built-in free
   allowlist (e.g. Nous, whose `:free` ids still bill a paid balance) are refused
   outright — enabling one is a config error and the router never lists or routes it.
+- **One optional paid brain, off by default.** A single OpenRouter model may be
+  allowlisted with `paid = true` and a `[paid]` budget (`daily_usd`, `lifetime_usd`,
+  and the roles allowed to use it). It is never chosen by `auto`; a request from any
+  other role is refused (403). Calls are refused (402) when recorded spend plus the
+  worst-case cost of the call would cross either cap, and a response without usage
+  charges the worst case. See "Paid model" in [PROVIDERS.md](PROVIDERS.md).
 - **Quota aware.** Per-provider requests-per-minute and daily limits, persistent token
   buckets, reset timezones and a local SQLite ledger. Failed upstream attempts count.
 - **Measured routing.** `auto` picks the best-ranked model from observed success rate and

@@ -17,9 +17,11 @@ Outside pull requests are welcome. Thanks for taking the time.
 
 Two things will get a pull request closed regardless of quality:
 
-1. **No paid models.** megacook is free-only. Do not add a provider or model that is not on
-   a free tier, do not add billing or payment code, and do not add an option that lets a
-   paid model be routed.
+1. **Free only by default.** megacook is free-only unless the owner enables the one
+   explicitly allowlisted `paid = true` model (`[paid]` caps, off by default, never
+   chosen by `auto`, refused outside its listed roles). Do not add any other paid
+   provider or model, billing or payment code, auto top-up, or any way to route a
+   paid model outside that single entry.
 2. **Do not weaken the allowlist.** Every model must stay explicitly listed with
    `free = true`, and OpenRouter model IDs must keep ending in `:free`. A provider
    outside the built-in free allowlist (e.g. Nous) must stay refused. Do not relax
