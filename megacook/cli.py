@@ -8,7 +8,7 @@ import logging
 import sys
 
 from . import __version__
-from .config import ConfigError, load, state_dir
+from .config import ConfigError, config_path, load, state_dir
 from .store import QuotaStateError
 
 
@@ -33,6 +33,16 @@ def live_or_local(cfg, router):
     return data
 
 
+def _service_health(cfg, store):
+    from .health import local_health
+    report = local_health(cfg, store)
+    return {
+        "router": report["router"]["status"],
+        "autoscaler": report["autoscaler"]["status"],
+        "quota": report["quota"]["status"],
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler")
     parser.add_argument("--version", action="version", version=__version__)
@@ -47,6 +57,20 @@ def main(argv=None):
     use = sub.add_parser("usage", help="show token usage per model")
     use.add_argument("--json", action="store_true")
     sub.add_parser("check-config", help="validate configuration without calling providers")
+    sub.add_parser("health", help="check local router, autoscaler and quota health")
+    hb = sub.add_parser("heartbeat", help="publish and check the peer heartbeat")
+    hb.add_argument("--once", action="store_true", help="run one cycle")
+    sub.add_parser("backup", help="write a rotated backup of the quota database and config")
+    restore = sub.add_parser("restore", help="restore the quota database and config from a backup")
+    restore.add_argument("--from", dest="restore_from", help="backup snapshot directory")
+    restore.add_argument("--latest", action="store_true", help="restore the newest snapshot")
+    sub.add_parser("verify", help="restore the latest backup to a temp directory and check it")
+    crash = sub.add_parser("record-crash", help="append the last unit crash reason to the persistent log")
+    crash.add_argument("--unit", required=True)
+    alert = sub.add_parser("alert", help="raise or clear a deduplicated local alert")
+    alert.add_argument("--unit", required=True)
+    alert.add_argument("--reason", default="failed")
+    alert.add_argument("--clear", action="store_true")
     # Accept --config before or after the subcommand.
     args_in = list(sys.argv[1:] if argv is None else argv)
     for i, value in enumerate(list(args_in)):
@@ -66,22 +90,62 @@ def main(argv=None):
         if args.command == "check-config":
             print("configuration OK")
             return 0
+        if args.command == "record-crash":
+            from .crashlog import record_crash
+            path = record_crash(cfg, args.unit)
+            print(path)
+            return 0
+        if args.command == "alert":
+            from .alert import clear_alert, raise_alert
+            key = f"unit-failed:{args.unit}"
+            if args.clear:
+                clear_alert(cfg, key)
+                return 0
+            raise_alert(cfg, key, f"{args.unit} entered the failed state ({args.reason})")
+            return 0
+        if args.command == "backup":
+            from .backup import backup
+            snap = backup(cfg, config_path(args.config))
+            print(snap)
+            return 0
+        if args.command == "restore":
+            from .backup import BackupError, list_backups, restore
+            snap = args.restore_from
+            if args.latest or not snap:
+                snaps = list_backups(cfg)
+                if not snaps:
+                    raise BackupError("no backups available to restore")
+                snap = snaps[-1]
+            restore(cfg, snap, config_path(args.config))
+            print(f"restored {snap}")
+            return 0
+        if args.command == "verify":
+            from .backup import verify
+            report = verify(cfg)
+            print(json.dumps(report, indent=2))
+            return 0 if report.get("ok") else 1
         from .router import Router
         from .store import Store
         store = Store(cfg)
         router = Router(cfg, store)
         if args.command == "router":
+            from .health import check_router
             from .server import serve
+            from .watchdog import start_watchdog
+            start_watchdog(lambda: check_router(cfg)["ok"],
+                           interval=cfg["health"]["watchdog_interval_seconds"])
             serve(router)
         elif args.command == "autoscaler":
             from .autoscaler import Autoscaler, AdapterNotConfigured
+            from .health import check_autoscaler
+            from .watchdog import start_watchdog
             lock = open(state_dir(cfg) / "autoscaler.lock", "w")
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print("another megacook autoscaler is running", file=sys.stderr)
                 return 2
-            scaler = Autoscaler(cfg, store)
+            scaler = Autoscaler(cfg, store, ramp_on_start=not args.once)
             if args.once:
                 try:
                     print(json.dumps(scaler.tick(), indent=2))
@@ -89,7 +153,30 @@ def main(argv=None):
                     print(str(e), file=sys.stderr)
                     return 2
             else:
+                start_watchdog(lambda: check_autoscaler(cfg, store)["ok"],
+                               interval=cfg["health"]["watchdog_interval_seconds"])
                 scaler.run()
+        elif args.command == "heartbeat":
+            from .heartbeat import Heartbeat, HeartbeatError
+            from .watchdog import start_watchdog
+            try:
+                node = Heartbeat(cfg, health=lambda: _service_health(cfg, store))
+            except HeartbeatError as e:
+                print(f"megacook: {e}", file=sys.stderr)
+                return 2
+            if args.once:
+                print(json.dumps(node.tick(), indent=2))
+            else:
+                stale = max(30.0, cfg["heartbeat"]["interval_seconds"] * 3)
+                start_watchdog(
+                    lambda: node.last_tick is not None and (node.clock() - node.last_tick) <= stale,
+                    interval=cfg["health"]["watchdog_interval_seconds"])
+                node.run()
+        elif args.command == "health":
+            from .health import local_health
+            report = local_health(cfg, store)
+            print(json.dumps(report, indent=2))
+            return 0 if report["ok"] else 1
         elif args.command == "stats":
             print(json.dumps(live_or_local(cfg, router), indent=2))
         elif args.command == "rank":
@@ -136,3 +223,9 @@ def main(argv=None):
         print(f"megacook: quota database error ({type(e).__name__}: {e}); refusing to start",
               file=sys.stderr)
         return 2
+    except Exception as e:
+        from .backup import BackupError
+        if isinstance(e, BackupError):
+            print(f"megacook: {e}", file=sys.stderr)
+            return 2
+        raise

@@ -12,7 +12,11 @@ provider tiers and decides how many local agent workers the machine can afford t
   latency, and fails over before a stream starts. You can also pin one explicit model.
 - **Autoscaler.** Sizes a worker pool from queue depth, available RAM, swap pressure and
   remaining free quota. Starts in **dry run** and changes nothing until you configure an
-  adapter (command, HTTP or Python plugin).
+  adapter (command, HTTP or Python plugin). After a service restart it starts at
+  `min_workers` and ramps up, so a restart storm cannot immediately restore a large pool.
+- **Two-machine reliability.** Optional mutual heartbeats (shared directory or LAN HTTP,
+  HMAC from the env file), local health checks, systemd watchdogs, crash logs, deduplicated
+  failure alerts, and rotated SQLite/config backups. A node never kills or restarts its peer.
 - **No runtime dependencies.** Python 3.11+ standard library only; installation downloads
   no packages.
 
@@ -32,8 +36,8 @@ provider tiers and decides how many local agent workers the machine can afford t
    ~/.local/bin/megacook check-config
    ```
 
-   `install.sh` creates a private venv under `~/.local/share/megacook`, installs two
-   systemd **user** services (`megacook-router`, `megacook-autoscaler`), and writes
+   `install.sh` creates a private venv under `~/.local/share/megacook`, installs the
+   systemd **user** services and backup timer, and writes
    `~/.config/megacook/config.toml` if one does not already exist.
 4. Point your OpenAI-compatible client at `http://127.0.0.1:8787/v1` with model `auto`.
 5. Keep every provider account on its free or unbilled plan. megacook enforces its own
