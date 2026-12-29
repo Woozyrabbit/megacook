@@ -30,15 +30,20 @@ enforced by the router.
   `private_markers`) is sent only to `security.private_providers`. If that list is empty
   or none of those providers can serve the request, the router refuses. It does not fall
   back to a provider outside the list.
-- **Optional redaction.** `security.redact_denylist` and `redact_denylist_file` replace
-  matching outbound prompt text with `[REDACTED]`. The default list is empty. Do not put
-  real personal data in the repository.
-- **Kill switch.** If `security.kill_switch_path` exists, or `MEGACOOK_KILL_SWITCH` is
-  set, the router refuses every external model call. `megacook.sendguard` refuses every
-  send while the same path exists. Keep the file where agents cannot remove it.
-- **Config permissions.** The loader refuses to run if the config file or its directory
-  is group- or world-writable, or is not owned by the running user. Adapter `command`
-  values run via `/bin/sh -c`; treat `config.toml` as owner-owned and not agent-writable.
+- **Private-pattern denylist.** The default `security.private_patterns` list matches UK
+  National Insurance number shapes, UK postcodes, phone numbers, email addresses, and
+  generic health and benefits terms. It contains no personal data. A hit on an untagged
+  request marks that request private: it goes only to `security.private_providers`, or it
+  is refused. Integrations must tag memory-derived context as private.
+- **Optional redaction.** Denylist terms and private patterns are replaced with
+  `[REDACTED]` in outbound prompts. Do not put real personal data in the repository.
+- **Kill switch.** Default path `/etc/megacook/kill-switch`. If that file exists, or
+  `MEGACOOK_KILL_SWITCH` is set, the router refuses every external model call.
+  `megacook.sendguard` refuses every send while the same path exists.
+- **Config permissions.** Default config path `/etc/megacook/config.toml`. The loader
+  refuses to start if the running user can write the config file, its directory, or the
+  kill-switch directory. Paths are overridable for tests and development. Adapter
+  `command` values run via `/bin/sh -c`.
 
 ## What megacook does not enforce
 
@@ -52,10 +57,19 @@ enforced by the router.
   `VettedMessage` directly. Enforcement exists only where that integration is done.
   The guard normalises addresses (case, whitespace, display names, IDNA, and the
   explicit plus-addressing policy), checks To/CC/BCC/Reply-To against a one-address
-  owner allowlist, and persists idempotency keys so retries do not send twice.
-- **Same-user agents.** Permission checks stop group/world writers. A process running as
-  the same user can still edit owner-owned files unless the owner places the config and
-  kill switch on a path that agent cannot write.
+  owner allowlist, and persists a caller-supplied idempotency key. The key must be
+  derived from the task id. Do not generate a fresh UUID for each attempt. sendguard is
+  **at-most-once**: a reserved key is not released after a crash. The caller must send
+  the `VettedMessage` verbatim and must not add headers. If MIME is built, CR/LF in the
+  subject or any header value is rejected.
+- **Cache identity is asserted, not authenticated.** Cache and coalescing keys include
+  the caller-supplied agent identity and trust level. That is not per-agent isolation.
+- **Task labels are trusted.** Decision-class blocks rely on honest `X-Megacook-Task` or
+  metadata labels. A client that mislabels a request can avoid a class restriction.
+- **One node per provider key.** Only one node should hold any given provider key.
+  Quota is local to that node's SQLite ledger.
+- **Writable config.** If the service user can write the config or kill-switch directory,
+  the loader refuses to start. Root-owned `/etc/megacook` is the intended layout.
 - **Provider data handling.** Free providers receive prompt text that is not classified
   private. Read each provider's terms before sending anything sensitive.
 

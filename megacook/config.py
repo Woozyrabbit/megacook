@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 import os
 import re
-import stat
 import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -24,7 +23,7 @@ OFFICIAL = {
 
 # Exact free model ids. A paid or unlisted id is refused even if marked free = true.
 FREE_IDS = {
-    "cohere": frozenset({"north-mini-code-1.0", "command-a-03-2025"}),
+    "cohere": frozenset({"command-a-03-2025", "command-r7b-12-2024", "north-mini-code-1.0"}),
     "zai": frozenset({"glm-4.7-flash", "glm-4.6v-flash"}),
 }
 
@@ -129,21 +128,21 @@ def _num(d, key, minimum=0, strict=False):
         raise ConfigError(f"invalid value for {key}")
 
 
-def check_owner_only(path: Path, what: str) -> None:
-    try:
-        st = path.stat()
-    except OSError as e:
-        raise ConfigError(f"{what} is not readable: {e}") from e
-    if st.st_uid != os.getuid():
-        raise ConfigError(f"{what} must be owned by the running user")
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise ConfigError(f"{what} must not be group- or world-writable")
+def check_not_writable(path: Path, what: str) -> None:
+    if not path.exists():
+        raise ConfigError(f"{what} is missing")
+    if os.access(path, os.W_OK):
+        raise ConfigError(f"{what} must not be writable by the running user")
 
 
-def check_config_permissions(path) -> Path:
+def check_config_permissions(path, kill_switch_path=None) -> Path:
     p = Path(path).expanduser()
-    check_owner_only(p, f"config file {p}")
-    check_owner_only(p.parent, f"config directory {p.parent}")
+    check_not_writable(p, f"config file {p}")
+    check_not_writable(p.parent, f"config directory {p.parent}")
+    if kill_switch_path:
+        switch_dir = Path(kill_switch_path).expanduser().parent
+        if switch_dir.exists():
+            check_not_writable(switch_dir, f"kill-switch directory {switch_dir}")
     return p
 
 
@@ -358,7 +357,7 @@ def validate(cfg: dict) -> dict:
         sec = cfg.setdefault("security", {})
         if not isinstance(sec, dict):
             raise ConfigError("security must be a table")
-        sec.setdefault("kill_switch_path", "~/.config/megacook/kill-switch")
+        sec.setdefault("kill_switch_path", "/etc/megacook/kill-switch")
         if not isinstance(sec["kill_switch_path"], str) or not sec["kill_switch_path"].strip():
             raise ConfigError("security.kill_switch_path must be a non-empty path")
         sec.setdefault("send_tool_policy", "enforce")
@@ -393,6 +392,15 @@ def validate(cfg: dict) -> dict:
                 raise ConfigError(f"security.private_providers: unknown provider {name}")
             if name in ("cohere", "zai"):
                 raise ConfigError(f"security.private_providers: {name} cannot receive private requests")
+        sec.setdefault("private_patterns", [
+            r"\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b",
+            r"\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b",
+            r"(?:\+?\d[\d\s().-]{8,}\d)",
+            r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+            r"\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b",
+        ])
+        if not isinstance(sec["private_patterns"], list) or any(not isinstance(x, str) or not x for x in sec["private_patterns"]):
+            raise ConfigError("security.private_patterns must be an array of non-empty regex strings")
         sec.setdefault("redact_denylist", [])
         if not isinstance(sec["redact_denylist"], list) or any(not isinstance(x, str) for x in sec["redact_denylist"]):
             raise ConfigError("security.redact_denylist must be an array of strings")
@@ -450,13 +458,16 @@ def validate(cfg: dict) -> dict:
 
 
 def config_path(path=None) -> Path:
-    return Path(path or os.environ.get("MEGACOOK_CONFIG") or "~/.config/megacook/config.toml").expanduser()
+    return Path(path or os.environ.get("MEGACOOK_CONFIG") or "/etc/megacook/config.toml").expanduser()
 
 
 def load(path=None) -> dict:
-    p = check_config_permissions(config_path(path))
+    p = config_path(path)
+    check_config_permissions(p)
     with p.open("rb") as f:
-        return validate(tomllib.load(f))
+        cfg = validate(tomllib.load(f))
+    check_config_permissions(p, cfg["security"]["kill_switch_path"])
+    return cfg
 
 
 def state_dir(cfg) -> Path:

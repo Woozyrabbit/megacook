@@ -527,9 +527,14 @@ def test_read_memory(tmp_path):
 
 def test_cli_rank(cfg, tmp_path, capsys):
     from megacook.cli import main
-    p = tmp_path / "config.toml"
+    conf = tmp_path / "conf"
+    conf.mkdir()
+    p = conf / "config.toml"
     text = DEFAULT_TEMPLATE.read_text().replace(
         'state_dir = "~/.local/state/megacook"', f'state_dir = "{cfg["server"]["state_dir"]}"')
     p.write_text(text.replace("port = 8787", "port = 1"))
+    p.chmod(0o444)
+    conf.chmod(0o555)
     assert main(["rank", "--config", str(p), "--json"]) == 0
+    conf.chmod(0o755)
     assert len(json.loads(capsys.readouterr().out)) == 6
