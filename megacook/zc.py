@@ -234,7 +234,7 @@ def cmd_active(d, bot, channel=None, handoff=None):
     return 0
 
 
-def cmd_claim(d, status, item, note, bot_arg=None):
+def cmd_claim(d, status, item, note, bot_arg=None, force=False, on_behalf=False):
     bot = _bot_from(bot_arg)
     now = _now()
     note = _clean_text("note", " ".join(note) if isinstance(note, (list, tuple)) else note,
@@ -242,6 +242,23 @@ def cmd_claim(d, status, item, note, bot_arg=None):
     if not item or any(ch.isspace() for ch in item):
         raise Usage("item must be one non-empty token (no spaces)", 2)
     with _lock(d):
+        if status == "claimed":
+            if on_behalf:
+                holder, exp, live = _token_state(d, now)
+                if live and holder != bot:
+                    print(f"refused: token held by {holder} until {_iso(exp)}", file=sys.stderr)
+                    return 11
+            c, why = _guard_block(_read_jsonl(_path(d, "claims.jsonl")), item, bot, now)
+            if c and not force:
+                print(f"refused: {item} is {why} ({c.get('bot')} {c.get('status')} at "
+                      f"{c.get('ts')}): {c.get('note', '')[:160]}", file=sys.stderr)
+                return 10
+            if c and force:
+                note = _clean_text("note", f"takeover: {note}" if note else "takeover")
+                _append_jsonl(_path(d, "timeline.jsonl"), {
+                    "ts": _iso(now), "bot": bot, "kind": "takeover",
+                    "text": f"takeover: {bot} claimed {item} over {c.get('bot')} "
+                            f"{c.get('status')} — {note}"})
         _append_jsonl(_path(d, "claims.jsonl"), {
             "ts": _iso(now), "bot": bot, "item": item, "status": status, "note": note})
         board = _board(d)
@@ -276,8 +293,9 @@ def cmd_token_check(d, bot_arg=None):
 
 
 def _guard_block(claims, item, bot, now):
-    """Latest line per bot in the 48h window: any done blocks; a claim by another bot (or
-    any claim when the caller has no identity) blocks; the caller's own live claim does not."""
+    """Any done in the 48h window blocks (sticky — a later release does not erase it); then the
+    latest line per bot: a claimed by another bot (or any claimed when the caller has no
+    identity) blocks; the caller's own live claim does not."""
     cutoff = now.timestamp() - CLAIM_WINDOW_SECONDS
     latest = {}
     for c in claims:
@@ -286,12 +304,11 @@ def _guard_block(claims, item, bot, now):
         t = _parse(c.get("ts"))
         if not t or t.timestamp() < cutoff:
             continue
+        if c.get("status") == "done":
+            return c, "done"
         latest[c.get("bot")] = c
     for c in latest.values():
-        status = c.get("status")
-        if status == "done":
-            return c, "done"
-        if status == "claimed" and c.get("bot") != bot:
+        if c.get("status") == "claimed" and c.get("bot") != bot:
             return c, "claimed by another bot" if bot else "claimed"
     return None, ""
 
@@ -538,6 +555,11 @@ def _build_parser():
         c = sub.add_parser(name, help=f"write a {name} line to claims.jsonl")
         c.add_argument("item")
         c.add_argument("note", nargs="*")
+        if name == "claim":
+            c.add_argument("--force", action="store_true",
+                           help="deliberate takeover of a guarded item; records a takeover note")
+            c.add_argument("--on-behalf", action="store_true",
+                           help="also require the token (exit 11 when another bot holds it)")
 
     s = sub.add_parser("status", help="update board.json: what a bot is doing and next")
     s.add_argument("bot", choices=BOTS)
@@ -575,7 +597,9 @@ def main(argv=None):
             return cmd_active(d, args.bot, channel=args.channel, handoff=args.handoff)
         if args.cmd in ("claim", "done", "release"):
             status = {"claim": "claimed", "done": "done", "release": "released"}[args.cmd]
-            return cmd_claim(d, status, args.item, args.note, bot_arg=args.bot)
+            return cmd_claim(d, status, args.item, args.note, bot_arg=args.bot,
+                             force=getattr(args, "force", False),
+                             on_behalf=getattr(args, "on_behalf", False))
         if args.cmd == "status":
             return cmd_status(d, args.bot, args.doing, args.next)
         if args.cmd == "event":

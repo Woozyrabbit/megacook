@@ -247,3 +247,35 @@ def test_secret_shaped_text_is_refused_everywhere(zcenv, monkeypatch, capsys):
     assert zc.main(["--dir", str(d), "claim", "ok-item2"]) == 0
     # over-long text is refused
     assert zc.main(["--dir", str(d), "claim", "long-item", "x" * 401]) == 2
+
+
+def test_claim_enforces_guard_atomically_and_force_takes_over(zcenv, monkeypatch):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "sentinel")
+    assert zc.main(["--dir", str(d), "claim", "shared-item", "sentinel first"]) == 0
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    n0 = len(jl(d / "claims.jsonl"))
+    assert zc.main(["--dir", str(d), "claim", "shared-item", "bigz sneaks in"]) == 10
+    assert len(jl(d / "claims.jsonl")) == n0          # nothing written on refusal
+    assert zc.main(["--dir", str(d), "claim", "--force", "shared-item", "deliberate"]) == 0
+    last = jl(d / "claims.jsonl")[-1]
+    assert last["note"].startswith("takeover: ") and "deliberate" in last["note"]
+    assert jl(d / "timeline.jsonl")[-1]["kind"] == "takeover"
+
+    # a done blocks everyone, including the bot that did it, and stays sticky
+    assert zc.main(["--dir", str(d), "done", "done-item", "finished"]) == 0
+    assert zc.main(["--dir", str(d), "claim", "done-item", "again"]) == 10
+    assert zc.main(["--dir", str(d), "release", "done-item", "oops"]) == 0
+    assert zc.main(["--dir", str(d), "claim", "done-item", "again"]) == 10
+    clock["t"] = T0 + timedelta(hours=49)
+    assert zc.main(["--dir", str(d), "claim", "done-item", "next window"]) == 0
+
+
+def test_claim_on_behalf_requires_the_token(zcenv, monkeypatch):
+    d, clock = zcenv
+    assert zc.main(["--dir", str(d), "active", "atlas"]) == 0
+    monkeypatch.setenv("ZC_BOT", "sentinel")
+    assert zc.main(["--dir", str(d), "claim", "--on-behalf", "job-a", "send"]) == 11
+    assert not (d / "claims.jsonl").exists()
+    monkeypatch.setenv("ZC_BOT", "atlas")
+    assert zc.main(["--dir", str(d), "claim", "--on-behalf", "job-a", "send"]) == 0
