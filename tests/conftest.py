@@ -68,7 +68,10 @@ class FakeUpstream:
                     })).encode()
                     self.send_header("Content-Type", "application/json")
                 else:
-                    data = b'{"error":{"message":"fake upstream failure; do not store this body"}}'
+                    data = json.dumps(spec.get("body", {
+                        "error": {"message": "fake upstream failure; do not store this body",
+                                  "code": spec.get("code")},
+                    })).encode()
                     self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -146,6 +149,8 @@ def env():
         "CLOUDFLARE_API_TOKEN": "test-cloudflare",
         "CLOUDFLARE_ACCOUNT_ID": "test-account",
         "GEMINI_API_KEY": "test-gemini",
+        "COHERE_API_KEY": "test-cohere",
+        "ZAI_API_KEY": "test-zai",
     }
 
 

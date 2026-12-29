@@ -40,6 +40,8 @@ CLOUDFLARE_ACCOUNT_ID=
 GEMINI_API_KEY=
 # Shared by both machines when heartbeat is enabled. Never commit this value.
 MEGACOOK_HEARTBEAT_SECRET=
+COHERE_API_KEY=
+ZAI_API_KEY=
 ENV
 fi
 chmod 600 "$CONF/env"

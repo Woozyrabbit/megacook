@@ -135,6 +135,72 @@ free = true
 rpm = 5
 daily = 20
 
+# Cohere trial adapter. Disabled until the owner independently confirms limits and terms.
+# Trial keys: 20 RPM published; megacook enforces a stricter 10 RPM and 500 calls per
+# UTC calendar month in the shared quota store. TPM and the provider reset instant
+# are unpublished. Trial terms forbid production/commercial use and using automation
+# to circumvent limits: one key only; do not rotate keys or retry past Retry-After.
+# Advisory second-opinion/review only. Never on the private-data allowlist.
+[providers.cohere]
+enabled = false
+base_url = "https://api.cohere.ai/compatibility/v1"
+api_key_env = "COHERE_API_KEY"
+rpm = 10
+daily = 500
+monthly = 500
+allowed_classes = ["second_opinion", "review"]
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+[[providers.cohere.models]]
+id = "north-mini-code-1.0"
+free = true
+rpm = 10
+daily = 500
+
+# Z.ai GLM Flash adapter. Disabled until the owner independently confirms limits.
+# Free model ids only: glm-4.7-flash and glm-4.6v-flash. Paid Flash/FlashX ids are refused.
+# Numeric RPM/RPD are unpublished; 5 RPM, 200/day and max_concurrency 1 are assumed.
+# Use a Standard API key, not a Coding Plan key. ToS bans decision-making activities.
+# Never on the private-data allowlist.
+[providers.zai]
+enabled = false
+base_url = "https://api.z.ai/api/paas/v4"
+api_key_env = "ZAI_API_KEY"
+rpm = 5
+daily = 200
+max_concurrency = 1
+allowed_classes = ["drafting", "summarising", "extraction"]
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+[[providers.zai.models]]
+id = "glm-4.7-flash"
+free = true
+rpm = 5
+daily = 200
+
+[[providers.zai.models]]
+id = "glm-4.6v-flash"
+free = true
+rpm = 5
+daily = 200
+
+[routing]
+enabled = true
+long_context_chars = 12000
+
+[routing.prefer]
+code = ["groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"]
+long_context = ["gemini/gemini-3.5-flash-lite", "nous/upstage/solar-mini-4-5:free"]
+reasoning = ["groq/openai/gpt-oss-120b", "openrouter/recursive/flint-v1.1:free"]
+chat = []
+drafting = ["zai/glm-4.7-flash"]
+summarising = ["zai/glm-4.7-flash"]
+extraction = ["zai/glm-4.7-flash", "zai/glm-4.6v-flash"]
+second_opinion = ["cohere/north-mini-code-1.0"]
+review = ["cohere/north-mini-code-1.0"]
+
 # Adapter commands in this file run via /bin/sh -c. The config file and its
 # directory must be owned by the operator and not group- or world-writable.
 # Keep this file out of agent-writable paths.

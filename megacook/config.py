@@ -18,6 +18,14 @@ OFFICIAL = {
     "groq": "https://api.groq.com/openai/v1",
     "cloudflare": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "cohere": "https://api.cohere.ai/compatibility/v1",
+    "zai": "https://api.z.ai/api/paas/v4",
+}
+
+# Exact free model ids. A paid or unlisted id is refused even if marked free = true.
+FREE_IDS = {
+    "cohere": frozenset({"north-mini-code-1.0"}),
+    "zai": frozenset({"glm-4.7-flash", "glm-4.6v-flash"}),
 }
 
 
@@ -102,6 +110,9 @@ def check_free(provider: str, model: dict) -> None:
     if provider in ("openrouter", "nous"):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:free", mid):
             raise ConfigError(f"{provider}/{mid}: refused; only model ids ending in :free are allowed")
+    allowed = FREE_IDS.get(provider)
+    if allowed is not None and mid not in allowed:
+        raise ConfigError(f"{provider}/{mid}: refused; not an allowlisted free model id")
 
 
 def _int(d, key, minimum=0, maximum=None):
@@ -252,10 +263,24 @@ def validate(cfg: dict) -> dict:
                 _int({"max_output_tokens": m.setdefault("max_output_tokens", 2048)}, "max_output_tokens", 1)
                 if "max_request_bytes" in m:
                     _int(m, "max_request_bytes", 1)
+            if "allowed_classes" in p:
+                _string_list(p["allowed_classes"], f"{name}.allowed_classes")
+            if "max_concurrency" in p:
+                _int(p, "max_concurrency", 1, 8)
+            if "monthly" in p:
+                _int(p, "monthly", 0)
+            if name == "zai" and p.get("max_concurrency", 1) != 1:
+                raise ConfigError("zai: max_concurrency must be 1")
             active = [m for m in p.get("models", []) if m.get("enabled", True)]
             for k in ("rpm", "daily"):
                 p.setdefault(k, sum(m[k] for m in active))
                 _int(p, k)
+            if name == "cohere":
+                if p.get("monthly", 0) > 500 or p.get("rpm", 0) > 10:
+                    raise ConfigError("cohere: monthly cap cannot exceed 500 and rpm cannot exceed 10")
+                for m in p.get("models", []):
+                    if m.get("rpm", 0) > 10:
+                        raise ConfigError("cohere: model rpm cannot exceed 10")
             if name == "cloudflare":
                 _int(p, "neurons_daily", 0, 10000)
                 for m in p.get("models", []):
@@ -349,6 +374,8 @@ def validate(cfg: dict) -> dict:
         for name in sec["private_providers"]:
             if name not in providers:
                 raise ConfigError(f"security.private_providers: unknown provider {name}")
+            if name in ("cohere", "zai"):
+                raise ConfigError(f"security.private_providers: {name} cannot receive private requests")
         sec.setdefault("redact_denylist", [])
         if not isinstance(sec["redact_denylist"], list) or any(not isinstance(x, str) for x in sec["redact_denylist"]):
             raise ConfigError("security.redact_denylist must be an array of strings")
@@ -358,6 +385,20 @@ def validate(cfg: dict) -> dict:
         sec.setdefault("private_markers", [])
         if not isinstance(sec["private_markers"], list) or any(not isinstance(x, str) for x in sec["private_markers"]):
             raise ConfigError("security.private_markers must be an array of strings")
+
+        routing = cfg.setdefault("routing", {})
+        if not isinstance(routing, dict):
+            raise ConfigError("routing must be a table")
+        routing.setdefault("enabled", True)
+        if not isinstance(routing["enabled"], bool):
+            raise ConfigError("routing.enabled must be boolean")
+        routing.setdefault("long_context_chars", 12000)
+        _int(routing, "long_context_chars", 1)
+        prefer = routing.setdefault("prefer", {})
+        if not isinstance(prefer, dict):
+            raise ConfigError("routing.prefer must be a table")
+        for task, keys in prefer.items():
+            _string_list(keys, f"routing.prefer.{task}")
 
         cache = cfg.setdefault("cache", {})
         if not isinstance(cache, dict):
