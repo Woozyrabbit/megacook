@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from megacook.config import ConfigError, validate
+from megacook.config import ConfigError, DEFAULT_TEMPLATE, validate
 from megacook.heartbeat import (
     Heartbeat, HeartbeatError, classify_peer, decode_message, encode_message,
     sign_payload,
@@ -51,6 +51,19 @@ def hb_cfg(cfg, tmp_path, **overrides):
     return validate(cfg)
 
 
+def test_check_config_warns_when_takeover_is_set(cfg, tmp_path, capsys):
+    from megacook.cli import main
+    path = tmp_path / "config.toml"
+    text = DEFAULT_TEMPLATE.read_text().replace(
+        'state_dir = "~/.local/state/megacook"', f'state_dir = "{cfg["server"]["state_dir"]}"')
+    text = text.replace('takeover_command = ""', 'takeover_command = "true"', 1)
+    path.write_text(text)
+    assert main(["check-config", "--config", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "split-brain" in out.lower() or "partition" in out.lower()
+    assert "configuration OK" in out
+
+
 def test_default_config_disables_heartbeat(cfg):
     loaded = validate(cfg)
     assert loaded["heartbeat"]["enabled"] is False
@@ -70,6 +83,8 @@ def test_heartbeat_peer_address_comes_from_config(cfg, tmp_path):
     {"peer_url": "http://user:pass@bigz.local:8788"},
     {"secret_env": "not a var"},
     {"miss_threshold": 0},
+    {"miss_threshold": 2},
+    {"down_threshold": 2},
 ])
 def test_heartbeat_config_rejects_unsafe_settings(cfg, tmp_path, change):
     with pytest.raises(ConfigError):
@@ -263,6 +278,7 @@ def test_peer_down_alerts_once_and_can_take_over_locally(cfg, tmp_path):
     loaded = hb_cfg(
         cfg, tmp_path,
         takeover_command=[str(takeover), str(takeover_out)],
+        takeover_priority="primary",
     )
     loaded["alert"] = {
         "hook": [str(alert_hook), str(alert_log)],

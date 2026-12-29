@@ -44,6 +44,7 @@ OPTIONAL_DEFAULTS = {
         "secret_env": "MEGACOOK_HEARTBEAT_SECRET",
         "on_peer_down": "",
         "takeover_command": "",
+        "takeover_priority": "secondary",
         "hook_timeout_seconds": 15,
     },
     "backup": {
@@ -220,11 +221,16 @@ def validate(cfg: dict) -> dict:
         if not isinstance(h.get("peer_url"), str):
             raise ConfigError("heartbeat.peer_url must be a string")
         _peer_url(h["peer_url"])
-        for key in ("interval_seconds", "miss_threshold", "down_threshold", "max_skew_seconds",
-                    "hook_timeout_seconds"):
-            _int(h, key, 1)
+        _int(h, "interval_seconds", 1)
+        _int(h, "max_skew_seconds", 1)
+        _int(h, "hook_timeout_seconds", 1)
+        for key in ("miss_threshold", "down_threshold"):
+            if isinstance(h.get(key), bool) or not isinstance(h.get(key), int) or h[key] < 3:
+                raise ConfigError(f"heartbeat.{key} must be an integer >= 3")
         if h["down_threshold"] < h["miss_threshold"]:
             raise ConfigError("heartbeat.down_threshold must be >= miss_threshold")
+        if h.get("takeover_priority") not in ("primary", "secondary"):
+            raise ConfigError("heartbeat.takeover_priority must be primary or secondary")
         if not isinstance(h.get("secret_env"), str) or not ENV_NAME.fullmatch(h["secret_env"]):
             raise ConfigError("heartbeat.secret_env must name one environment variable")
         _command(h.get("on_peer_down"), "heartbeat.on_peer_down")
