@@ -66,8 +66,9 @@ def _extra_providers(cfg: dict) -> dict:
             raise ConfigError(f"extra_providers.{name} must be an https base URL string")
         base = base.rstrip("/")
         parts = urllib.parse.urlsplit(base)
-        if (parts.scheme != "https" or not parts.netloc or parts.username or parts.password
-                or parts.query or parts.fragment or any(c.isspace() for c in base)):
+        if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+                or parts.query or parts.fragment or "@" in base or "\\" in base
+                or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in base)):
             raise ConfigError(
                 f"extra_providers.{name} must be an https base URL with no credentials, query or fragment"
             )
@@ -103,7 +104,10 @@ def validate(cfg: dict) -> dict:
                 raise ConfigError(f"unknown provider {name}; allowed: {', '.join(allowed)}")
             if not isinstance(p.get("enabled", True), bool):
                 raise ConfigError(f"{name}.enabled must be boolean")
-            base = str(p.get("base_url", "")).rstrip("/")
+            raw_base = p.get("base_url")
+            if not isinstance(raw_base, str):
+                raise ConfigError(f"{name}.base_url must be a string")
+            base = raw_base.rstrip("/")
             if base != allowed[name]:
                 raise ConfigError(f"{name}: base_url must be the verified endpoint {allowed[name]}")
             p["base_url"] = base
