@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """zc — shared-awareness CLI for the Jarvis bots (atlas, sentinel, bigz).
 
 State lives in a coordination directory (default ``~/zenith-coord``, override
