@@ -8,9 +8,10 @@ Kernel, Breaker, Ship, Receipt, Parallax), one prompt file each under
     -> Receipt checks reality -> (PASS: Helm GO/STOP)  /  (BLOCK: retry Forge once)
 
 Outputs are written to a run directory (never sent anywhere).  Each role is routed
-to a configured FREE megacook model; Wraith and Receipt must run on a different model
-family from the authors (Helm/Forge), enforced before the call.  The run takes a
-claim on the shared zc board under the bigz identity when a board is reachable.
+to a configured FREE megacook model; Wraith, Breaker and Receipt must run on a
+different model family from the authors (Helm/Forge), enforced before the call and
+on the model the router reports.  The run takes a claim on the shared zc board
+under the bigz identity when a board is reachable.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from importlib import resources
 from pathlib import Path
 
 from . import zc as coord
@@ -122,12 +124,12 @@ ROLE_PROFILES = {
     },
 }
 
-# Wraith and Receipt must never share a model family with Helm/Forge (real independence).
-INDEPENDENT_ROLES = ("wraith", "receipt")
+# Checker gates must never share a model family with the authors (real independence).
+INDEPENDENT_ROLES = ("wraith", "breaker", "receipt")
 
 SAFETY_RULES = """HARD LIMITS (no exceptions):
-- No sending to anyone except Zenith; a crew run never sends at all. Outputs stay in
-  the local run files only, never in chat, email, webhooks or messages.
+- No sending at all: a crew run never emails, messages, posts, or calls anyone; outputs
+  stay in the local run files only, never in chat, webhook or other messages.
 - Never spend money, never sign up for paid tiers, never leave the free megacook models.
 - Never contact GP, DWP, council, or any third party.
 - No secrets, credentials, keys, card numbers or personal identifiers (NI/NHS) in logs,
@@ -140,8 +142,16 @@ SAFETY_RULES = """HARD LIMITS (no exceptions):
   numbers, file contents or successful outcomes.
 """
 
-VERDICT_RE = re.compile(r"VERDICT:\s*(PASS|BLOCK)", re.IGNORECASE)
-DECISION_RE = re.compile(r"DECISION:\s*(GO|STOP)", re.IGNORECASE)
+VERDICT_RE = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*|__|`)?[ \t]*VERDICT:[ \t]*(?:\*\*|__|`)?[ \t]*"
+    r"(PASS|BLOCK)[ \t]*(?:\*\*|__|`)?[ \t]*\.?[ \t]*$", re.IGNORECASE | re.MULTILINE)
+DECISION_RE = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*|__|`)?[ \t]*DECISION:[ \t]*(?:\*\*|__|`)?[ \t]*"
+    r"(GO|STOP)[ \t]*(?:\*\*|__|`)?[ \t]*\.?[ \t]*$", re.IGNORECASE | re.MULTILINE)
+VERDICT_MENTION_RE = re.compile(r"\bVERDICT:[ \t]*(?:\*\*|__|`)?[ \t]*(PASS|BLOCK)\b",
+                                re.IGNORECASE)
+DECISION_MENTION_RE = re.compile(r"\bDECISION:[ \t]*(?:\*\*|__|`)?[ \t]*(GO|STOP)\b",
+                                 re.IGNORECASE)
 
 
 class CrewError(RuntimeError):
@@ -151,8 +161,8 @@ class CrewError(RuntimeError):
 def load_role_prompt(slug: str) -> str:
     if slug not in ROLE_PROFILES:
         raise CrewError(f"unknown crew role: {slug}")
-    path = Path(__file__).with_name("crew_roles") / f"{slug}.md"
     try:
+        path = resources.files("megacook").joinpath("crew_roles", f"{slug}.md")
         text = path.read_text(encoding="utf-8").strip()
     except OSError as e:
         raise CrewError(f"missing role prompt for {slug}: {e}") from e
@@ -197,17 +207,27 @@ def available_free_models(cfg: dict) -> dict:
 
 
 def role_candidates(slug: str, cfg: dict, exclude_families=()) -> list:
-    """Ordered free model candidates for a role, filtered to independent families."""
+    """Ordered free model candidates for a role, filtered to independent families.
+
+    A ``[roles.<slug>].model`` route in the config is honoured first, provided it
+    names a configured free model and does not collapse checker independence.
+    """
     avail = available_free_models(cfg)
     excluded = set(exclude_families or ())
     ordered = []
+
+    def add(model):
+        info = avail.get(model)
+        if info and info["family"] not in excluded and model not in ordered:
+            ordered.append(model)
+
+    role_cfg = (cfg.get("roles") or {}).get(slug) or {}
+    if isinstance(role_cfg, dict) and isinstance(role_cfg.get("model"), str):
+        add(role_cfg["model"])
     for m in ROLE_PROFILES[slug]["prefs"]:
-        info = avail.get(m)
-        if info and info["family"] not in excluded and m not in ordered:
-            ordered.append(m)
-    for m, info in avail.items():
-        if info["family"] not in excluded and m not in ordered:
-            ordered.append(m)
+        add(m)
+    for m in avail:
+        add(m)
     return ordered
 
 
@@ -228,12 +248,31 @@ def _excerpt(text: str, limit: int = 3200) -> str:
     return text[:limit] + f"\n[excerpt truncated; {len(text) - limit} more chars in the run file]"
 
 
+def _standalone(text: str, regex, mention_re, label: str):
+    """Parse one verdict/decision line that must stand alone.
+
+    Fail closed on inline mentions (for example "I cannot give VERDICT: PASS
+    until evidence exists"), multiple lines, or trailing words.
+    """
+    matches = list(regex.finditer(text or ""))
+    if not matches:
+        if mention_re.search(text or ""):
+            return None, f"{label} mentioned inline, not on its own line"
+        return None, f"no {label} line"
+    if len(matches) != 1:
+        return None, f"multiple {label} lines"
+    return matches[0].group(1).upper(), None
+
+
 def _verdict(text: str):
-    found = list(VERDICT_RE.finditer(text or ""))
-    if not found:
-        return "BLOCK", "no VERDICT line"
-    m = found[-1]
-    return m.group(1).upper(), None
+    value, why = _standalone(text, VERDICT_RE, VERDICT_MENTION_RE, "VERDICT")
+    if value is None:
+        return "BLOCK", why
+    return value, None
+
+
+def _decision(text: str):
+    return _standalone(text, DECISION_RE, DECISION_MENTION_RE, "DECISION")
 
 
 class RouterClient:
@@ -316,7 +355,6 @@ def run_crew(goal: str, client, *, cfg: dict, out_root=None, coord_dir=None,
     out = Path(out) / run_id if Path(out).name != run_id else Path(out)
     out.mkdir(parents=True, exist_ok=True)
     item = run_id
-    task_id = run_id
 
     claim_rc = _coord_action("claim", item, "crew run planning", coord_dir)
     if claim_rc == 10:
@@ -347,10 +385,11 @@ def run_crew(goal: str, client, *, cfg: dict, out_root=None, coord_dir=None,
                                 f"from the authors ({', '.join(sorted(exclude))})")
             raise CrewError(f"{role}: no configured free model available")
         last = None
+        call_task = f"{run_id}:{role}"
         for model in cands:
             t0 = time.monotonic()
             try:
-                text, used = client.complete(role, model, messages, task_id)
+                text, used = client.complete(role, model, messages, call_task)
             except Exception as e:  # client errors are already sanitised CrewErrors
                 calls.append({"role": role, "model": model, "ok": False,
                               "seconds": round(time.monotonic() - t0, 2),
@@ -358,6 +397,14 @@ def run_crew(goal: str, client, *, cfg: dict, out_root=None, coord_dir=None,
                 last = e
                 continue
             used = used or model
+            if exclude and model_family(used) in exclude:
+                # The router may fail over to an author-family model; never accept it
+                # as an independent verdict.
+                calls.append({"role": role, "model": used, "ok": False,
+                              "seconds": round(time.monotonic() - t0, 2),
+                              "error": "independence:" + model_family(used)})
+                last = CrewError(f"{role}: router answered on author family {model_family(used)}")
+                continue
             calls.append({"role": role, "model": used, "ok": True,
                           "seconds": round(time.monotonic() - t0, 2),
                           "chars": len(text)})
@@ -446,8 +493,7 @@ def run_crew(goal: str, client, *, cfg: dict, out_root=None, coord_dir=None,
                           "DECISION: GO or DECISION: STOP.")
             decision_txt, _ = ask("helm", final_user)
             write("06-helm-decision.md", decision_txt)
-            m = list(DECISION_RE.finditer(decision_txt))
-            decision = m[-1].group(1).upper() if m else None
+            decision, _decision_why = _decision(decision_txt)
             status = "complete" if decision == "GO" else "stopped"
         else:
             write("06-helm-decision.md",
@@ -458,11 +504,18 @@ def run_crew(goal: str, client, *, cfg: dict, out_root=None, coord_dir=None,
         coord_note = ("crew run complete: report ready" if status == "complete"
                       else "crew run blocked: see report" if status == "blocked"
                       else "crew run stopped by Helm")
-        final_rc = _coord_action("done" if status == "complete" else "release",
-                                 item, coord_note, coord_dir)
-        coordinator = ("claimed, " + ("done" if status == "complete" else "released")
-                       if claimed else ("skipped" if claim_rc is None else "unclaimed"))
-        _ = final_rc
+        final_action = "done" if status == "complete" else "release"
+        final_word = "done" if status == "complete" else "released"
+        final_rc = _coord_action(final_action, item, coord_note, coord_dir)
+        if claimed:
+            if final_rc == 0:
+                coordinator = "claimed, " + final_word
+            elif final_rc is None:
+                coordinator = "claimed, final update failed (no route)"
+            else:
+                coordinator = f"claimed, final update failed (rc {final_rc})"
+        else:
+            coordinator = "skipped" if claim_rc is None else "unclaimed"
 
         report = [f"# Crew run {run_id}", "",
                   f"- Status: **{status}** (Helm decision: {decision or 'none'})",
