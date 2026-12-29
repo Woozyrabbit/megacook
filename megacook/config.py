@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import stat
 import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -115,6 +116,29 @@ def _num(d, key, minimum=0, strict=False):
         raise ConfigError(f"{key} must be a finite number")
     if v < minimum or (strict and v == minimum):
         raise ConfigError(f"invalid value for {key}")
+
+
+def check_owner_only(path: Path, what: str) -> None:
+    try:
+        st = path.stat()
+    except OSError as e:
+        raise ConfigError(f"{what} is not readable: {e}") from e
+    if st.st_uid != os.getuid():
+        raise ConfigError(f"{what} must be owned by the running user")
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise ConfigError(f"{what} must not be group- or world-writable")
+
+
+def check_config_permissions(path) -> Path:
+    p = Path(path).expanduser()
+    check_owner_only(p, f"config file {p}")
+    check_owner_only(p.parent, f"config directory {p.parent}")
+    return p
+
+
+def _string_list(value, key):
+    if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() or x != x.strip() for x in value):
+        raise ConfigError(f"{key} must be an array of non-empty strings")
 
 
 def validate(cfg: dict) -> dict:
@@ -249,6 +273,48 @@ def validate(cfg: dict) -> dict:
         alert = cfg["alert"]
         _command(alert.get("hook"), "alert.hook")
         _num(alert, "timeout_seconds", 0, True)
+
+        sec = cfg.setdefault("security", {})
+        if not isinstance(sec, dict):
+            raise ConfigError("security must be a table")
+        sec.setdefault("kill_switch_path", "~/.config/megacook/kill-switch")
+        if not isinstance(sec["kill_switch_path"], str) or not sec["kill_switch_path"].strip():
+            raise ConfigError("security.kill_switch_path must be a non-empty path")
+        sec.setdefault("send_tool_policy", "flag")
+        if sec["send_tool_policy"] not in ("off", "flag", "block"):
+            raise ConfigError("security.send_tool_policy must be off, flag or block")
+        sec.setdefault("send_tool_names", [
+            "send_email", "send_mail", "email_send", "smtp_send", "mail_send",
+            "send_message", "post_message", "send_sms", "publish_post",
+        ])
+        _string_list(sec["send_tool_names"], "security.send_tool_names")
+        sec.setdefault("private_providers", [])
+        _string_list(sec["private_providers"], "security.private_providers")
+        for name in sec["private_providers"]:
+            if name not in providers:
+                raise ConfigError(f"security.private_providers: unknown provider {name}")
+        sec.setdefault("redact_denylist", [])
+        if not isinstance(sec["redact_denylist"], list) or any(not isinstance(x, str) for x in sec["redact_denylist"]):
+            raise ConfigError("security.redact_denylist must be an array of strings")
+        sec.setdefault("redact_denylist_file", "")
+        if not isinstance(sec["redact_denylist_file"], str):
+            raise ConfigError("security.redact_denylist_file must be a string")
+        sec.setdefault("private_markers", [])
+        if not isinstance(sec["private_markers"], list) or any(not isinstance(x, str) for x in sec["private_markers"]):
+            raise ConfigError("security.private_markers must be an array of strings")
+
+        sg = cfg.setdefault("sendguard", {})
+        if not isinstance(sg, dict):
+            raise ConfigError("sendguard must be a table")
+        sg.setdefault("owner_email", "")
+        sg.setdefault("owner_email_env", "MEGACOOK_OWNER_EMAIL")
+        sg.setdefault("plus_addressing", "exact")
+        if sg["plus_addressing"] not in ("exact", "strip"):
+            raise ConfigError("sendguard.plus_addressing must be exact or strip")
+        if not isinstance(sg["owner_email"], str):
+            raise ConfigError("sendguard.owner_email must be a string")
+        if not isinstance(sg["owner_email_env"], str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", sg["owner_email_env"]):
+            raise ConfigError("sendguard.owner_email_env must name one environment variable")
     except ConfigError:
         raise
     except (KeyError, TypeError, AttributeError, ValueError) as e:
@@ -261,7 +327,7 @@ def config_path(path=None) -> Path:
 
 
 def load(path=None) -> dict:
-    p = config_path(path)
+    p = check_config_permissions(config_path(path))
     with p.open("rb") as f:
         return validate(tomllib.load(f))
 

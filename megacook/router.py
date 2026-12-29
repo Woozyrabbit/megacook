@@ -6,12 +6,18 @@ import math
 import os
 import random
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
 
 from .config import ConfigError, check_free
+from .privacy import (
+    agent_identity, classify_trust, kill_switch_on, load_denylist, redact_messages,
+)
+from .sendtools import find_send_tools
 from .store import model_key
+from .untrusted import wrap_tool_messages
 
 log = logging.getLogger("megacook")
 
@@ -113,6 +119,40 @@ def raise_embedded(obj):
         raise UpstreamError(code, message=f"upstream embedded error {code}")
 
 
+class SendToolStream:
+    """Inspect streamed chunks for send-type tool calls without buffering the stream."""
+
+    def __init__(self, inner, router):
+        self.inner = inner
+        self.router = router
+
+    def __iter__(self):
+        for event in self.inner:
+            policy = self.router.cfg.get("security", {}).get("send_tool_policy", "flag")
+            if policy != "off":
+                try:
+                    data = []
+                    for line in event.decode("utf-8").splitlines():
+                        if line.startswith("data:"):
+                            data.append(line[5:].lstrip())
+                    text = chr(10).join(data)
+                    if text and text.strip() != "[DONE]":
+                        obj = json.loads(text)
+                        self.router._inspect_send_tools(obj)
+                except RequestError:
+                    self.inner.close()
+                    raise
+                except (ValueError, UnicodeDecodeError):
+                    pass
+            yield event
+
+    def close(self):
+        self.inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
 class Stream:
     def __init__(self, resp, events, prefix, finish):
         self.resp = resp
@@ -167,6 +207,15 @@ class Router:
         self.transport = transport or http_transport
         self.env = os.environ if env is None else env
         self.rand = rand
+        self._local = threading.local()
+
+    @property
+    def last_flags(self):
+        return getattr(self._local, "flags", {})
+
+    @last_flags.setter
+    def last_flags(self, value):
+        self._local.flags = value
 
     def credentials(self, provider):
         return credentials(self.cfg, provider, self.env)
@@ -212,6 +261,8 @@ class Router:
             raise RequestError(400, "model refused", "model_not_allowed")
         check_free(provider, m)
         payload = {k: v for k, v in body.items() if k in ALLOWED}
+        if isinstance(payload.get("messages"), list):
+            payload["messages"] = wrap_tool_messages(payload["messages"])
         payload["model"] = mid
         cap = m["max_output_tokens"]
         requested = [body[k] for k in ("max_tokens", "max_completion_tokens") if body.get(k) is not None]
@@ -234,9 +285,11 @@ class Router:
             )
         return payload, neurons
 
-    def complete(self, body):
+    def complete(self, body, headers=None):
         if not isinstance(body, dict):
             raise RequestError(400, "request body must be a JSON object")
+        if kill_switch_on(self.cfg):
+            raise RequestError(503, "kill switch is active; refusing external model calls", "kill_switch")
         requested = body.get("model", "auto")
         candidates = self.resolve(requested)
         if not isinstance(body.get("messages"), list) or not body["messages"]:
@@ -255,13 +308,28 @@ class Router:
             ):
                 raise RequestError(400, "only client-side function tools are allowed")
 
-        streaming = body.get("stream", False)
+        work = dict(body)
+        trust = classify_trust(work, headers, self.cfg)
+        agent = agent_identity(work, headers)
+        self.last_flags = {"trust": trust, "agent": agent, "send_tools": []}
+        terms = load_denylist(self.cfg)
+        if terms:
+            work["messages"] = redact_messages(work["messages"], terms)
+        if trust == "private":
+            allowed = set(self.cfg.get("security", {}).get("private_providers") or [])
+            candidates = [(p, m) for p, m in candidates if p in allowed]
+            if not candidates:
+                raise RequestError(
+                    403, "private request refused: no allowlisted provider is available",
+                    "private_provider_required")
+
+        streaming = work.get("stream", False)
         errors = []
         for provider, mid in candidates:
             key, base = self.credentials(provider)
             if not key:
                 continue
-            prepared = self.prepare(body, provider, mid)
+            prepared = self.prepare(work, provider, mid)
             if prepared is None:
                 errors.append(f"{model_key(provider, mid)}: request too large")
                 continue
@@ -305,6 +373,7 @@ class Router:
                     raise_embedded(obj)
                     if not isinstance(obj.get("choices"), list) or not obj["choices"]:
                         raise UpstreamError(502, message="upstream response has no choices")
+                    self._inspect_send_tools(obj)
                     finish(True, None)
                     resp.close()
                     return model_key(provider, mid), obj
@@ -326,6 +395,7 @@ class Router:
                 stream = Stream(resp, events, prefix, finish)
                 stream.finished = finished
                 stream.done = done
+                stream = SendToolStream(stream, self)
                 return model_key(provider, mid), stream
             except RequestError:
                 if resp is not None:
@@ -342,6 +412,18 @@ class Router:
         if errors:
             message += "; " + "; ".join(errors)
         raise RequestError(status, message, "no_free_model_available")
+
+    def _inspect_send_tools(self, obj):
+        policy = self.cfg.get("security", {}).get("send_tool_policy", "flag")
+        if policy == "off":
+            return
+        names = find_send_tools(obj, self.cfg.get("security", {}).get("send_tool_names"))
+        if not names:
+            return
+        self.last_flags["send_tools"] = names
+        log.warning("send-type tool call in model output: %s", ", ".join(names))
+        if policy == "block":
+            raise RequestError(403, "send-type tool call blocked by policy", "send_tool_blocked")
 
     def _failure(self, provider, mid, latency, error):
         if isinstance(error, UpstreamError):
