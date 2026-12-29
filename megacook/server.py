@@ -86,6 +86,8 @@ def make_server(router, port=None):
                 self.send_header("X-Megacook-Send-Tool", "flagged")
             if flags.get("trust"):
                 self.send_header("X-Megacook-Trust", flags["trust"])
+            if flags.get("cache"):
+                self.send_header("X-Megacook-Cache", flags["cache"])
             self.end_headers()
             self.wfile.write(data)
 
