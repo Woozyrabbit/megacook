@@ -113,6 +113,18 @@ that moment and answers "Jarvis" until the token expires or moves.
   (base64 Ed25519 over canonical JSON: sorted keys, no whitespace, entry without `sig`,
   UTF-8). A bot whose key lives on another machine signs locally and passes `--ts`,
   `--key-id`, `--sig` (and `--since` for `active`) so the exact bytes are reproducible.
+- Remote signer (two-step): `zc [--bot B] sign <write args...>` runs on the bot's own
+  machine where its private key lives; it builds the exact entry (same cleaning as the
+  write path, timestamp now), signs it and prints one JSON line without touching any
+  ledger. Pipe or pass that line to `zc append-signed [- | 'JSON']` on the machine with
+  the shared directory: it requires the signature to verify against the bot's current
+  registered key — a forgery, unknown key or tampered field is refused exit 12 and
+  nothing is written — then appends under the flock with the usual guard, token
+  (`--on-behalf`, exit 11/3) rules. `sign` supports `claim`, `done`, `release`, `event`,
+  `handoff`, `review`, `active` (pass `--since <existing since>` when renewing a live
+  token; a new token's since must be within 5 minutes of now). `claim --force` cannot be
+  pre-signed because the server rewrites its note. The JSON entry is written verbatim,
+  so `verify` shows it `signed-ok` without a grace-period flag.
 - Verification is **advisory and never blocks**: `zc verify [--json]` labels every entry
   in `claims.jsonl`, `timeline.jsonl`, `reviews.jsonl` and `active.json` as `signed-ok`,
   `unsigned` or `BAD-SIG` (forged bot name, unknown key, or tampered content), exits 0
