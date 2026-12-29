@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
+from .cache import Inflight, ResponseCache, cache_key, cache_opt_out
 from .config import ConfigError, check_free
 from .privacy import (
     agent_identity, classify_trust, kill_switch_on, load_denylist, redact_messages,
@@ -29,7 +30,7 @@ ALLOWED = {
     "parallel_tool_calls", "response_format", "frequency_penalty", "presence_penalty",
     "stream", "stream_options", "n", "reasoning_effort", "max_tokens", "max_completion_tokens",
 }
-IGNORED = {"model", "user", "metadata", "store"}
+IGNORED = {"model", "user", "metadata", "store", "cache"}
 
 
 class RequestError(Exception):
@@ -375,6 +376,14 @@ class Router:
         self.env = os.environ if env is None else env
         self.rand = rand
         self._local = threading.local()
+        c = cfg.get("cache") or {}
+        self.cache = ResponseCache(
+            ttl_seconds=c.get("ttl_seconds", 300),
+            max_entries=c.get("max_entries", 256),
+            max_bytes=c.get("max_bytes", 8 * 1024 * 1024),
+            clock=store.clock,
+        )
+        self.inflight = Inflight()
 
     @property
     def last_flags(self):
@@ -526,6 +535,41 @@ class Router:
                     "private_provider_required")
 
         streaming = work.get("stream", False)
+        cache_cfg = self.cfg.get("cache") or {}
+        use_cache = bool(cache_cfg.get("enabled", True)) and not streaming and not cache_opt_out(body, headers)
+        slot = None
+        ckey = None
+        if use_cache:
+            ckey = cache_key(work, agent, trust)
+            hit = self.cache.get(ckey)
+            if hit is not None:
+                self.last_flags["cache"] = "hit"
+                return hit["model"], hit["body"]
+            leader, slot = self.inflight.lead(ckey)
+            if not leader:
+                try:
+                    selected, obj = self.inflight.wait(slot, self.cfg["server"]["timeout_seconds"])
+                except RequestError:
+                    raise
+                except Exception as e:
+                    raise RequestError(503, str(e), "no_free_model_available") from e
+                self.last_flags["cache"] = "coalesced"
+                return selected, obj
+        try:
+            selected, result = self._complete_upstream(work, candidates, streaming)
+            if use_cache and isinstance(result, dict):
+                self.cache.put(ckey, {"model": selected, "body": result})
+            if slot is not None:
+                self.inflight.finish(ckey, slot, result=(selected, result))
+            if use_cache:
+                self.last_flags["cache"] = "miss"
+            return selected, result
+        except Exception as e:
+            if slot is not None:
+                self.inflight.finish(ckey, slot, error=e)
+            raise
+
+    def _complete_upstream(self, work, candidates, streaming):
         errors = []
         for provider, mid in candidates:
             if task_id and self.store.task_attempts(task_id) >= max_attempts:
@@ -546,13 +590,13 @@ class Router:
             started = time.monotonic()
             resp = None
             try:
-                headers = {
+                req_headers = {
                     "Authorization": f"Bearer {key}",
                     "Content-Type": "application/json",
                     "Accept": "text/event-stream" if streaming else "application/json",
                     "User-Agent": "megacook/0.2.0",
                 }
-                resp = self.transport(provider, base + "/chat/completions", payload, headers,
+                resp = self.transport(provider, base + "/chat/completions", payload, req_headers,
                                       self.cfg["server"]["timeout_seconds"])
                 status = getattr(resp, "status", 200)
                 if status != 200:
@@ -708,6 +752,7 @@ class Router:
             "usage": self.store.usage_summary(),
             "tasks": self.store.task_summary(),
             "prefix": self.store.prefix_summary(),
+            "cache": self.cache.snapshot(),
         }
 
 

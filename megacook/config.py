@@ -359,6 +359,19 @@ def validate(cfg: dict) -> dict:
         if not isinstance(sec["private_markers"], list) or any(not isinstance(x, str) for x in sec["private_markers"]):
             raise ConfigError("security.private_markers must be an array of strings")
 
+        cache = cfg.setdefault("cache", {})
+        if not isinstance(cache, dict):
+            raise ConfigError("cache must be a table")
+        cache.setdefault("enabled", True)
+        if not isinstance(cache["enabled"], bool):
+            raise ConfigError("cache.enabled must be boolean")
+        cache.setdefault("ttl_seconds", 300)
+        _num(cache, "ttl_seconds", 0, True)
+        cache.setdefault("max_entries", 256)
+        _int(cache, "max_entries", 1)
+        cache.setdefault("max_bytes", 8 * 1024 * 1024)
+        _int(cache, "max_bytes", 1)
+
         sg = cfg.setdefault("sendguard", {})
         if not isinstance(sg, dict):
             raise ConfigError("sendguard must be a table")
