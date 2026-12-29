@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import json
+import logging
+import signal
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from .router import RequestError, Stream
+
+log = logging.getLogger("megacook")
+
+
+# Upper bound on simultaneously open client connections (each is a thread).
+# Hermes runs at most 8 workers; excess local connections get 503 instead of
+# growing threads and memory without limit on a swap-full rig.
+MAX_CONNECTIONS = 32
+
+_BUSY = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+         b"Connection: close\r\n")
+_BUSY_BODY = b'{"error":{"message":"too many concurrent requests","type":"megacook_error","code":"busy"}}'
+_BUSY += b"Content-Length: " + str(len(_BUSY_BODY)).encode() + b"\r\n\r\n" + _BUSY_BODY
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    # Absorb bursts in the accept queue so excess connections receive the 503
+    # response instead of a TCP reset.
+    request_queue_size = 128
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            try:
+                request.settimeout(2)
+                request.sendall(_BUSY)
+                # Close gracefully: drain what the client already sent so the
+                # 503 is delivered instead of being dropped by a TCP reset.
+                request.shutdown(socket.SHUT_WR)
+                while request.recv(65536):
+                    pass
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
+def make_server(router, port=None):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "megacook"
+        sys_version = ""
+        timeout = 180
+
+        def log_message(self, fmt, *args):
+            # Avoid logging request URLs, headers, prompts or credentials.
+            pass
+
+        def send_json(self, status, obj, selected=None):
+            data = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            if selected:
+                self.send_header("X-Megacook-Model", selected)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def guard(self):
+            port = self.server.server_address[1]
+            host = (self.headers.get("Host") or "").lower()
+            if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+                raise RequestError(403, "invalid Host header", "forbidden")
+            if self.headers.get("Origin") is not None:
+                raise RequestError(403, "browser origins are not allowed", "forbidden")
+
+        def error(self, e):
+            self.send_json(e.status, {"error": {
+                "message": str(e), "type": "megacook_error", "code": e.code}})
+
+        def do_GET(self):
+            try:
+                self.guard()
+                path = urlsplit(self.path).path
+                if path == "/health":
+                    configured = [p for p, c in router.cfg["providers"].items()
+                                  if c.get("enabled", True) and router.credentials(p)[0]]
+                    self.send_json(200, {"status": "ok", "free_only": True,
+                                         "configured_providers": configured})
+                elif path == "/v1/models":
+                    self.send_json(200, router.list_models())
+                elif path == "/stats":
+                    self.send_json(200, router.stats())
+                else:
+                    raise RequestError(404, "not found", "not_found")
+            except RequestError as e:
+                self.error(e)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                log.error("GET failed (%s)", type(e).__name__)
+                self.error(RequestError(500, "internal error", "internal_error"))
+
+        def do_POST(self):
+            stream = None
+            started = False
+            try:
+                self.guard()
+                if urlsplit(self.path).path != "/v1/chat/completions":
+                    raise RequestError(404, "not found", "not_found")
+                if self.headers.get("Transfer-Encoding"):
+                    raise RequestError(400, "transfer encoding is not supported")
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype != "application/json":
+                    raise RequestError(415, "Content-Type must be application/json")
+                try:
+                    length = int(self.headers.get("Content-Length", ""))
+                except ValueError:
+                    raise RequestError(411, "Content-Length required") from None
+                if length <= 0:
+                    raise RequestError(400, "empty request body")
+                if length > router.cfg["server"]["max_body_bytes"]:
+                    raise RequestError(413, "request body too large")
+                try:
+                    body = json.loads(self.rfile.read(length))
+                except (ValueError, UnicodeDecodeError):
+                    raise RequestError(400, "invalid JSON") from None
+                selected, result = router.complete(body)
+                if not isinstance(result, Stream):
+                    self.send_json(200, result, selected)
+                    return
+                stream = result
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Megacook-Model", selected)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                started = True
+                iterator = iter(stream)
+                try:
+                    while True:
+                        try:
+                            event = next(iterator)
+                        except StopIteration:
+                            break
+                        self.wfile.write(event)
+                        self.wfile.flush()
+                finally:
+                    iterator.close()
+            except RequestError as e:
+                if not started:
+                    self.error(e)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                log.error("POST failed (%s)", type(e).__name__)
+                if started:
+                    try:
+                        payload = {"error": {"message": "upstream stream interrupted",
+                                             "type": "megacook_error", "code": "stream_error"}}
+                        self.wfile.write(b"data: " + json.dumps(payload).encode()  + bytes([10, 10]))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                else:
+                    self.error(RequestError(500, "internal error", "internal_error"))
+            finally:
+                if stream is not None:
+                    stream.close()
+
+    return Server(("127.0.0.1", router.cfg["server"]["port"] if port is None else port), Handler)
+
+
+def serve(router):
+    server = make_server(router)
+
+    def stop(*_):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    log.info("megacook listening on http://127.0.0.1:%d/v1", server.server_address[1])
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()

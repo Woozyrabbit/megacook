@@ -1,0 +1,423 @@
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import random
+import re
+import time
+import urllib.error
+import urllib.request
+
+from .config import ConfigError, check_free
+from .store import model_key
+
+log = logging.getLogger("megacook")
+
+# Only forward ordinary chat parameters. Routing controls such as models, route,
+# provider, plugins and provider-hosted tools can bypass the free-only allowlist.
+ALLOWED = {
+    "messages", "temperature", "top_p", "stop", "seed", "tools", "tool_choice",
+    "parallel_tool_calls", "response_format", "frequency_penalty", "presence_penalty",
+    "stream", "stream_options", "n", "reasoning_effort", "max_tokens", "max_completion_tokens",
+}
+IGNORED = {"model", "user", "metadata", "store"}
+
+
+class RequestError(Exception):
+    def __init__(self, status, message, code="invalid_request"):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+class UpstreamError(Exception):
+    def __init__(self, status, retry_after=None, message=None):
+        self.status = status
+        self.retry_after = retry_after
+        super().__init__(message or (f"HTTP {status}" if status else "upstream connection error"))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def http_transport(provider, url, payload, headers, timeout):
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        return opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        retry = e.headers.get("Retry-After") if e.headers else None
+        e.close()
+        raise UpstreamError(e.code, retry) from None
+
+
+def header(resp, name):
+    h = getattr(resp, "headers", None) or {}
+    return h.get(name)
+
+
+def sse_events(resp):
+    lines = []
+    size = 0
+    while True:
+        line = resp.readline(1024 * 1024 + 1)
+        if not line:
+            if lines:
+                yield b"".join(lines) + bytes([10])
+            return
+        size += len(line)
+        if size > 1024 * 1024:
+            raise UpstreamError(502, message="upstream stream event too large")
+        lines.append(line)
+        if line.strip() == b"":
+            yield b"".join(lines)
+            lines, size = [], 0
+
+
+def inspect_event(event):
+    """Return (done, finished, has_data), raising on embedded upstream errors."""
+    data = []
+    for line in event.decode("utf-8").splitlines():
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip())
+    if not data:
+        return False, False, False
+    text = chr(10).join(data)
+    if text.strip() == "[DONE]":
+        return True, True, True
+    obj = json.loads(text)
+    if not isinstance(obj, dict):
+        raise UpstreamError(502, message="invalid upstream stream")
+    raise_embedded(obj)
+    choices = obj.get("choices", [])
+    finished = isinstance(choices, list) and any(
+        isinstance(c, dict) and c.get("finish_reason") is not None for c in choices
+    )
+    return False, finished, True
+
+
+def raise_embedded(obj):
+    if obj.get("error"):
+        err = obj["error"]
+        code = err.get("code") if isinstance(err, dict) else None
+        try:
+            code = int(code)
+        except (TypeError, ValueError):
+            code = 502
+        if not 400 <= code <= 599:
+            code = 502
+        raise UpstreamError(code, message=f"upstream embedded error {code}")
+
+
+class Stream:
+    def __init__(self, resp, events, prefix, finish):
+        self.resp = resp
+        self.events = events
+        self.prefix = prefix
+        self.finish = finish
+        self.closed = False
+
+    def __iter__(self):
+        done = self.done
+        try:
+            for event in self.prefix:
+                yield event
+            if not done:
+                for event in self.events:
+                    d, f, _ = inspect_event(event)
+                    self.finished = self.finished or f
+                    yield event
+                    if d:
+                        done = True
+                        break
+            if not done and not self.finished:
+                raise UpstreamError(502, message="upstream stream ended prematurely")
+        except (BrokenPipeError, ConnectionResetError):
+            self.close()
+            raise
+        except GeneratorExit:
+            self.close()
+            raise
+        except Exception as e:
+            self.fail(e)
+            raise
+        else:
+            self.finish(True, None)
+            self.close()
+
+    def fail(self, e):
+        self.finish(False, e)
+        self.close()
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.resp.close()
+            self.resp = None
+
+
+class Router:
+    def __init__(self, cfg, store, transport=None, env=None, rand=random.random):
+        self.cfg = cfg
+        self.store = store
+        self.transport = transport or http_transport
+        self.env = os.environ if env is None else env
+        self.rand = rand
+
+    def credentials(self, provider):
+        return credentials(self.cfg, provider, self.env)
+
+    def models(self):
+        out = []
+        for name, p in self.cfg["providers"].items():
+            if not p.get("enabled", True):
+                continue
+            for m in p.get("models", []):
+                if m.get("enabled", True):
+                    check_free(name, m)
+                    out.append((name, m["id"]))
+        return out
+
+    def resolve(self, requested):
+        models = self.models()
+        if requested == "auto":
+            ranking = self.store.ranking(models)
+            return [(r["provider"], r["id"]) for r in ranking]
+        if isinstance(requested, str):
+            qualified = [(p, m) for p, m in models if model_key(p, m) == requested]
+            if qualified:
+                return qualified
+            bare = [(p, m) for p, m in models if m == requested]
+            if len(bare) == 1:
+                return bare
+            if len(bare) > 1:
+                raise RequestError(400, "ambiguous model id; use provider/model-id", "model_not_allowed")
+        raise RequestError(400, "model refused: not an explicitly configured free model", "model_not_allowed")
+
+    def list_models(self):
+        ids = ["auto"] + [model_key(p, m) for p, m in self.models()]
+        return {"object": "list", "data": [
+            {"id": x, "object": "model", "created": 0,
+             "owned_by": "megacook" if x == "auto" else x.split("/", 1)[0]} for x in ids
+        ]}
+
+    def prepare(self, body, provider, mid):
+        p = self.cfg["providers"][provider]
+        m = next((m for m in p.get("models", []) if m["id"] == mid), None)
+        if m is None or (provider, mid) not in self.models():
+            raise RequestError(400, "model refused", "model_not_allowed")
+        check_free(provider, m)
+        payload = {k: v for k, v in body.items() if k in ALLOWED}
+        payload["model"] = mid
+        cap = m["max_output_tokens"]
+        requested = [body[k] for k in ("max_tokens", "max_completion_tokens") if body.get(k) is not None]
+        for v in requested:
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise RequestError(400, "token limits must be positive integers")
+        output = min([cap] + requested)
+        payload.pop("max_completion_tokens", None)
+        payload["max_tokens"] = output
+        encoded = json.dumps(payload, ensure_ascii=False).encode()
+        if m.get("max_request_bytes") and len(encoded) > m["max_request_bytes"]:
+            return None
+        neurons = 0
+        if provider == "cloudflare":
+            # Conservative text estimate: one input token per two UTF-8 bytes.
+            input_estimate = math.ceil(len(encoded) / 2) + 64
+            neurons = math.ceil(
+                (input_estimate * m["input_neurons_per_million"]
+                 + output * m["output_neurons_per_million"]) / 1_000_000
+            )
+        return payload, neurons
+
+    def complete(self, body):
+        if not isinstance(body, dict):
+            raise RequestError(400, "request body must be a JSON object")
+        requested = body.get("model", "auto")
+        candidates = self.resolve(requested)
+        if not isinstance(body.get("messages"), list) or not body["messages"]:
+            raise RequestError(400, "messages must be a non-empty array")
+        unknown = set(body) - ALLOWED - IGNORED
+        if unknown:
+            raise RequestError(400, "unsupported request fields: " + ", ".join(sorted(unknown)))
+        if "stream" in body and not isinstance(body["stream"], bool):
+            raise RequestError(400, "stream must be boolean")
+        if body.get("n", 1) != 1:
+            raise RequestError(400, "only n=1 is supported")
+        tools = body.get("tools")
+        if tools is not None:
+            if not isinstance(tools, list) or any(
+                not isinstance(t, dict) or t.get("type") != "function" for t in tools
+            ):
+                raise RequestError(400, "only client-side function tools are allowed")
+
+        streaming = body.get("stream", False)
+        errors = []
+        for provider, mid in candidates:
+            key, base = self.credentials(provider)
+            if not key:
+                continue
+            prepared = self.prepare(body, provider, mid)
+            if prepared is None:
+                errors.append(f"{model_key(provider, mid)}: request too large")
+                continue
+            payload, neurons = prepared
+            if not self.store.consume(provider, mid, neurons):
+                continue
+            started = time.monotonic()
+            resp = None
+            try:
+                headers = {
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream" if streaming else "application/json",
+                    "User-Agent": "megacook/0.2.0",
+                }
+                resp = self.transport(provider, base + "/chat/completions", payload, headers,
+                                      self.cfg["server"]["timeout_seconds"])
+                status = getattr(resp, "status", 200)
+                if status != 200:
+                    raise UpstreamError(status, header(resp, "Retry-After"))
+
+                record_state = {"done": False}
+
+                def finish(success, error, provider=provider, mid=mid, started=started, record_state=record_state):
+                    if record_state["done"]:
+                        return
+                    record_state["done"] = True
+                    latency = time.monotonic() - started
+                    if success:
+                        self.store.record(provider, mid, True, latency)
+                    else:
+                        self._failure(provider, mid, latency, error)
+
+                if not streaming:
+                    raw = resp.read(16 * 1024 * 1024 + 1)
+                    if len(raw) > 16 * 1024 * 1024:
+                        raise UpstreamError(502, message="upstream response too large")
+                    obj = json.loads(raw)
+                    if not isinstance(obj, dict):
+                        raise UpstreamError(502, message="invalid upstream response")
+                    raise_embedded(obj)
+                    if not isinstance(obj.get("choices"), list) or not obj["choices"]:
+                        raise UpstreamError(502, message="upstream response has no choices")
+                    finish(True, None)
+                    resp.close()
+                    return model_key(provider, mid), obj
+
+                if "text/event-stream" not in (header(resp, "Content-Type") or "").lower():
+                    raise UpstreamError(502, message="upstream did not return an event stream")
+                events = sse_events(resp)
+                prefix = []
+                done = finished = False
+                for event in events:
+                    prefix.append(event)
+                    done, finished, has_data = inspect_event(event)
+                    if has_data:
+                        break
+                    if len(prefix) > 100:
+                        raise UpstreamError(502, message="upstream stream had no data")
+                else:
+                    raise UpstreamError(502, message="empty upstream stream")
+                stream = Stream(resp, events, prefix, finish)
+                stream.finished = finished
+                stream.done = done
+                return model_key(provider, mid), stream
+            except RequestError:
+                if resp is not None:
+                    resp.close()
+                raise
+            except Exception as e:
+                if resp is not None:
+                    resp.close()
+                latency = time.monotonic() - started
+                errors.append(f"{model_key(provider, mid)}: {self._failure(provider, mid, latency, e)}")
+
+        status = 503
+        message = "no free model is currently available (missing credentials, quota, cooldown, or upstream failure)"
+        if errors:
+            message += "; " + "; ".join(errors)
+        raise RequestError(status, message, "no_free_model_available")
+
+    def _failure(self, provider, mid, latency, error):
+        if isinstance(error, UpstreamError):
+            status = error.status
+            message = str(error)
+            retry = error.retry_after
+        elif isinstance(error, (json.JSONDecodeError, UnicodeDecodeError)):
+            status, message, retry = 502, "invalid upstream response", None
+        else:
+            status, message, retry = 0, f"upstream connection error ({type(error).__name__})", None
+        self.store.record(provider, mid, False, latency, message)
+        target = provider
+        minimum = 0
+        if status in (401, 402, 403):
+            minimum = self.cfg["server"]["backoff_max_seconds"]
+        elif status in (400, 404, 409, 413, 422):
+            # Request/model-specific rejection: don't cool other models on this provider.
+            target = model_key(provider, mid)
+            if status in (400, 413, 422):
+                log.warning("%s failed: %s", model_key(provider, mid), message)
+                return message
+        delay = self.store.cool(target, retry, self.rand(), minimum)
+        log.warning("%s failed: %s; %s cooling for %.1fs", model_key(provider, mid), message, target, delay)
+        return message
+
+    def stats(self):
+        ranking = self.store.ranking(self.models())
+        for r in ranking:
+            configured = bool(self.credentials(r["provider"])[0])
+            status = self.store.status(r["provider"], r["id"])
+            r.update(configured=configured, available=configured and status["available"],
+                     cooling_until=status["cooling_until"])
+        auto = self.store.get_state("autoscaler")
+        return {
+            "free_only": True,
+            "models": ranking,
+            "providers": self.store.quota_snapshot(),
+            "autoscaler": json.loads(auto) if auto else None,
+        }
+
+
+def credentials(cfg, provider, env=None):
+    env = os.environ if env is None else env
+    p = cfg["providers"][provider]
+    key = env.get(p["api_key_env"], "").strip()
+    base = p["base_url"]
+    if provider == "cloudflare":
+        account = env.get(p["account_id_env"], "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", account):
+            return "", base
+        base = base.replace("{account_id}", account)
+    if not key or chr(13) in key or chr(10) in key:
+        return "", base
+    return key, base
+
+
+def remaining_capacity(cfg, store, env=None):
+    """Estimate remaining daily requests, counting shared provider pools only once."""
+    snap = store.quota_snapshot()
+    now = store.clock()
+    pools = []
+    a = cfg["autoscaler"]
+    for provider, p in cfg["providers"].items():
+        if not p.get("enabled", True) or not credentials(cfg, provider, env)[0]:
+            continue
+        bs = snap[provider]["buckets"]
+        shared = bs[f"provider:{provider}"]
+        per_model = sum(bs[f"model:{model_key(provider, m['id'])}"]["daily_remaining"]
+                        for m in p.get("models", []) if m.get("enabled", True))
+        remaining = min(shared["daily_remaining"], per_model)
+        if f"neurons:{provider}" in bs:
+            # Estimate a typical Cloudflare request at 150 Neurons.
+            remaining = min(remaining, math.floor(bs[f"neurons:{provider}"]["daily_remaining"] / 150))
+        factor = 1.0
+        if a["pacing_minutes"] > 0:
+            seconds_left = max(60.0, shared["next_daily_reset"] - now)
+            factor = min(1.0, a["pacing_minutes"] * 60.0 / seconds_left)
+        pools.append({"provider": provider, "remaining": int(remaining), "pacing_factor": factor})
+    return pools

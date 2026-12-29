@@ -1,0 +1,145 @@
+import copy
+import json
+import threading
+import urllib.parse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from megacook.config import DEFAULT_TEMPLATE, load
+from megacook.router import Router, http_transport
+from megacook.store import Store
+
+
+class Clock:
+    def __init__(self):
+        self.now = datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc).timestamp()
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class FakeUpstream:
+    def __init__(self):
+        self.calls = []
+        self.responses = {}
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                provider = self.path.strip("/").split("/")[0]
+                fake.calls.append({
+                    "provider": provider, "path": self.path, "body": body,
+                    "authorization": self.headers.get("Authorization"),
+                })
+                queue = fake.responses.get(provider, [])
+                spec = queue.pop(0) if queue else {}
+                status = spec.get("status", 200)
+                self.send_response(status)
+                for k, v in spec.get("headers", {}).items():
+                    self.send_header(k, v)
+                if status == 200 and body.get("stream"):
+                    if "events" in spec:
+                        events = spec["events"]
+                    else:
+                        events = [
+                            {"id": "fake", "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}]},
+                            {"id": "fake", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                            "[DONE]",
+                        ]
+                    data = b"".join(
+                        b"data: " + (e if isinstance(e, str) else json.dumps(e)).encode() + b"\n\n"
+                        for e in events
+                    )
+                    self.send_header("Content-Type", "text/event-stream")
+                elif status == 200:
+                    data = json.dumps(spec.get("body", {
+                        "id": "fake", "object": "chat.completion", "model": body["model"],
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"},
+                                     "finish_reason": "stop"}],
+                    })).encode()
+                    self.send_header("Content-Type", "application/json")
+                else:
+                    data = b'{"error":{"message":"fake upstream failure; do not store this body"}}'
+                    self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self.thread.start()
+
+    def transport(self, provider, url, payload, headers, timeout):
+        path = urllib.parse.urlsplit(url).path
+        local = f"http://127.0.0.1:{self.server.server_address[1]}/{provider}{path}"
+        return http_transport(provider, local, payload, headers, timeout)
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+
+@pytest.fixture(autouse=True)
+def no_external_network(monkeypatch):
+    """Fail any test that attempts to connect outside loopback."""
+    import socket
+    original = socket.socket.connect
+
+    def guarded(sock, address):
+        if isinstance(address, tuple) and address[0] not in ("127.0.0.1", "::1", "localhost"):
+            raise AssertionError(f"external network forbidden in tests: {address}")
+        return original(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded)
+
+
+@pytest.fixture
+def cfg(tmp_path, monkeypatch):
+    c = copy.deepcopy(load(DEFAULT_TEMPLATE))
+    c["server"]["state_dir"] = str(tmp_path / "state")
+    c["autoscaler"]["pacing_minutes"] = 0
+    return c
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def store(cfg, clock):
+    return Store(cfg, clock)
+
+
+@pytest.fixture
+def upstream():
+    f = FakeUpstream()
+    yield f
+    f.close()
+
+
+@pytest.fixture
+def env():
+    return {
+        "OPENROUTER_API_KEY": "test-openrouter",
+        "NOUS_API_KEY": "test-nous",
+        "GROQ_API_KEY": "test-groq",
+        "CLOUDFLARE_API_TOKEN": "test-cloudflare",
+        "CLOUDFLARE_ACCOUNT_ID": "test-account",
+        "GEMINI_API_KEY": "test-gemini",
+    }
+
+
+@pytest.fixture
+def router(cfg, store, upstream, env):
+    return Router(cfg, store, transport=upstream.transport, env=env, rand=lambda: 0.5)

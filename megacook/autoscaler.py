@@ -1,0 +1,264 @@
+from __future__ import annotations
+
+import importlib
+import json
+import logging
+import math
+import os
+import signal
+import subprocess
+import threading
+import urllib.request
+from pathlib import Path
+from typing import Protocol
+from urllib.parse import urlsplit
+
+from .router import NoRedirect, remaining_capacity
+
+log = logging.getLogger("megacook")
+
+
+class WorkerAdapter(Protocol):
+    def queue_depth(self) -> int: ...
+    def current_workers(self) -> int: ...
+    def set_workers(self, n: int) -> None: ...
+
+
+class AdapterNotConfigured(RuntimeError):
+    pass
+
+
+def parse_count(raw: str, path: str = ""):
+    text = raw.strip()
+    if path:
+        value = json.loads(text)
+        for part in path.split("."):
+            value = value[int(part)] if isinstance(value, list) else value[part]
+    else:
+        value = json.loads(text)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("adapter must return a non-negative integer")
+    return value
+
+
+class GenericAdapter:
+    """TODO: configure the real Hermes commands or API. None are assumed here."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg["adapter"]
+        self.kind = self.cfg["type"]
+        self.timeout = cfg.get("adapter_timeout_seconds", 15)
+        self.secret_names = cfg.get("_secret_names", [])
+
+    def validate(self):
+        field = "command" if self.kind == "command" else "url"
+        missing = [name for name in ("queue_depth", "current_workers", "set_workers")
+                   if not self.cfg.get(name, {}).get(field)]
+        for name in ("queue_depth", "current_workers", "set_workers"):
+            value = str(self.cfg.get(name, {}).get(field, ""))
+            if "TODO" in value:
+                missing.append(name)
+        if missing:
+            raise AdapterNotConfigured(
+                "TODO: configure autoscaler.adapter for Hermes: " + ", ".join(sorted(set(missing))))
+
+    def _call(self, name, n=None):
+        spec = self.cfg[name]
+        if self.kind == "command":
+            command = spec["command"]
+            env = os.environ.copy()
+            for secret_name in self.secret_names:
+                env.pop(secret_name, None)
+            if n is not None:
+                env["MEGACOOK_WORKERS"] = str(n)
+            if isinstance(command, str):
+                args = ["/bin/sh", "-c", command.replace("{n}", str(n)) if n is not None else command]
+            elif isinstance(command, list) and command and all(isinstance(x, str) for x in command):
+                args = [x.replace("{n}", str(n)) if n is not None else x for x in command]
+            else:
+                raise ValueError(f"{name}.command must be a shell string or an argument array")
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, env=env, start_new_session=True)
+            try:
+                stdout, _ = proc.communicate(timeout=self.timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                raise RuntimeError(f"adapter {name} timed out") from None
+            if proc.returncode:
+                raise RuntimeError(f"adapter {name} exited with status {proc.returncode}")
+            return stdout
+
+        if self.kind == "http":
+            url = spec["url"]
+            parsed = urlsplit(url)
+            if parsed.username or parsed.password or (
+                parsed.scheme != "https" and not (
+                    parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1"))
+            ):
+                raise ValueError("adapter URL must use HTTPS or loopback HTTP")
+            headers = {"Accept": "application/json"}
+            if spec.get("token_env"):
+                token = os.environ.get(spec["token_env"])
+                if not token:
+                    raise RuntimeError(f"adapter token environment variable {spec['token_env']} is missing")
+                headers["Authorization"] = f"Bearer {token}"
+            data = None
+            if n is not None:
+                data = json.dumps({spec.get("body_field") or "workers": n}).encode()
+                headers["Content-Type"] = "application/json"
+            method = (spec.get("method") or ("POST" if n is not None else "GET")).upper()
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+            with opener.open(req, timeout=self.timeout) as resp:
+                return resp.read(1024 * 1024).decode()
+        raise ValueError(f"unsupported adapter type {self.kind}")
+
+    def queue_depth(self):
+        return parse_count(self._call("queue_depth"), self.cfg["queue_depth"].get("json_path", ""))
+
+    def current_workers(self):
+        return parse_count(self._call("current_workers"), self.cfg["current_workers"].get("json_path", ""))
+
+    def set_workers(self, n):
+        if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= 8:
+            raise ValueError("worker count must be an integer between 0 and 8")
+        self._call("set_workers", n)
+
+
+def make_adapter(cfg) -> WorkerAdapter:
+    a = cfg["autoscaler"]
+    if a["adapter"]["type"] == "plugin":
+        module, sep, name = a["adapter"].get("plugin", "").partition(":")
+        if not sep or not module or not name:
+            raise AdapterNotConfigured("TODO: set autoscaler.adapter.plugin to module:Class")
+        return getattr(importlib.import_module(module), name)(a)
+    hidden = set()
+    for p in cfg.get("providers", {}).values():
+        hidden.update(p[k] for k in ("api_key_env", "account_id_env") if k in p)
+    adapter = GenericAdapter({**a, "_secret_names": sorted(hidden)})
+    adapter.validate()
+    return adapter
+
+
+def read_memory(path="/proc/meminfo"):
+    values = {}
+    for line in Path(path).read_text().splitlines():
+        key, _, rest = line.partition(":")
+        parts = rest.split()
+        if parts:
+            values[key] = int(parts[0]) / 1024.0
+    if "MemAvailable" not in values:
+        raise RuntimeError("MemAvailable missing from /proc/meminfo")
+    return {
+        "available_mb": values["MemAvailable"],
+        "swap_total_mb": values.get("SwapTotal", 0.0),
+        "swap_free_mb": values.get("SwapFree", 0.0),
+    }
+
+
+class Autoscaler:
+    def __init__(self, cfg, store, adapter=None, memory=read_memory, env=None):
+        self.cfg = cfg
+        self.a = cfg["autoscaler"]
+        self.store = store
+        self.adapter = adapter
+        self.memory = memory
+        self.env = env
+        self.pending_direction = 0
+        self.pending_count = 0
+
+    def reset(self):
+        self.pending_direction = 0
+        self.pending_count = 0
+
+    def tick(self):
+        a = self.a
+        dry = a.get("dry_run", True) is not False
+        try:
+            if self.adapter is None:
+                self.adapter = make_adapter(self.cfg)
+            depth = self.adapter.queue_depth()
+            current = self.adapter.current_workers()
+            for value in (depth, current):
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError("adapter returned an invalid count")
+            mem = self.memory()
+        except Exception:
+            self.reset()
+            raise
+
+        swap_total = mem["swap_total_mb"]
+        swap_pressure = swap_total > 0 and (
+            (swap_total - mem["swap_free_mb"]) / swap_total >= a["swap_pressure_fraction"])
+        reserve = a["reserve_mb"] + (a["swap_extra_reserve_mb"] if swap_pressure else 0)
+        # MemAvailable already excludes memory used by existing workers.
+        ram_cap = max(0, current + math.floor((mem["available_mb"] - reserve) / a["worker_mb"]))
+
+        pools = remaining_capacity(self.cfg, self.store, self.env)
+        remaining = sum(p["remaining"] for p in pools)
+        tasks = sum(p["remaining"] * p["pacing_factor"] for p in pools)
+        tasks = tasks * a["quota_safety_fraction"] / a["requests_per_task"]
+        quota_cap = math.floor(tasks)
+        if quota_cap == 0 and remaining >= a["requests_per_task"]:
+            # Let one worker make progress when a full task is affordable.
+            quota_cap = 1
+
+        safety = min(a["max_workers"], ram_cap, quota_cap)
+        demand = math.ceil(depth / a["tasks_per_worker"])
+        desired = max(a["min_workers"], min(a["max_workers"], demand))
+        target = min(desired, safety)
+
+        apply = False
+        reason = "unchanged"
+        if target == current:
+            self.reset()
+        elif target < current and current > safety:
+            apply, reason = True, "immediate safety or ceiling reduction"
+            self.reset()
+        else:
+            direction = 1 if target > current else -1
+            if direction == self.pending_direction:
+                self.pending_count += 1
+            else:
+                self.pending_direction, self.pending_count = direction, 1
+            required = a["scale_up_cycles"] if direction > 0 else a["scale_down_cycles"]
+            if self.pending_count >= required:
+                apply, reason = True, "hysteresis satisfied"
+                self.reset()
+            else:
+                reason = f"waiting for hysteresis ({self.pending_count}/{required})"
+
+        decision = {
+            "timestamp": self.store.clock(), "dry_run": dry,
+            "queue_depth": depth, "current_workers": current, "target_workers": target,
+            "ram_cap": ram_cap, "quota_cap": quota_cap,
+            "remaining_daily_requests": remaining, "swap_pressure": swap_pressure,
+            "reserve_mb": reserve, "apply": apply, "applied": False, "reason": reason,
+        }
+        if apply and not dry:
+            self.adapter.set_workers(target)
+            decision["applied"] = True
+        self.store.set_state("autoscaler", json.dumps(decision))
+        log.info("autoscaler %s", json.dumps(decision, sort_keys=True))
+        return decision
+
+    def run(self):
+        stop = threading.Event()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: stop.set())
+        while not stop.is_set():
+            try:
+                self.tick()
+            except AdapterNotConfigured as e:
+                log.warning("%s", e)
+                self.store.set_state("autoscaler", json.dumps({
+                    "timestamp": self.store.clock(), "dry_run": self.a.get("dry_run", True),
+                    "status": "adapter_not_configured", "message": str(e)}))
+                if self.a.get("dry_run") is False:
+                    # Live mode with no verified adapter: exit rather than silently doing nothing.
+                    raise SystemExit(2)
+            except Exception as e:
+                log.error("autoscaler cycle failed (%s); no further action this cycle: %s",
+                          type(e).__name__, e if isinstance(e, (ValueError, RuntimeError)) else "")
+            stop.wait(self.a["interval_seconds"])

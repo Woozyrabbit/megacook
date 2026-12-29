@@ -1,0 +1,173 @@
+# megacook: free providers only. One existing account/key per provider.
+# API keys belong ONLY in ~/.config/megacook/env (chmod 600), never in this file.
+# Restart both services after editing: systemctl --user restart megacook-router megacook-autoscaler
+
+[server]
+host = "127.0.0.1"
+port = 8787
+state_dir = "~/.local/state/megacook"
+timeout_seconds = 120
+max_body_bytes = 1048576
+backoff_base_seconds = 2.0
+backoff_max_seconds = 300.0
+
+[ranking]
+half_life_seconds = 21600
+latency_scale_seconds = 10.0
+latency_penalty = 0.30
+
+# OpenRouter limits are shared by ALL its free models.
+[providers.openrouter]
+enabled = true
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+rpm = 20
+daily = 50
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+[[providers.openrouter.models]]
+id = "recursive/flint-v1.1:free"
+free = true
+rpm = 20
+daily = 50
+
+# Nous limits below are conservative assumptions, not published provider limits.
+[providers.nous]
+enabled = true
+base_url = "https://inference-api.nousresearch.com/v1"
+api_key_env = "NOUS_API_KEY"
+rpm = 5
+daily = 30
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+[[providers.nous.models]]
+id = "upstage/solar-mini-4-5:free"
+free = true
+rpm = 5
+daily = 30
+
+# Groq limits are per model. Omit provider rpm/daily to sum the model limits.
+[providers.groq]
+enabled = true
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+[[providers.groq.models]]
+id = "openai/gpt-oss-20b"
+free = true
+rpm = 10
+daily = 100
+max_request_bytes = 24000
+
+[[providers.groq.models]]
+id = "openai/gpt-oss-120b"
+free = true
+rpm = 10
+daily = 100
+max_request_bytes = 24000
+
+# Cloudflare free tier: 10,000 Neurons/day. Local approximation: shared request
+# budget PLUS a conservative estimated Neuron budget. Keep the account on Workers Free.
+[providers.cloudflare]
+enabled = true
+base_url = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
+api_key_env = "CLOUDFLARE_API_TOKEN"
+account_id_env = "CLOUDFLARE_ACCOUNT_ID"
+rpm = 10
+daily = 50
+neurons_daily = 8000
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+[[providers.cloudflare.models]]
+id = "@cf/openai/gpt-oss-20b"
+free = true
+rpm = 10
+daily = 50
+input_neurons_per_million = 18182
+output_neurons_per_million = 27273
+max_output_tokens = 1024
+max_request_bytes = 24000
+
+# Gemini limits are conservative assumptions; set them to your AI Studio free-tier limits.
+# Use a Gemini project WITHOUT billing enabled.
+[providers.gemini]
+enabled = true
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GEMINI_API_KEY"
+rpm = 5
+daily = 20
+reset_timezone = "America/Los_Angeles"
+reset_time = "00:00"
+
+[[providers.gemini.models]]
+id = "gemini-3.5-flash-lite"
+free = true
+rpm = 5
+daily = 20
+
+[autoscaler]
+interval_seconds = 60
+dry_run = true
+min_workers = 1
+max_workers = 8
+tasks_per_worker = 2
+reserve_mb = 2048
+worker_mb = 512
+swap_pressure_fraction = 0.90
+swap_extra_reserve_mb = 1024
+requests_per_task = 10
+quota_safety_fraction = 0.80
+pacing_minutes = 360
+scale_up_cycles = 2
+scale_down_cycles = 3
+adapter_timeout_seconds = 15
+
+[autoscaler.adapter]
+# command | http | plugin
+type = "command"
+# For type = "plugin": plugin = "my_package.my_module:MyAdapter"
+# MyAdapter(config_dict) must implement queue_depth(), current_workers(), set_workers(n).
+plugin = ""
+
+# TODO: The real Hermes kanban CLI and API are UNKNOWN to this package.
+# Fill in the verified commands for your Hermes version.
+# Until these are filled in, the autoscaler does not change any workers.
+#
+# Command adapter: each *_command is a shell string (run by /bin/sh -c),
+# or an array of arguments. Read commands must print a non-negative integer
+# or JSON, e.g. {"value": 3}, and select it with *_json_path.
+# set_workers_command receives MEGACOOK_WORKERS and may contain {n}.
+
+[autoscaler.adapter.queue_depth]
+# TODO: replace with the command that prints runnable Hermes tasks
+# (preferably queued + currently running tasks).
+command = ""
+# HTTP alternative (type = "http"):
+url = ""
+method = "GET"
+json_path = ""
+token_env = ""
+
+[autoscaler.adapter.current_workers]
+# TODO: replace with the command that prints the current Hermes worker cap.
+command = ""
+url = ""
+method = "GET"
+json_path = ""
+token_env = ""
+
+[autoscaler.adapter.set_workers]
+# TODO: replace with the command that sets the Hermes worker cap.
+# Example shape only: command = "your-verified-command {n}"
+command = ""
+# HTTP alternative: sends JSON {"workers": n} by default.
+url = ""
+method = "POST"
+json_path = ""
+body_field = "workers"
+token_env = ""

@@ -1,0 +1,22 @@
+[Unit]
+Description=megacook free-only LLM router
+Wants=network-online.target
+After=network-online.target
+# Stop crash loops: at most 5 starts per 5 minutes (defaults never trip with RestartSec=5).
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/megacook/env
+ExecStart=%h/.local/share/megacook/venv/bin/megacook --config %h/.config/megacook/config.toml router
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=5
+MemoryMax=256M
+NoNewPrivileges=true
+UMask=0077
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

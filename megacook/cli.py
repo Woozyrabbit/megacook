@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import argparse
+import sqlite3
+import fcntl
+import json
+import logging
+import sys
+
+from . import __version__
+from .config import ConfigError, load, state_dir
+from .store import QuotaStateError
+
+
+def live_or_local(cfg, router):
+    """Prefer the running router, which has the systemd-provided credentials."""
+    import urllib.request
+    url = f"http://127.0.0.1:{cfg['server']['port']}/stats"
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=2) as resp:
+            data = json.load(resp)
+        if isinstance(data, dict) and data.get("free_only") is True and isinstance(data.get("models"), list):
+            return data
+    except (OSError, ValueError):
+        pass
+    data = router.stats()
+    # The interactive shell normally has no provider keys. Report quota readiness only.
+    for row in data["models"]:
+        status = router.store.status(row["provider"], row["id"])
+        if not row["configured"]:
+            row["available"] = None if status["available"] else False
+    return data
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler")
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--config", help="configuration file (default: ~/.config/megacook/config.toml)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("router", help="run the local OpenAI-compatible router")
+    auto = sub.add_parser("autoscaler", help="run the worker autoscaler")
+    auto.add_argument("--once", action="store_true", help="run one cycle")
+    rank = sub.add_parser("rank", help="show measured model rankings")
+    rank.add_argument("--json", action="store_true")
+    sub.add_parser("stats", help="show ranking, quotas and last autoscaler decision")
+    sub.add_parser("check-config", help="validate configuration without calling providers")
+    # Accept --config before or after the subcommand.
+    args_in = list(sys.argv[1:] if argv is None else argv)
+    for i, value in enumerate(list(args_in)):
+        if value == "--config" and i + 1 < len(args_in):
+            pair = args_in[i:i + 2]
+            del args_in[i:i + 2]
+            args_in[0:0] = pair
+            break
+        if value.startswith("--config="):
+            del args_in[i]
+            args_in.insert(0, value)
+            break
+    args = parser.parse_args(args_in)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        cfg = load(args.config)
+        if args.command == "check-config":
+            print("configuration OK")
+            return 0
+        from .router import Router
+        from .store import Store
+        store = Store(cfg)
+        router = Router(cfg, store)
+        if args.command == "router":
+            from .server import serve
+            serve(router)
+        elif args.command == "autoscaler":
+            from .autoscaler import Autoscaler, AdapterNotConfigured
+            lock = open(state_dir(cfg) / "autoscaler.lock", "w")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("another megacook autoscaler is running", file=sys.stderr)
+                return 2
+            scaler = Autoscaler(cfg, store)
+            if args.once:
+                try:
+                    print(json.dumps(scaler.tick(), indent=2))
+                except AdapterNotConfigured as e:
+                    print(str(e), file=sys.stderr)
+                    return 2
+            else:
+                scaler.run()
+        elif args.command == "stats":
+            print(json.dumps(live_or_local(cfg, router), indent=2))
+        elif args.command == "rank":
+            rows = live_or_local(cfg, router)["models"]
+            if args.json:
+                print(json.dumps(rows, indent=2))
+            else:
+                def fmt(v):
+                    return "-" if v is None else f"{v:.3f}"
+                print(f"{'MODEL':55} {'SCORE':>6} {'SUCCESS':>7} {'P50(s)':>7} {'P95(s)':>7} {'N':>4}  AVAILABLE  LAST ERROR")
+                for r in rows:
+                    err = r["last_error"]["error"] if r["last_error"] else "-"
+                    print(f"{r['model']:55} {fmt(r['score']):>6} {fmt(r['success_rate']):>7} "
+                          f"{fmt(r['p50_latency_seconds']):>7} {fmt(r['p95_latency_seconds']):>7} "
+                          f"{r['requests']:4d}  {('?' if r['available'] is None else str(r['available'])):9s}  {err}")
+        return 0
+    except (ConfigError, OSError, ValueError) as e:
+        print(f"megacook: {e}", file=sys.stderr)
+        return 2
+    except (sqlite3.Error, QuotaStateError) as e:
+        # Exit 2 is in RestartPreventExitStatus: a damaged quota database will not
+        # repair itself, so do not let systemd restart-loop the service.
+        print(f"megacook: quota database error ({type(e).__name__}: {e}); refusing to start",
+              file=sys.stderr)
+        return 2

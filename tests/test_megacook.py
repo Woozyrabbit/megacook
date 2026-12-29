@@ -1,0 +1,535 @@
+import copy
+import json
+import os
+import threading
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from email.utils import format_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from megacook.autoscaler import Autoscaler, GenericAdapter, AdapterNotConfigured, make_adapter, read_memory
+from megacook.config import ConfigError, DEFAULT_TEMPLATE, validate
+from megacook.router import RequestError, remaining_capacity
+from megacook.server import make_server
+from megacook.store import Store, day_window, parse_retry_after
+
+OR = "recursive/flint-v1.1:free"
+NOUS = "upstage/solar-mini-4-5:free"
+GROQ = "openai/gpt-oss-20b"
+GROQ2 = "openai/gpt-oss-120b"
+
+
+def request(model="auto", **kw):
+    return {"model": model, "messages": [{"role": "user", "content": "hi"}], **kw}
+
+
+def rebuild(cfg, store, provider=None):
+    return Store(validate(cfg), store.clock)
+
+
+def only(cfg, *names):
+    for name, p in cfg["providers"].items():
+        p["enabled"] = name in names
+
+
+def test_shared_openrouter_daily_bucket_and_restart(cfg, store, clock):
+    models = cfg["providers"]["openrouter"]["models"]
+    second = copy.deepcopy(models[0])
+    second["id"] = "example/second:free"
+    models.append(second)
+    store = rebuild(cfg, store)
+
+    for i in range(20):
+        mid = OR if i % 2 == 0 else second["id"]
+        assert store.consume("openrouter", mid)
+    assert not store.consume("openrouter", OR)
+    assert not store.consume("openrouter", second["id"])
+
+    for i in range(30):
+        if i % 20 == 0:
+            clock.advance(60)
+        mid = OR if i % 2 == 0 else second["id"]
+        assert store.consume("openrouter", mid)
+    clock.advance(61)
+    restarted = Store(cfg, clock)
+    assert not restarted.consume("openrouter", OR)
+    assert not restarted.consume("openrouter", second["id"])
+    snap = restarted.quota_snapshot()["openrouter"]["buckets"]
+    assert snap["provider:openrouter"]["daily_used"] == 50
+
+    clock.now = datetime(2026, 12, 30, tzinfo=timezone.utc).timestamp()
+    assert restarted.consume("openrouter", second["id"])
+    assert restarted.quota_snapshot()["openrouter"]["buckets"]["provider:openrouter"]["daily_used"] == 1
+
+
+def test_provider_and_model_rpm_buckets(cfg, store, clock):
+    cfg["providers"]["openrouter"]["models"][0]["rpm"] = 2
+    for _ in range(2):
+        assert store.consume("openrouter", OR)
+    assert not store.consume("openrouter", OR)
+
+    cfg["providers"]["groq"]["rpm"] = 3
+    cfg["providers"]["groq"]["models"][0]["daily"] = 2
+    assert store.consume("groq", GROQ)
+    assert store.consume("groq", GROQ)
+    assert not store.consume("groq", GROQ)  # model daily limit
+    assert store.consume("groq", GROQ2)
+    assert not store.consume("groq", GROQ2)  # provider minute limit
+
+    # No failed reservation partially consumed another bucket.
+    snap = store.quota_snapshot()
+    assert snap["groq"]["buckets"][f"model:groq/{GROQ2}"]["daily_used"] == 1
+    clock.advance(60)
+    assert store.consume("groq", GROQ2)
+    assert not store.consume("groq", GROQ)
+
+
+def test_groq_limits_are_per_model(store):
+    for _ in range(10):
+        assert store.consume("groq", GROQ)
+    assert not store.consume("groq", GROQ)
+    for _ in range(10):
+        assert store.consume("groq", GROQ2)
+    assert not store.consume("groq", GROQ2)
+
+
+def test_concurrent_reservations_do_not_exceed_quota(cfg, store, clock):
+    cfg["providers"]["nous"]["daily"] = 7
+    cfg["providers"]["nous"]["rpm"] = 20
+    cfg["providers"]["nous"]["models"][0]["rpm"] = 20
+
+    def take(_):
+        return Store(cfg, clock).consume("nous", NOUS)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(take, range(20)))
+    assert sum(results) == 7
+
+
+def test_minute_window_never_exceeds_rpm(cfg, store, clock):
+    for _ in range(20):
+        assert store.consume("openrouter", OR)
+    clock.advance(30)  # token bucket has partially refilled
+    assert not store.consume("openrouter", OR)
+    clock.advance(30)
+    assert store.consume("openrouter", OR)
+
+
+def test_provider_specific_daily_resets(cfg, store, clock):
+    clock.now = datetime(2026, 12, 29, 7, 59, tzinfo=timezone.utc).timestamp()
+    assert store.consume("gemini", "gemini-3.5-flash-lite")
+    assert store.consume("nous", NOUS)
+    clock.advance(60)
+    snap = store.quota_snapshot()
+    assert snap["gemini"]["buckets"]["provider:gemini"]["daily_used"] == 0
+    assert snap["nous"]["buckets"]["provider:nous"]["daily_used"] == 1
+
+    start, end = day_window(clock.now, "UTC", "06:30")
+    assert datetime.fromtimestamp(start, timezone.utc).hour == 6
+    assert end - start == 86400
+
+    # DST transition: Pacific day can be 23 or 25 hours.
+    spring = datetime(2026, 3, 8, 12, tzinfo=timezone.utc).timestamp()
+    a, b = day_window(spring, "America/Los_Angeles")
+    assert b - a == 23 * 3600
+
+
+def test_cloudflare_neuron_budget(cfg, router, store, upstream):
+    cf = "@cf/openai/gpt-oss-20b"
+    router.complete(request("cloudflare/" + cf))
+    used = store.quota_snapshot()["cloudflare"]["buckets"]["neurons:cloudflare"]["daily_used"]
+    assert used > 0
+    assert "/test-account/ai/v1/chat/completions" in upstream.calls[-1]["path"]
+    cfg["providers"]["cloudflare"]["neurons_daily"] = int(used)
+    with pytest.raises(RequestError) as e:
+        router.complete(request("cloudflare/" + cf))
+    assert e.value.status == 503
+    assert len(upstream.calls) == 1
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_backoff_and_failover(cfg, router, store, upstream, clock, status):
+    only(cfg, "openrouter", "nous")
+    cfg["providers"]["openrouter"]["models"].append({
+        **cfg["providers"]["openrouter"]["models"][0], "id": "example/second:free"})
+    upstream.responses["openrouter"] = [
+        {"status": status, "headers": {"Retry-After": "30"}},
+        {"status": status},
+    ]
+    selected, body = router.complete(request())
+    assert selected == "nous/" + NOUS
+    assert [c["provider"] for c in upstream.calls] == ["openrouter", "nous"]
+
+    cool = Store(cfg, clock).quota_snapshot()["openrouter"]["buckets"]
+    assert cool["provider:openrouter"]["daily_used"] == 1
+    c = store.quota_snapshot()["openrouter"]["cooldowns"]["openrouter"]
+    assert c["until"] - clock.now == 30
+
+    # Cooling survives restart and blocks the entire provider.
+    clock.advance(29)
+    router.complete(request())
+    assert [c["provider"] for c in upstream.calls] == ["openrouter", "nous", "nous"]
+    clock.advance(1)
+
+    # Second failure: exponential delay, then jitter is checked separately.
+    cfg["providers"]["nous"]["enabled"] = False
+    with pytest.raises(RequestError):
+        router.complete(request("openrouter/" + OR))
+    c = store.quota_snapshot()["openrouter"]["cooldowns"]["openrouter"]
+    assert c["failures"] == 2
+    assert c["until"] - clock.now == 4
+
+    clock.advance(4)
+    selected, _ = router.complete(request("openrouter/" + OR))
+    assert selected == "openrouter/" + OR
+    assert not store.quota_snapshot()["openrouter"]["cooldowns"]
+    row = next(r for r in router.stats()["models"] if r["provider"] == "openrouter" and r["id"] == OR)
+    assert row["last_error"]["error"] == f"HTTP {status}"
+    assert row["requests"] == 3
+
+
+def test_exponential_jitter_and_retry_dates(store, clock):
+    assert store.cool("groq", random_value=0) == pytest.approx(1.5)
+    assert store.cool("groq", random_value=1) == pytest.approx(5)
+    assert store.cool("groq", random_value=0.5) == pytest.approx(8)
+    date = format_datetime(datetime.fromtimestamp(clock.now + 90, timezone.utc), usegmt=True)
+    assert parse_retry_after(date, clock.now) == 90
+    assert store.cool("groq", retry_after=date) == 90
+    assert parse_retry_after("nonsense", clock.now) == 0
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "nous"])
+@pytest.mark.parametrize("bad", ["openai/gpt-4o", "recursive/flint-v1.1", "openrouter/auto",
+                                "example/model:free:paid", "example/model:FREE"])
+def test_paid_models_rejected_in_config(cfg, provider, bad):
+    cfg["providers"][provider]["models"][0]["id"] = bad
+    with pytest.raises(ConfigError):
+        validate(cfg)
+
+
+def test_request_guard(cfg, router, upstream):
+    for bad in ["openai/gpt-4o", "openrouter/openai/gpt-4o", "unknown/model:free", "", None, ["auto"]]:
+        with pytest.raises(RequestError) as e:
+            router.complete(request(bad))
+        assert e.value.status == 400
+    for extra in [
+        {"models": ["openai/gpt-4o"]},
+        {"route": "fallback"},
+        {"provider": {"order": ["paid"]}},
+        {"plugins": [{"id": "web"}]},
+        {"tools": [{"type": "web_search"}]},
+    ]:
+        with pytest.raises(RequestError):
+            router.complete(request(**extra))
+    assert upstream.calls == []
+
+    # Defense in depth if an in-memory configuration is changed after loading.
+    cfg["providers"]["openrouter"]["models"][0]["id"] = "openai/gpt-4o"
+    with pytest.raises(ConfigError):
+        router.complete(request())
+    assert upstream.calls == []
+
+
+@pytest.mark.parametrize("change", ["endpoint", "unmarked", "host", "duplicate"])
+def test_config_rejects_unsafe_settings(cfg, change):
+    if change == "endpoint":
+        cfg["providers"]["groq"]["base_url"] = "https://example.com/v1"
+    elif change == "unmarked":
+        cfg["providers"]["gemini"]["models"][0]["free"] = False
+    elif change == "host":
+        cfg["server"]["host"] = "0.0.0.0"
+    else:
+        cfg["providers"]["openrouter2"] = copy.deepcopy(cfg["providers"]["openrouter"])
+    with pytest.raises(ConfigError):
+        validate(cfg)
+
+
+def test_ranking_changes_with_measured_outcomes(cfg, router, store, clock, upstream):
+    only(cfg, "openrouter", "nous")
+    store.record("openrouter", OR, True, 1.0)
+    store.record("nous", NOUS, True, 20.0)
+    assert router.resolve("auto")[0] == ("openrouter", OR)
+
+    for _ in range(4):
+        store.record("openrouter", OR, False, 2.0, "HTTP 500")
+    assert router.resolve("auto")[0] == ("nous", NOUS)
+    selected, _ = router.complete(request())
+    assert selected == "nous/" + NOUS
+
+    rows = {r["provider"]: r for r in Store(cfg, clock).ranking(router.models())}
+    assert rows["openrouter"]["success_rate"] == pytest.approx(0.2)
+    assert rows["openrouter"]["p50_latency_seconds"] == 2.0
+    assert rows["openrouter"]["p95_latency_seconds"] == 2.0
+
+    # Exhausted Nous quota causes auto to use the next model.
+    cfg["providers"]["nous"]["daily"] = 0
+    selected, _ = router.complete(request())
+    assert selected == "openrouter/" + OR
+
+
+def test_ranking_decays(store, clock):
+    models = [("nous", NOUS)]
+    for _ in range(5):
+        store.record("nous", NOUS, False, 1, "HTTP 500")
+    before = store.ranking(models)[0]["score"]
+    clock.advance(6 * 3600 * 16)
+    after = store.ranking(models)[0]["score"]
+    assert before < after
+    assert after == pytest.approx(0.8, abs=0.01)
+
+
+@pytest.fixture
+def local_server(router):
+    server = make_server(router, port=0)
+    t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+    t.join()
+
+
+def call(base, path, body=None, headers=None):
+    data = None if body is None else json.dumps(body).encode()
+    h = {"Content-Type": "application/json"}
+    h.update(headers or {})
+    req = urllib.request.Request(base + path, data=data, headers=h)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=5) as r:
+            return r.status, r.read(), r.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers
+
+
+def test_http_endpoints_and_streaming(cfg, local_server, upstream, router):
+    status, data, _ = call(local_server, "/health")
+    assert status == 200 and json.loads(data)["free_only"] is True
+    status, data, _ = call(local_server, "/v1/models")
+    assert status == 200 and json.loads(data)["data"][0]["id"] == "auto"
+
+    status, data, headers = call(local_server, "/v1/chat/completions", request("groq/" + GROQ))
+    assert status == 200
+    assert json.loads(data)["choices"][0]["message"]["content"] == "hello"
+    assert headers["X-Megacook-Model"] == "groq/" + GROQ
+    assert upstream.calls[-1]["authorization"] == "Bearer test-groq"
+    assert upstream.calls[-1]["body"]["model"] == GROQ
+
+    only(cfg, "openrouter", "nous")
+    upstream.responses["openrouter"] = [{"events": [{"error": {"code": 429, "message": "limited"}}]}]
+    status, data, headers = call(local_server, "/v1/chat/completions", request(stream=True))
+    assert status == 200
+    assert headers["X-Megacook-Model"] == "nous/" + NOUS
+    assert b"hello" in data and b"[DONE]" in data
+
+    status, data, _ = call(local_server, "/v1/chat/completions", request("paid-model"))
+    assert status == 400
+
+    status, data, _ = call(local_server, "/stats")
+    stats = json.loads(data)
+    assert status == 200 and len(stats["models"]) == 2
+    assert b"test-groq" not in data and b"test-nous" not in data
+
+    assert call(local_server, "/health", headers={"Origin": "https://example.com"})[0] == 403
+    assert call(local_server, "/health", headers={"Host": "example.com"})[0] == 403
+
+
+def test_midstream_error_is_reported(cfg, local_server, upstream, router):
+    only(cfg, "nous")
+    upstream.responses["nous"] = [{"events": [
+        {"choices": [{"delta": {"content": "partial"}, "finish_reason": None}]},
+        {"error": {"code": 500}},
+    ]}]
+    status, data, _ = call(local_server, "/v1/chat/completions", request(stream=True))
+    assert status == 200
+    assert b"partial" in data and b"stream_error" in data
+    assert router.stats()["models"][0]["last_error"]["error"] == "upstream embedded error 500"
+
+
+def test_missing_credentials_and_oversized_requests(cfg, router, env, upstream):
+    env.pop("CLOUDFLARE_ACCOUNT_ID")
+    with pytest.raises(RequestError):
+        router.complete(request("cloudflare/@cf/openai/gpt-oss-20b"))
+    assert not upstream.calls
+
+    only(cfg, "groq", "nous")
+    selected, _ = router.complete({"model": "auto", "messages": [{"role": "user", "content": "x" * 25000}]})
+    assert selected == "nous/" + NOUS
+
+
+class FakeAdapter:
+    def __init__(self, depth=0, current=1):
+        self.depth = depth
+        self.current = current
+        self.changes = []
+
+    def queue_depth(self):
+        return self.depth
+
+    def current_workers(self):
+        return self.current
+
+    def set_workers(self, n):
+        self.changes.append(n)
+        self.current = n
+
+
+def memory(available=8300, swap_free=1000):
+    return {"available_mb": available, "swap_total_mb": 1000, "swap_free_mb": swap_free}
+
+
+def settle(s):
+    result = None
+    for _ in range(3):
+        result = s.tick()
+    return result
+
+
+def test_autoscaler_dry_run_and_hysteresis(cfg, store, env):
+    assert cfg["autoscaler"]["dry_run"] is True
+    a = FakeAdapter(depth=30, current=2)
+    s = Autoscaler(cfg, store, a, lambda: memory(), env)
+    first = s.tick()
+    assert not first["apply"]
+    d = s.tick()
+    assert d["target_workers"] == 8 and d["apply"] and not d["applied"]
+    assert a.changes == []
+
+    cfg["autoscaler"]["dry_run"] = False
+    a.depth = 2
+    s.tick()
+    assert a.changes == []
+    a.depth = 30
+    s.tick()
+    assert a.changes == []
+    a.depth = 2
+    s.tick()
+    assert a.changes == []
+    a.depth = 30
+    settle(s)
+    assert a.changes == [8]
+
+    a.depth = 0
+    s.tick()
+    s.tick()
+    assert a.current == 8
+    s.tick()
+    assert a.current == 1
+
+
+def test_autoscaler_ram_and_swap(cfg, store, env):
+    cfg["autoscaler"]["dry_run"] = False
+    a = FakeAdapter(depth=30, current=2)
+    # 2048 reserve + 1024 usable => two additional workers.
+    mem = [memory(3072)]
+    s = Autoscaler(cfg, store, a, lambda: mem[0], env)
+    d = s.tick()
+    assert d["ram_cap"] == 4 and d["target_workers"] == 4
+
+    mem[0] = memory(3072, swap_free=0)
+    d = s.tick()
+    assert d["swap_pressure"] and d["ram_cap"] == 2 and d["target_workers"] == 2
+
+    # Memory pressure immediately reduces workers, even below the normal minimum.
+    mem[0] = memory(1024, swap_free=0)
+    d = s.tick()
+    assert d["target_workers"] == 0 and d["applied"]
+    assert a.changes == [0]
+
+
+def test_autoscaler_quota_clamp(cfg, store, env):
+    cfg["autoscaler"]["dry_run"] = False
+    only(cfg, "openrouter")
+    cfg["autoscaler"]["requests_per_task"] = 20
+    a = FakeAdapter(depth=30, current=1)
+    s = Autoscaler(cfg, store, a, lambda: memory(), env)
+    d = settle(s)
+    # 50 requests * 0.8 / 20 = 2 workers.
+    assert d["remaining_daily_requests"] == 50
+    assert d["quota_cap"] == 2 and a.current == 2
+
+    cfg["providers"]["openrouter"]["daily"] = 0
+    d = s.tick()
+    assert d["quota_cap"] == 0 and d["target_workers"] == 0
+    assert a.current == 0
+
+    # Providers without credentials do not contribute capacity.
+    assert remaining_capacity(cfg, store, {}) == []
+
+
+def test_command_adapter(cfg, tmp_path):
+    count = tmp_path / "count"
+    count.write_text("2")
+    depth = tmp_path / "depth"
+    depth.write_text('{"queue":{"ready":5}}')
+    ad = cfg["autoscaler"]["adapter"]
+    with pytest.raises(AdapterNotConfigured):
+        make_adapter(cfg)
+    ad["queue_depth"].update(command=["cat", str(depth)], json_path="queue.ready")
+    ad["current_workers"]["command"] = f"cat '{count}'"
+    ad["set_workers"]["command"] = f'printf "%s" "$MEGACOOK_WORKERS" > "{count}"'
+    a = make_adapter(cfg)
+    assert a.queue_depth() == 5
+    assert a.current_workers() == 2
+    a.set_workers(4)
+    assert a.current_workers() == 4
+    with pytest.raises(ValueError):
+        a.set_workers(9)
+
+
+def test_http_adapter(cfg):
+    state = {"workers": 2}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            data = json.dumps({"data": {"value": 6 if self.path == "/queue" else state["workers"]}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            state.update(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(204)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        ad = cfg["autoscaler"]["adapter"]
+        ad["type"] = "http"
+        for name, path in [("queue_depth", "/queue"), ("current_workers", "/workers"), ("set_workers", "/workers")]:
+            ad[name].update(url=base + path, json_path="data.value")
+        a = make_adapter(cfg)
+        assert a.queue_depth() == 6 and a.current_workers() == 2
+        a.set_workers(3)
+        assert a.current_workers() == 3
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join()
+
+
+def test_read_memory(tmp_path):
+    p = tmp_path / "meminfo"
+    p.write_text(chr(10).join(["MemTotal: 14000000 kB", "MemAvailable: 2048 kB", "SwapTotal: 1024 kB", "SwapFree: 0 kB", ""]))
+    assert read_memory(p) == {"available_mb": 2.0, "swap_total_mb": 1.0, "swap_free_mb": 0.0}
+
+
+def test_cli_rank(cfg, tmp_path, capsys):
+    from megacook.cli import main
+    p = tmp_path / "config.toml"
+    text = DEFAULT_TEMPLATE.read_text().replace(
+        'state_dir = "~/.local/state/megacook"', f'state_dir = "{cfg["server"]["state_dir"]}"')
+    p.write_text(text.replace("port = 8787", "port = 1"))
+    assert main(["rank", "--config", str(p), "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 6

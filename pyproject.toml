@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "megacook"
+version = "0.2.0"
+description = "Free-only local LLM router and worker autoscaler"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+megacook = "megacook.cli:main"
+
+[tool.setuptools]
+packages = ["megacook"]
+
+[tool.setuptools.package-data]
+megacook = ["config.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
