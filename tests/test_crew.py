@@ -279,6 +279,18 @@ def test_final_coord_rc_is_folded_into_report(cfg, tmp_path, keys, monkeypatch):
     assert "final update failed (rc 11)" in report
 
 
+def test_independence_error_keeps_reason(cfg, tmp_path, keys):
+    class AlwaysAlias(FakeClient):
+        def complete(self, role, model, messages, task_id):
+            if role == "wraith":
+                return "# Wraith\nVERDICT: PASS\n", "groq/openai/gpt-oss-120b"
+            return super().complete(role, model, messages, task_id)
+
+    with pytest.raises(crew.CrewError, match="author family"):
+        crew.run_crew("alias always", AlwaysAlias(), cfg=cfg, out_root=tmp_path / "runs",
+                      coord_dir=tmp_path / "coord", run_id="crew-alias2", now=T0)
+
+
 def test_role_prompts_are_packaged_resources():
     from importlib import resources
     from pathlib import Path
