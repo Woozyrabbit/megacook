@@ -208,6 +208,10 @@ def validate(cfg: dict) -> dict:
                     _int(m, "max_request_bytes", 1)
             if "allowed_classes" in p:
                 _string_list(p["allowed_classes"], f"{name}.allowed_classes")
+            if name in ("cohere", "zai"):
+                p.setdefault("no_personal_context", True)
+            if "no_personal_context" in p and not isinstance(p["no_personal_context"], bool):
+                raise ConfigError(f"{name}.no_personal_context must be boolean")
             if "max_concurrency" in p:
                 _int(p, "max_concurrency", 1, 8)
             if "monthly" in p:
