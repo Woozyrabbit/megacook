@@ -331,15 +331,23 @@ class Store:
         return result
 
     def usage_summary(self):
-        """Aggregate upstream-reported token usage (all retained rows)."""
+        """Aggregate upstream-reported token usage (all retained rows).
+
+        Rows with no usage block (a stream that did not ask for include_usage)
+        are counted in requests and no_usage, and excluded from the
+        tokens_per_success denominator so they do not silently dilute it.
+        """
         fields = ("prompt_tokens", "completion_tokens", "total_tokens",
                   "reasoning_tokens", "cached_tokens")
         sums = ", ".join(
             f"COALESCE(SUM(CASE WHEN success=1 THEN {f} ELSE 0 END),0) AS {f}" for f in fields)
+        extras = (", COALESCE(SUM(CASE WHEN total_tokens IS NULL THEN 1 ELSE 0 END),0) AS no_usage, "
+                  "COALESCE(SUM(CASE WHEN success=1 AND total_tokens IS NOT NULL THEN 1 ELSE 0 "
+                  "END),0) AS measured_success")
         query = ("SELECT COUNT(*) AS requests, COALESCE(SUM(success),0) AS successful, "
-                 + sums + " FROM usage")
+                 + sums + extras + " FROM usage")
         grouped = ("SELECT model, COUNT(*) AS requests, COALESCE(SUM(success),0) AS successful, "
-                   + sums + " FROM usage GROUP BY model ORDER BY model")
+                   + sums + extras + " FROM usage GROUP BY model ORDER BY model")
         with self.tx() as db:
             total = db.execute(query).fetchone()
             models = {}
@@ -351,11 +359,13 @@ class Store:
 
     @staticmethod
     def _usage_row(row, fields):
-        out = {"requests": int(row["requests"]), "successful": int(row["successful"])}
+        out = {"requests": int(row["requests"]), "successful": int(row["successful"]),
+               "no_usage": int(row["no_usage"])}
         for f in fields:
             out[f] = int(row[f])
-        out["tokens_per_success"] = (round(out["total_tokens"] / out["successful"], 1)
-                                     if out["successful"] else None)
+        measured = int(row["measured_success"])
+        out["tokens_per_success"] = (round(out["total_tokens"] / measured, 1)
+                                     if measured else None)
         return out
 
     def record_task(self, task_id, success, role=None):
@@ -366,6 +376,8 @@ class Store:
                     ts=excluded.ts, success=excluded.success,
                     role=COALESCE(excluded.role, tasks.role)""",
                        (task_id, self.clock(), int(success), role))
+            # Keep the table bounded like usage/task_requests/prefix_changes.
+            db.execute("DELETE FROM tasks WHERE rowid <= (SELECT MAX(rowid) FROM tasks) - 50000")
 
     def task_summary(self):
         """Success and cost per reported task, overall and by role.

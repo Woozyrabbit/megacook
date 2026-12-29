@@ -191,6 +191,7 @@ def normalise_tool_result(content, opts):
     Only JSON strings over compact_over_chars are touched: they are re-serialised
     compactly, optionally projected to keep_fields, and a note is appended. A result
     already normalised on an earlier turn is returned unchanged (byte-identical prefix).
+    The appended note means the rewritten content is no longer strict JSON.
     """
     if not isinstance(content, str) or NORMALISED_MARKER in content:
         return content
@@ -442,7 +443,9 @@ class Router:
                 raise RequestError(400, "only client-side function tools are allowed")
 
         if (self.cfg.get("prefix_guard") or {}).get("enabled", True):
-            self._check_prefix(body, session or task_id or "default")
+            scope = session or task_id
+            if scope:  # unscoped requests have no conversation to compare against
+                self._check_prefix(body, scope)
 
         limits = self.cfg.get("limits") or {}
         max_attempts = int(limits.get("max_attempts_per_task", 6))
