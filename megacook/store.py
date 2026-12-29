@@ -105,6 +105,10 @@ class Store:
             db.execute("""CREATE TABLE IF NOT EXISTS tasks (
                 task_id TEXT PRIMARY KEY, ts REAL NOT NULL, success INTEGER NOT NULL, role TEXT)
                 """)
+            db.execute("""CREATE TABLE IF NOT EXISTS task_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+                task_id TEXT NOT NULL, req_hash TEXT NOT NULL)
+                """)
             db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         if not initialised:
             self._write_marker(marker)
@@ -395,6 +399,27 @@ class Store:
         out["by_role"] = {name or "(none)": merge(m["tasks"], m["successful"], m.get("usage"))
                           for name, m in sorted(merged.items())}
         return out
+
+    def task_attempts(self, task_id):
+        """Upstream attempts recorded so far for a task id."""
+        with self.tx() as db:
+            return int(db.execute("SELECT COUNT(*) FROM usage WHERE task_id=?",
+                                  (task_id,)).fetchone()[0])
+
+    def record_task_request(self, task_id, req_hash):
+        """Remember one client request (one hash per /v1/chat/completions call)."""
+        with self.tx() as db:
+            db.execute("INSERT INTO task_requests(ts,task_id,req_hash) VALUES(?,?,?)",
+                       (self.clock(), task_id, req_hash))
+            db.execute("DELETE FROM task_requests WHERE task_id=? AND id NOT IN "
+                       "(SELECT id FROM task_requests WHERE task_id=? ORDER BY id DESC LIMIT 500)",
+                       (task_id, task_id))
+
+    def task_identical(self, task_id, req_hash):
+        """Times this exact client request hash has been sent under the task id."""
+        with self.tx() as db:
+            return int(db.execute("SELECT COUNT(*) FROM task_requests WHERE task_id=? AND req_hash=?",
+                                  (task_id, req_hash)).fetchone()[0])
 
     def set_state(self, key, value):
         with self.tx() as db:

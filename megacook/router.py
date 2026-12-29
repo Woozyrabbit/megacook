@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -150,6 +151,13 @@ def event_usage(event):
         return extract_usage(json.loads(text))
     except ValueError:
         return None
+
+
+def task_hash(body):
+    """Stable hash of a client request for repeated-call detection (ignores stream fields)."""
+    probe = {k: v for k, v in body.items() if k not in ("stream", "stream_options")}
+    encoded = json.dumps(probe, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()[:24]
 
 
 def raise_embedded(obj):
@@ -311,9 +319,24 @@ class Router:
             ):
                 raise RequestError(400, "only client-side function tools are allowed")
 
+        limits = self.cfg.get("limits") or {}
+        max_attempts = int(limits.get("max_attempts_per_task", 6))
+        max_identical = int(limits.get("max_identical_requests_per_task", 3))
+        req_hash = task_hash(body) if task_id else None
+        if task_id:
+            if self.store.task_identical(task_id, req_hash) >= max_identical:
+                raise RequestError(429, f"task {task_id}: identical request repeated {max_identical} "
+                                        "times; stopping to protect quota", "task_identical_loop")
+            self.store.record_task_request(task_id, req_hash)
+
         streaming = body.get("stream", False)
         errors = []
         for provider, mid in candidates:
+            if task_id and self.store.task_attempts(task_id) >= max_attempts:
+                last = ("; last error: " + errors[-1]) if errors else ""
+                raise RequestError(429, f"task {task_id}: attempt budget exhausted "
+                                        f"({max_attempts} upstream attempts){last}",
+                                   "task_attempt_limit")
             key, base = self.credentials(provider)
             if not key:
                 continue
