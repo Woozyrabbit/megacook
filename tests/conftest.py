@@ -151,6 +151,7 @@ def env():
         "GEMINI_API_KEY": "test-gemini",
         "COHERE_API_KEY": "test-cohere",
         "ZAI_API_KEY": "test-zai",
+        "MEGACOOK_OWNER_EMAIL": "owner@example.invalid",
     }
 
 

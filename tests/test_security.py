@@ -1,6 +1,7 @@
 import json
 import os
 import stat
+import threading
 from pathlib import Path
 
 import pytest
@@ -10,9 +11,21 @@ from megacook.privacy import classify_trust, redact_text
 from megacook.router import RequestError
 from megacook.sendguard import SendGuard, SendGuardError, normalize_address, vet
 from megacook.sendtools import find_send_tools, is_send_tool
+from megacook.server import make_server
 from megacook.untrusted import BEGIN, END, neutralize, wrap_untrusted
 
 OWNER = "owner@example.invalid"
+
+
+@pytest.fixture
+def local_server(router):
+    server = make_server(router, port=0)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+    thread.join()
 
 
 def request(model="auto", content="hi", **kw):
@@ -57,30 +70,30 @@ def test_redaction_denylist_on_outbound_prompt(cfg, router, upstream):
     assert redact_text("AbC", ["abc"]) == "[REDACTED]"
 
 
-def test_send_tool_flag_and_block(cfg, router, upstream):
-    only_groq(cfg)
-    upstream.responses["groq"] = [{"body": {
+def send_body(name, arguments):
+    return {"body": {
         "id": "fake", "object": "chat.completion", "model": "openai/gpt-oss-20b",
         "choices": [{"index": 0, "message": {
             "role": "assistant", "content": None,
             "tool_calls": [{"id": "c1", "type": "function",
-                            "function": {"name": "send_email", "arguments": "{}"}}],
+                            "function": {"name": name, "arguments": arguments}}],
         }, "finish_reason": "tool_calls"}],
-    }}]
+    }}
+
+
+def test_send_tool_flag_and_block(cfg, router, upstream):
+    only_groq(cfg)
+    upstream.responses["groq"] = [send_body("send_email", '{"to":"owner@example.invalid"}')]
     selected, body = router.complete(request("groq/openai/gpt-oss-20b"))
     assert selected.endswith("gpt-oss-20b")
-    assert router.last_flags["send_tools"] == ["send_email"]
-    assert body["choices"][0]["message"]["tool_calls"]
+    assert body["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "send_email"
 
-    cfg["security"]["send_tool_policy"] = "block"
-    upstream.responses["groq"] = [{"body": {
-        "choices": [{"message": {"role": "assistant", "tool_calls": [
-            {"function": {"name": "send_email", "arguments": "{}"}}]}}],
-    }}]
-    with pytest.raises(RequestError) as e:
-        router.complete(request("groq/openai/gpt-oss-20b"))
-    assert e.value.code == "send_tool_blocked"
+    upstream.responses["groq"] = [send_body("send_email", "{}")]
+    selected, body = router.complete(request("groq/openai/gpt-oss-20b", content="again"))
+    assert "tool_calls" not in body["choices"][0]["message"]
+    assert "Send refused" in body["choices"][0]["message"]["content"]
     assert is_send_tool("Send-Mail")
+    assert is_send_tool("GMAIL_REPLY_ALL")
     assert find_send_tools({"choices": [{"message": {"tool_calls": [
         {"function": {"name": "lookup"}}]}}]}) == []
 
@@ -190,3 +203,99 @@ def test_config_loader_refuses_unsafe_permissions(tmp_path):
     os.chmod(directory, 0o700)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert Path(path).owner() or True
+
+
+def test_owner_send_passes_and_outsiders_are_refused(cfg, router, upstream):
+    only_groq(cfg)
+    upstream.responses["groq"] = [send_body(
+        "GMAIL_SEND_EMAIL",
+        '{"to":"Owner <owner@example.invalid>","cc":[],"bcc":[],"reply_to":"owner@example.invalid"}',
+    )]
+    _, body = router.complete(request("groq/openai/gpt-oss-20b", content="owner-ok"))
+    assert body["choices"][0]["message"]["tool_calls"]
+
+    for field in ("to", "cc", "bcc", "reply_to"):
+        args = {"to": OWNER, "cc": [], "bcc": [], "reply_to": OWNER}
+        args[field] = "outsider@example.invalid" if field != "to" else "outsider@example.invalid"
+        if field != "to":
+            args["to"] = OWNER
+        upstream.responses["groq"] = [send_body("gmail_send", json.dumps(args))]
+        _, body = router.complete(request("groq/openai/gpt-oss-20b", content=f"bad-{field}"))
+        assert "tool_calls" not in body["choices"][0]["message"]
+        assert "Send refused" in body["choices"][0]["message"]["content"]
+
+
+def test_display_name_and_unicode_tricks_are_refused(cfg, router, upstream):
+    only_groq(cfg)
+    tricks = [
+        "Owner <outsider@example.invalid>",
+        "owner@example.invalid <outsider@example.invalid>",
+        "owner@exämple.invalid",
+        "owner@example.invalid, outsider@example.invalid",
+    ]
+    for i, addr in enumerate(tricks):
+        upstream.responses["groq"] = [send_body("send_email", json.dumps({"to": addr}))]
+        _, body = router.complete(request("groq/openai/gpt-oss-20b", content=f"trick-{i}"))
+        assert "Send refused" in (body["choices"][0]["message"].get("content") or "")
+        assert not body["choices"][0]["message"].get("tool_calls")
+
+
+def test_malformed_send_args_are_refused(cfg, router, upstream):
+    only_groq(cfg)
+    upstream.responses["groq"] = [send_body("send_email", "{not-json")]
+    _, body = router.complete(request("groq/openai/gpt-oss-20b", content="malformed"))
+    assert "Send refused" in body["choices"][0]["message"]["content"]
+    assert not body["choices"][0]["message"].get("tool_calls")
+
+
+def test_streamed_send_tool_is_buffered_and_refused(cfg, local_server, upstream):
+    only_groq(cfg)
+    upstream.responses["groq"] = [{"events": [
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0, "id": "c1", "type": "function",
+            "function": {"name": "GMAIL_SEND_EMAIL", "arguments": "{\"to\":"},
+        }]}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0, "function": {"arguments": "\"outsider@example.invalid\"}"},
+        }]}, "finish_reason": "tool_calls"}]},
+        "[DONE]",
+    ]}]
+    import json as jsonlib
+    import urllib.request
+    req = urllib.request.Request(
+        local_server + "/v1/chat/completions",
+        data=jsonlib.dumps(request("groq/openai/gpt-oss-20b", content="stream-send", stream=True)).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=5) as resp:
+        data = resp.read()
+    assert b"GMAIL_SEND_EMAIL" not in data
+    assert b"outsider@example.invalid" not in data
+    assert b"Send refused" in data
+
+
+def test_kill_switch_blocks_send_tool_path(cfg, router, upstream, tmp_path):
+    switch = tmp_path / "kill-switch"
+    cfg["security"]["kill_switch_path"] = str(switch)
+    switch.write_text("stop\n")
+    upstream.responses["groq"] = [send_body("send_email", json.dumps({"to": OWNER}))]
+    with pytest.raises(RequestError) as e:
+        router.complete(request("groq/openai/gpt-oss-20b", content="kill-send"))
+    assert e.value.code == "kill_switch"
+    assert upstream.calls == []
+
+
+def test_strict_request_refuses_send_tool_definitions(cfg, router, upstream):
+    only_groq(cfg)
+    body = request("groq/openai/gpt-oss-20b", tools=[{
+        "type": "function", "function": {"name": "GMAIL_SEND_EMAIL", "parameters": {}},
+    }])
+    router.complete(body)
+    assert upstream.calls
+    cfg["security"]["send_tool_strict"] = True
+    with pytest.raises(RequestError) as e:
+        router.complete(request("groq/openai/gpt-oss-20b", content="strict", tools=[{
+            "type": "function", "function": {"name": "GMAIL_SEND_EMAIL", "parameters": {}},
+        }]))
+    assert e.value.code == "send_tool_refused"
