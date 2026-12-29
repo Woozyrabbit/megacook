@@ -19,6 +19,7 @@ def zcenv(tmp_path, monkeypatch):
     d = tmp_path / "coord"
     clock = {"t": T0}
     monkeypatch.setenv("ZC_DIR", str(d))
+    monkeypatch.setenv("ZC_KEY_DIR", str(tmp_path / "zckeys"))
     monkeypatch.delenv("ZC_BOT", raising=False)
     monkeypatch.delenv("ZC_WHO", raising=False)
     monkeypatch.delenv("MEGACOOK_ZC_DIR", raising=False)
@@ -279,3 +280,150 @@ def test_claim_on_behalf_requires_the_token(zcenv, monkeypatch):
     assert not (d / "claims.jsonl").exists()
     monkeypatch.setenv("ZC_BOT", "atlas")
     assert zc.main(["--dir", str(d), "claim", "--on-behalf", "job-a", "send"]) == 0
+
+
+# ---------------------------------------------------------------- signatures (v4)
+
+import base64  # noqa: E402
+import os  # noqa: E402
+
+
+def _fp(pub):
+    return zc._fingerprint(pub)
+
+
+def test_ed25519_rfc8032_vector():
+    seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    pub = zc.ed_public(seed)
+    assert pub.hex() == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    sig = zc.ed_sign(seed, b"")
+    assert sig.hex() == ("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                         "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    assert zc.ed_verify(pub, b"", sig) and not zc.ed_verify(pub, b"x", sig)
+    assert not zc.ed_verify(pub, b"", sig[:-1] + bytes([sig[-1] ^ 1]))
+
+
+def test_keygen_signs_entries_and_verify_reports(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "keygen", "bigz"]) == 0
+    board = json.loads((d / "board.json").read_text())
+    fp = board["keys"]["bigz"]["fingerprint"]
+    pub = zc._read_pub_file(str(d / "keys" / "bigz.pub"))
+    assert _fp(pub) == fp
+    priv = os.path.join(os.environ["ZC_KEY_DIR"], "bigz.ed25519")
+    assert os.stat(priv).st_mode & 0o777 == 0o600
+
+    assert zc.main(["--dir", str(d), "event", "signed hello"]) == 0
+    ev = jl(d / "timeline.jsonl")[-1]
+    assert ev["key"] == fp and ev["sig"]
+    assert zc._verify_entry(d, ev) == "signed-ok"
+
+    capsys.readouterr()
+    assert zc.main(["--dir", str(d), "verify", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["counts"]["signed-ok"] == 1 and out["counts"]["unsigned"] == 0
+    assert out["entries"] == [{"entry": "timeline.jsonl:1", "state": "signed-ok"}]
+
+    # claim and active are signed too when this machine holds the matching key
+    assert zc.main(["--dir", str(d), "claim", "sig-item", "work"]) == 0
+    assert zc._verify_entry(d, jl(d / "claims.jsonl")[-1]) == "signed-ok"
+    assert zc.main(["--dir", str(d), "active", "bigz"]) == 0
+    assert zc._verify_entry(d, json.loads((d / "active.json").read_text())) == "signed-ok"
+
+
+def test_tampered_unsigned_and_forged_entries_are_flagged_not_blocked(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "keygen", "bigz"]) == 0
+    assert zc.main(["--dir", str(d), "keygen", "atlas"]) == 0
+    seed_atlas = bytes.fromhex(open(
+        os.path.join(os.environ["ZC_KEY_DIR"], "atlas.ed25519")).read().strip())
+
+    # unsigned write is accepted (grace period)
+    monkeypatch.setenv("ZC_BOT", "sentinel")
+    assert zc.main(["--dir", str(d), "event", "unsigned note"]) == 0
+    assert "sig" not in jl(d / "timeline.jsonl")[-1]
+
+    # a name forged with another bot's key: bot=bigz signed by atlas's key
+    forged = {"ts": isot(T0), "bot": "bigz", "item": "forged-item", "status": "claimed",
+              "note": "not mine", "key": zc._fingerprint(zc.ed_public(seed_atlas))}
+    forged["sig"] = base64.b64encode(
+        zc.ed_sign(seed_atlas, zc.canonical(forged))).decode()
+    with open(d / "claims.jsonl", "a") as f:
+        f.write(json.dumps(forged) + "\n")
+
+    # tampered note after signing: same signature, changed text
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "event", "original text"]) == 0
+    tl = jl(d / "timeline.jsonl")
+    tl[-1]["text"] = "tampered text"
+    with open(d / "timeline.jsonl", "w") as f:
+        for e in tl:
+            f.write(json.dumps(e) + "\n")
+
+    assert zc._verify_entry(d, forged) == "BAD-SIG"
+    assert zc._verify_entry(d, tl[-1]) == "BAD-SIG"
+    assert zc._verify_entry(d, jl(d / "timeline.jsonl")[0]) == "unsigned"
+
+    capsys.readouterr()
+    assert zc.main(["--dir", str(d), "verify", "--json"]) == 0   # advisory: rc 0 despite BAD-SIG
+    counts = json.loads(capsys.readouterr().out)["counts"]
+    assert counts == {"signed-ok": 0, "unsigned": 1, "BAD-SIG": 2}
+    tl2 = jl(d / "timeline.jsonl")
+    flags = [e for e in tl2 if e.get("kind") == "verify"]
+    assert len(flags) == 1 and "BAD-SIG" in flags[0]["text"]
+    # same state again: no duplicate flag line
+    assert zc.main(["--dir", str(d), "verify"]) == 0
+    assert len([e for e in jl(d / "timeline.jsonl") if e.get("kind") == "verify"]) == 1
+    # bad entries do not block new work
+    assert zc.main(["--dir", str(d), "claim", "fresh-item", "ok"]) == 0
+    # brief carries the ledger line and stays within 15 lines
+    capsys.readouterr()
+    assert zc.main(["--dir", str(d), "brief"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) <= 15 and any(l.startswith("ledger:") and "BAD-SIG" in l for l in lines)
+
+
+def test_explicit_remote_signature_and_rotation(zcenv, monkeypatch):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "atlas")
+    assert zc.main(["--dir", str(d), "keygen", "atlas"]) == 0
+    kdir = os.environ["ZC_KEY_DIR"]
+    seed = bytes.fromhex(open(os.path.join(kdir, "atlas.ed25519")).read().strip())
+    pub = zc.ed_public(seed)
+    fp = _fp(pub)
+
+    # client-side signing of a claim entry with fixed timestamp (what bigz-zc does)
+    entry = {"ts": isot(T0), "bot": "atlas", "item": "remote-item",
+             "status": "claimed", "note": "signed remotely", "key": fp}
+    sig = base64.b64encode(zc.ed_sign(seed, zc.canonical(entry))).decode()
+    assert zc.main(["--dir", str(d), "claim", "--ts", isot(T0), "--key-id", fp,
+                    "--sig", sig, "remote-item", "signed remotely"]) == 0
+    got = jl(d / "claims.jsonl")[-1]
+    assert got == dict(entry, sig=sig)
+    assert zc._verify_entry(d, got) == "signed-ok"
+
+    # explicit active entry: canonical fields must match what was signed
+    act = {"holder": "atlas", "since": isot(T0), "expires": isot(T0 + timedelta(minutes=20)),
+           "channel": "shell", "key": fp}
+    asig = base64.b64encode(zc.ed_sign(seed, zc.canonical(act))).decode()
+    assert zc.main(["--dir", str(d), "active", "atlas", "--ts", isot(T0),
+                    "--since", isot(T0), "--key-id", fp, "--sig", asig]) == 0
+    assert zc._verify_entry(d, json.loads((d / "active.json").read_text())) == "signed-ok"
+
+    # rotation: old key retired (files kept, board records it), old signature still ok,
+    # new writes sign with the new key
+    assert zc.main(["--dir", str(d), "rotate-key", "atlas"]) == 0
+    board = json.loads((d / "board.json").read_text())["keys"]["atlas"]
+    new_fp = board["fingerprint"]
+    assert new_fp != fp
+    assert board["retired"] == [{"fingerprint": fp, "at": isot(T0)}]
+    assert (d / "keys" / f"atlas.{fp}.pub").exists()
+    assert os.path.exists(os.path.join(kdir, f"atlas.{fp}.ed25519"))
+    assert zc._verify_entry(d, got) == "signed-ok"
+    assert zc.main(["--dir", str(d), "event", "after rotation"]) == 0
+    ev = jl(d / "timeline.jsonl")[-1]
+    assert ev["key"] == new_fp and zc._verify_entry(d, ev) == "signed-ok"
+    assert any("key rotated for atlas" in (e.get("text") or "")
+               for e in jl(d / "timeline.jsonl"))
