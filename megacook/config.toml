@@ -193,6 +193,8 @@ max_skew_seconds = 60
 secret_env = "MEGACOOK_HEARTBEAT_SECRET"
 on_peer_down = ""
 takeover_command = ""
+# Only primary may run takeover_command. Keep secondary unless this node is the sole primary.
+takeover_priority = "secondary"
 hook_timeout_seconds = 15
 
 [backup]

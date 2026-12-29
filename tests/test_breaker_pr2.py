@@ -85,7 +85,6 @@ def _hook(path: Path, out: Path) -> list[str]:
 
 # --- claim 1: alerts, partition, hung service --------------------------------
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: partition makes both nodes run takeover_command")
 def test_partition_does_not_take_over_work_on_both_nodes(cfg, tmp_path):
     clock = Clock()
     take_a = tmp_path / "take_a"

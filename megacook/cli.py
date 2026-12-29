@@ -88,6 +88,9 @@ def main(argv=None):
     try:
         cfg = load(args.config)
         if args.command == "check-config":
+            if cfg.get("heartbeat", {}).get("takeover_command"):
+                from .heartbeat import SPLIT_BRAIN_WARNING
+                print(SPLIT_BRAIN_WARNING)
             print("configuration OK")
             return 0
         if args.command == "record-crash":
@@ -117,7 +120,7 @@ def main(argv=None):
                 if not snaps:
                     raise BackupError("no backups available to restore")
                 snap = snaps[-1]
-            restore(cfg, snap, config_path(args.config), owner=True)
+            restore(cfg, snap, config_path(args.config))
             print(f"restored {snap}")
             return 0
         if args.command == "verify":

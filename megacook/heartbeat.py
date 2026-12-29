@@ -41,6 +41,13 @@ def encode_message(node_id, ts, seq, status, secret) -> dict:
     return payload
 
 
+SPLIT_BRAIN_WARNING = (
+    "WARNING: takeover_command is set. A partition can make both nodes believe the peer "
+    "is down. Only takeover_priority=primary may run takeover; keep takeover off unless "
+    "exactly one node is primary."
+)
+
+
 def decode_message(message, secret, now, max_skew, expected_node) -> dict:
     if not isinstance(message, dict):
         raise HeartbeatError("heartbeat must be an object")
@@ -144,7 +151,10 @@ class Heartbeat:
         self.last_peer_status = {}
         self.fresh_peer = False
         self.down_ticks = 0
+        self.takeover_disabled = False
         self._load_state()
+        if self.h.get("enabled") and (self.h.get("takeover_command") or ""):
+            log.warning("%s", SPLIT_BRAIN_WARNING)
 
     def _state_path(self):
         directory = Path(self.cfg["server"]["state_dir"]).expanduser()
@@ -276,6 +286,7 @@ class Heartbeat:
             self.last_peer_status = decoded.get("status") or {}
             self.fresh_peer = True
             self._save_state()
+            self._arbitrate_takeover(self.last_peer_status)
 
     def _fetch_http_peer(self):
         url = self.peer_url.rstrip("/") + "/heartbeat"
@@ -340,13 +351,33 @@ class Heartbeat:
                 log.error("heartbeat on_peer_down hook failed (%s)", type(e).__name__)
         self._maybe_takeover()
 
+    def _local_takeover_role(self):
+        return {
+            "takeover_priority": self.h.get("takeover_priority", "secondary"),
+            "takeover_enabled": bool(self.h.get("takeover_command") or ""),
+        }
+
+    def _arbitrate_takeover(self, peer_status):
+        local = self._local_takeover_role()
+        peer_priority = (peer_status or {}).get("takeover_priority")
+        peer_enabled = bool((peer_status or {}).get("takeover_enabled"))
+        conflict = False
+        if local["takeover_priority"] == "primary" and peer_priority == "primary":
+            conflict = True
+        if local["takeover_enabled"] and peer_enabled:
+            conflict = True
+        if conflict and not self.takeover_disabled:
+            self.takeover_disabled = True
+            raise_alert(self.cfg, f"takeover-conflict:{self.h['peer_id']}",
+                        "peer also claims takeover; disabling local takeover",
+                        env=self.env, clock=self.clock)
+
     def _maybe_takeover(self):
-        # Takeover is an owner opt-in and stays off unless configured. A partition
-        # can make both nodes believe the peer is down, so require consecutive
-        # confirmed misses before running it.
-        needed = max(1, int(self.h.get("down_threshold", 6)))
+        # Only the static primary may run takeover, and only after consecutive misses.
+        needed = max(3, int(self.h.get("down_threshold", 6)))
         takeover = self.h.get("takeover_command") or ""
-        if not takeover or self.down_ticks < needed or self.down_ticks != needed:
+        if (self.takeover_disabled or self.h.get("takeover_priority") != "primary"
+                or not takeover or self.down_ticks < needed or self.down_ticks != needed):
             return
         extra = {"MEGACOOK_PEER_ID": self.h["peer_id"], "MEGACOOK_PEER_STATUS": "down"}
         try:
@@ -364,7 +395,8 @@ class Heartbeat:
         if self.watch_started is None:
             self.watch_started = now
         self.seq += 1
-        status = self._probe_health()
+        status = dict(self._probe_health())
+        status.update(self._local_takeover_role())
         message = encode_message(self.h["node_id"], now, self.seq, status, self.secret)
         with self._lock:
             self.last_message = message

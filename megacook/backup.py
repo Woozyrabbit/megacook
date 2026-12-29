@@ -26,24 +26,27 @@ def _owned_by(path: Path, uid: int) -> bool:
     return path.exists() and path.stat().st_uid == uid
 
 
-def assert_owner_restore(cfg, i_am_owner, env=None, uid=None, require_tty=False) -> None:
-    """Refuse live restore unless the owner asked for it interactively.
+def assert_owner_restore(cfg, i_am_owner=True, env=None, uid=None, require_tty=False, euid=None) -> None:
+    """Refuse live restore unless the owner runs it as root.
 
-    Restore rolls quota counters back to an earlier snapshot. An agent, a
-    systemd unit, or a process that does not own the backups and database
-    must not be able to rewind today's free-tier usage.
+    Restore rolls quota counters back to an earlier snapshot. An agent can fake
+    a TTY, so the security boundary is euid 0 (sudo). Agent and systemd markers
+    are checked first. verify stays unprivileged and restores only to temp.
     """
     env = os.environ if env is None else env
     uid = os.getuid() if uid is None else uid
-    if not i_am_owner:
-        raise BackupError(
-            "restore rolls back quota counters; re-run interactively as the owner with --i-am-owner")
-    if require_tty and not sys.stdin.isatty():
-        raise BackupError("restore refused: interactive TTY required")
+    euid = os.geteuid() if euid is None else euid
     if env.get("MEGACOOK_AGENT"):
         raise BackupError("restore refused: MEGACOOK_AGENT is set")
     if any(env.get(name) for name in SYSTEMD_MARKERS):
         raise BackupError("restore refused: systemd or agent context")
+    if not i_am_owner:
+        raise BackupError(
+            "restore rolls back quota counters; re-run as root with --i-am-owner")
+    if euid != 0:
+        raise BackupError("restore refused: live restore requires euid 0 (sudo)")
+    if require_tty and not sys.stdin.isatty():
+        raise BackupError("restore refused: interactive TTY required")
     root = backup_dir(cfg)
     if not _owned_by(root, uid):
         raise BackupError("restore refused: backups directory is missing or not owned by the running user")
@@ -219,11 +222,11 @@ def table_rows(path: Path) -> dict:
         db.close()
 
 
-def restore(cfg, snap, config_dest=None, state_dest=None, owner=False, env=None) -> Path:
+def restore(cfg, snap, config_dest=None, state_dest=None, env=None) -> Path:
     snap = Path(snap)
     live_restore = state_dest is None
     if live_restore:
-        assert_owner_restore(cfg, owner, env=env)
+        assert_owner_restore(cfg, True, env=env)
         live_db = state_dir(cfg) / "megacook.sqlite3"
         if live_db.exists():
             raise BackupError("restore refused: stop services and move the live quota database first")
