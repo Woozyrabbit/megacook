@@ -36,6 +36,7 @@ GROQ_API_KEY=
 CLOUDFLARE_API_TOKEN=
 CLOUDFLARE_ACCOUNT_ID=
 GEMINI_API_KEY=
+MEGACOOK_HEARTBEAT_SECRET=
 ```
 
 Never commit or upload this file. Keys are read only from environment variables supplied by systemd.
@@ -49,7 +50,7 @@ bash install.sh
 ~/.local/bin/megacook check-config
 ```
 
-This installs a venv in `~/.local/share/megacook/venv`, creates `~/.config/megacook/config.toml` without overwriting an existing config, enables linger, and enables and starts both user services. If linger requires privileges, run the command printed by the installer. The autoscaler starts in **dry-run** and does nothing to Hermes until its adapter is configured.
+This installs a venv in `~/.local/share/megacook/venv`, creates `~/.config/megacook/config.toml` without overwriting an existing config, enables linger, and enables and starts the user services plus the backup timer. If linger requires privileges, run the command printed by the installer. The autoscaler starts in **dry-run** and does nothing to Hermes until its adapter is configured. Heartbeat stays disabled until you configure it.
 
 ## 4. Point Hermes at megacook
 
@@ -131,6 +132,38 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
    `bash ~/.local/share/megacook/uninstall.sh`
 
 Uninstall preserves `~/.config/megacook/` and `~/.local/state/megacook/`, including daily quota counters. Do not delete the state database to reset limits. If `megacook.sqlite3` is deleted or emptied after first start, the services refuse to start (exit 2) rather than reset today's counters; restore the database, or delete `~/.local/state/megacook/quota.initialized` only if you intentionally want fresh counters. Linger remains enabled for any other user services; disable it with `loginctl disable-linger "$USER"` if unused.
+
+## Two machines, watchdog, backups
+
+Each machine keeps its own loopback router. Do not point the router at a LAN address.
+
+To watch a peer, set `[heartbeat] enabled = true` on both machines, give each a distinct
+`node_id` / `peer_id`, and put the **same** `MEGACOOK_HEARTBEAT_SECRET` in each env file.
+Use `transport = "file"` with a shared directory, or `transport = "http"` with `bind` set
+to the local LAN address and `peer_url` set to the peer (placeholders: `http://sentinel.local:8788`,
+`http://bigz.local:8788`). Restart `megacook-heartbeat` after editing.
+
+Missed-heartbeat response, in order: mark the peer degraded, then down; write one
+deduplicated local alert; optionally run `on_peer_down` or `takeover_command` **on this
+machine only**. A node never kills, restarts, or otherwise acts on its peer.
+
+On the gaming rig, set `autoscaler.max_workers = 6` and keep `worker_mb = 512`. After any
+autoscaler restart the pool starts at `min_workers` and ramps up. The router does not
+store or replay client completions.
+
+```bash
+~/.local/bin/megacook health
+~/.local/bin/megacook backup
+~/.local/bin/megacook verify
+~/.local/bin/megacook restore --latest
+```
+
+`verify` restores the latest backup into a temporary directory and checks SQLite
+integrity plus row equality. `restore --latest` replaces the live quota database and
+config; stop the services first. Backups never include `~/.config/megacook/env`.
+Crash reasons are appended to `~/.local/state/megacook/crash.log`. A unit that hits
+the start limit enters the failed state and raises one local alert (`[alert] hook`,
+default log only).
 
 ## Provider notes
 
