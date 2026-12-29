@@ -110,6 +110,35 @@ free = true
 rpm = 5
 daily = 20
 
+# Adapter commands in this file run via /bin/sh -c. The config file and its
+# directory must be owned by the operator and not group- or world-writable.
+# Keep this file out of agent-writable paths.
+[security]
+# Create this file to refuse all external model calls (and, when integrated, sends).
+# Place it where agents cannot remove it. Existence of the file activates the switch.
+kill_switch_path = "~/.config/megacook/kill-switch"
+# off | flag | block. The router never sends mail; this only inspects model tool calls.
+send_tool_policy = "flag"
+send_tool_names = [
+  "send_email", "send_mail", "email_send", "smtp_send", "mail_send",
+  "send_message", "post_message", "send_sms", "publish_post",
+]
+# Private requests (header, metadata, denylist or private_markers) use only these
+# providers. Empty means private requests are refused. Never falls back outside the list.
+private_providers = []
+# Optional outbound redaction. Do not put real personal data in this repository.
+redact_denylist = []
+redact_denylist_file = ""
+private_markers = []
+
+# Standalone send guard settings for a sending process. The router does not send mail.
+[sendguard]
+# Placeholder only. Set the real owner address in the environment, never commit it.
+owner_email = ""
+owner_email_env = "MEGACOOK_OWNER_EMAIL"
+# exact: owner+tag@domain is refused. strip: +tag is removed before comparison.
+plus_addressing = "exact"
+
 [autoscaler]
 interval_seconds = 60
 dry_run = true
