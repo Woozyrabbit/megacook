@@ -27,6 +27,7 @@ from .config import load as load_config, provider_allowed
 from .store import model_key
 from .untrusted import wrap_tool_messages
 from .store import day_window
+from .config import env_with_file
 from . import zc as jarvis_zc
 
 log = logging.getLogger("megacook")
@@ -445,7 +446,9 @@ class Router:
         self.cfg = cfg
         self.store = store
         self.transport = transport or http_transport
-        self.env = os.environ if env is None else env
+        # Explicit env is used as-is; otherwise the environment is filled from
+        # ~/.config/megacook/env for keys that are missing or empty.
+        self.env = env_with_file(env) if env is None else env
         self.rand = rand
         self._local = threading.local()
         c = cfg.get("cache") or {}
@@ -503,8 +506,10 @@ class Router:
                 continue
             if not provider_allowed(name, self.cfg["providers"]):
                 continue  # hard free allowlist — never list or route anything else
-            for m in p.get("models", []):
-                if m.get("enabled", True):
+            if not self.credentials(name)[0]:
+                continue  # key not present in the environment/key file: skip this provider
+            for m in p.get("models") or []:
+                if m.get("enabled", True) and m.get("paid") is not True:
                     check_free(name, m, extra=self.cfg["providers"])
                     out.append((name, m["id"]))
         return out
