@@ -416,6 +416,15 @@ class Router:
             raise RequestError(400, "request body must be a JSON object")
         requested = body.get("model", "auto")
         candidates = self.resolve(requested)
+        if requested == "auto" and role:
+            role_model = ((self.cfg.get("roles") or {}).get(role) or {}).get("model")
+            if role_model:
+                try:
+                    preferred = self.resolve(role_model)
+                except RequestError:
+                    preferred = []
+                if preferred:
+                    candidates = preferred + [c for c in candidates if c not in preferred]
         if not isinstance(body.get("messages"), list) or not body["messages"]:
             raise RequestError(400, "messages must be a non-empty array")
         unknown = set(body) - ALLOWED - IGNORED

@@ -35,6 +35,7 @@ enabled = true
 # [roles.research]
 # max_output_tokens = 4096
 # reasoning_effort = "low"
+# model = "provider/model-id"   # tried first when the caller sends model=auto
 
 # OpenRouter limits are shared by ALL its free models.
 [providers.openrouter]
