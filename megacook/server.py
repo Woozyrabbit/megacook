@@ -114,6 +114,8 @@ def make_server(router, port=None):
                     self.send_json(200, router.list_models())
                 elif path == "/stats":
                     self.send_json(200, router.stats())
+                elif path == "/v1/status":
+                    self.send_json(200, router.status_report())
                 else:
                     raise RequestError(404, "not found", "not_found")
             except RequestError as e:

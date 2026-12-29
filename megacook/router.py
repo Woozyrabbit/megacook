@@ -634,6 +634,76 @@ class Router:
             "prefix": self.store.prefix_summary(),
         }
 
+    def status_report(self):
+        """Compact read-only summary for dashboards (no credentials, no prompts)."""
+        now = self.store.clock()
+        snap = self.store.quota_snapshot()
+        rl = self.store.rate_limit_summary()
+        ranking = self.store.ranking(self.models())
+        for row in ranking:
+            row["configured"] = bool(self.credentials(row["provider"])[0])
+            st = self.store.status(row["provider"], row["id"])
+            row["available"] = row["configured"] and st["available"]
+            row["cooling_until"] = st["cooling_until"]
+        auto_raw = self.store.get_state("autoscaler")
+        try:
+            auto = json.loads(auto_raw) if auto_raw else None
+        except ValueError:
+            auto = {"status": "unreadable"}
+        cooldowns = {}
+        providers = {}
+        for name, p in self.cfg["providers"].items():
+            if not p.get("enabled", True):
+                providers[name] = {"enabled": False}
+                continue
+            buckets = snap.get(name, {}).get("buckets", {})
+            cools = snap.get(name, {}).get("cooldowns", {})
+            cooldowns.update({k: v["until"] for k, v in cools.items()})
+            mine = [k for k in rl["by_model"] if k.startswith(name + "/")]
+            providers[name] = {
+                "enabled": True,
+                "configured": bool(self.credentials(name)[0]),
+                "models": [model_key(pp, mid) for pp, mid in self.models() if pp == name],
+                "buckets": buckets,
+                "rate_limits_today": sum(rl["by_model"][k]["today"] for k in mine),
+                "last_rate_limited_at": max((rl["by_model"][k]["last_at"] for k in mine),
+                                            default=None),
+            }
+        workers = {
+            "current": auto.get("current_workers") if auto else None,
+            "target": auto.get("target_workers") if auto else None,
+            "queue_depth": auto.get("queue_depth") if auto else None,
+            "dry_run": auto.get("dry_run") if auto else None,
+            "status": auto.get("status") if auto else "autoscaler_not_ticked",
+            "last_tick": auto.get("timestamp") if auto else None,
+        }
+        pm = self.paid_model()
+        paid = None
+        if pm:
+            pcfg = self.cfg.get("paid") or {}
+            day_start, _ = day_window(now, "UTC", "00:00")
+            paid = {
+                "model": model_key(pm[0], pm[1]["id"]),
+                "daily_usd": pcfg.get("daily_usd"),
+                "lifetime_usd": pcfg.get("lifetime_usd"),
+                "spent_today_usd": round(self.store.paid_spent_since(day_start), 6),
+                "spent_lifetime_usd": round(self.store.paid_spent_total(), 6),
+                "roles": pcfg.get("roles"),
+            }
+        return {
+            "object": "megacook.status",
+            "time": now,
+            "free_only": True,
+            "providers": providers,
+            "models": ranking,
+            "workers": workers,
+            "queue_depth": workers["queue_depth"],
+            "cooldowns": cooldowns,
+            "rate_limits": rl,
+            "last_errors": self.store.last_errors(20),
+            "paid": paid,
+        }
+
 
 def credentials(cfg, provider, env=None):
     env = os.environ if env is None else env
