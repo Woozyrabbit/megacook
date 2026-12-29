@@ -523,3 +523,81 @@ def test_store_restart_does_not_reset_quota_or_replay(cfg, store, router, upstre
     restarted = Store(cfg, store.clock)
     assert restarted.quota_snapshot()["openrouter"]["buckets"]["provider:openrouter"]["daily_used"] == used
     assert len(upstream.calls) == calls
+
+
+# --- landed security follow-ups ---------------------------------------------
+
+def test_takeover_and_peer_down_hooks_are_off_by_default(cfg, tmp_path):
+    loaded = validate(cfg)
+    assert loaded["heartbeat"]["on_peer_down"] == ""
+    assert loaded["heartbeat"]["takeover_command"] == ""
+    enabled = hb_cfg(copy.deepcopy(cfg), tmp_path)
+    assert enabled["heartbeat"]["on_peer_down"] == ""
+    assert enabled["heartbeat"]["takeover_command"] == ""
+    marker = tmp_path / "takeover-ran"
+    clock = Clock()
+    node = Heartbeat(enabled, env={"MEGACOOK_HEARTBEAT_SECRET": CANARY}, clock=clock,
+                     health=lambda: {"router": "ok"})
+    node.tick()
+    clock.advance(15 * 6)
+    node.tick()
+    assert node.peer_status == "down"
+    assert not marker.exists()
+
+
+def test_cli_restore_refuses_non_owner_callers(cfg, store, tmp_path, monkeypatch, capsys):
+    from megacook.backup import BackupError, assert_owner_restore
+    from megacook.cli import main
+
+    for _ in range(4):
+        assert store.consume("openrouter", OR)
+    config_path = write_config(cfg, tmp_path)
+    assert main(["backup", "--config", str(config_path)]) == 0
+    store.consume("openrouter", OR)
+    used_before = Store(cfg, store.clock).quota_snapshot()["openrouter"]["buckets"]["provider:openrouter"]["daily_used"]
+    capsys.readouterr()
+
+    assert main(["restore", "--latest", "--config", str(config_path)]) == 2
+    assert used_before == Store(cfg, store.clock).quota_snapshot()["openrouter"]["buckets"]["provider:openrouter"]["daily_used"]
+
+    monkeypatch.setenv("MEGACOOK_AGENT", "1")
+    assert main(["restore", "--latest", "--i-am-owner", "--config", str(config_path)]) == 2
+    monkeypatch.delenv("MEGACOOK_AGENT")
+
+    monkeypatch.setenv("INVOCATION_ID", "systemd-unit-invocation")
+    assert main(["restore", "--latest", "--i-am-owner", "--config", str(config_path)]) == 2
+    monkeypatch.delenv("INVOCATION_ID")
+
+    loaded = validate(cfg)
+    loaded["backup"]["dir"] = str(tmp_path / "backups")
+    with pytest.raises(BackupError):
+        assert_owner_restore(loaded, True, env={}, uid=os.getuid() + 1)
+    assert used_before == Store(cfg, store.clock).quota_snapshot()["openrouter"]["buckets"]["provider:openrouter"]["daily_used"]
+
+
+@pytest.mark.xfail(strict=True, reason="BREAKER: backup.restore() rewinds quota without the owner gate")
+def test_library_restore_requires_owner_gate(cfg, store, tmp_path):
+    for _ in range(5):
+        assert store.consume("openrouter", OR)
+    config_path = write_config(cfg, tmp_path)
+    snap = backup(validate(cfg), config_path, clock=store.clock)
+    store.consume("openrouter", OR)
+    before = Store(cfg, store.clock).quota_snapshot()["openrouter"]["buckets"]["provider:openrouter"]["daily_used"]
+    restore(validate(cfg), snap, config_path)
+    after = Store(cfg, store.clock).quota_snapshot()["openrouter"]["buckets"]["provider:openrouter"]["daily_used"]
+    assert after == before, f"ungated restore rolled quota from {before} to {after}"
+
+
+@pytest.mark.xfail(strict=True, reason="BREAKER: --i-am-owner is accepted from a non-interactive caller")
+def test_cli_restore_requires_interactive_tty(cfg, store, tmp_path, monkeypatch):
+    from megacook.cli import main
+
+    assert store.consume("openrouter", OR)
+    config_path = write_config(cfg, tmp_path)
+    assert main(["backup", "--config", str(config_path)]) == 0
+    store.consume("openrouter", OR)
+    before = Store(cfg, store.clock).quota_snapshot()["openrouter"]["buckets"]["provider:openrouter"]["daily_used"]
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    rc = main(["restore", "--latest", "--i-am-owner", "--config", str(config_path)])
+    after = Store(cfg, store.clock).quota_snapshot()["openrouter"]["buckets"]["provider:openrouter"]["daily_used"]
+    assert rc != 0 and after == before
