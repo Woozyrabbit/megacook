@@ -37,6 +37,8 @@ CLOUDFLARE_API_TOKEN=
 CLOUDFLARE_ACCOUNT_ID=
 GEMINI_API_KEY=
 MEGACOOK_HEARTBEAT_SECRET=
+COHERE_API_KEY=
+ZAI_API_KEY=
 ```
 
 Never commit or upload this file. Keys are read only from environment variables supplied by systemd.

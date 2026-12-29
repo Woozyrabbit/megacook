@@ -16,6 +16,7 @@ from .config import ConfigError, check_free
 from .privacy import (
     agent_identity, classify_trust, kill_switch_on, load_denylist, redact_messages,
 )
+from .routing import classify_task, order_for_task, provider_allows
 from .sendtools import find_send_tools
 from .store import model_key
 from .untrusted import wrap_tool_messages
@@ -40,9 +41,10 @@ class RequestError(Exception):
 
 
 class UpstreamError(Exception):
-    def __init__(self, status, retry_after=None, message=None):
+    def __init__(self, status, retry_after=None, message=None, provider_code=None):
         self.status = status
         self.retry_after = retry_after
+        self.provider_code = provider_code
         super().__init__(message or (f"HTTP {status}" if status else "upstream connection error"))
 
 
@@ -58,8 +60,17 @@ def http_transport(provider, url, payload, headers, timeout):
         return opener.open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         retry = e.headers.get("Retry-After") if e.headers else None
+        provider_code = None
+        try:
+            raw = e.read(65536)
+            obj = json.loads(raw) if raw else None
+            if isinstance(obj, dict):
+                err = obj.get("error") if isinstance(obj.get("error"), dict) else obj
+                provider_code = err.get("code") if isinstance(err, dict) else None
+        except (OSError, ValueError, TypeError):
+            provider_code = None
         e.close()
-        raise UpstreamError(e.code, retry) from None
+        raise UpstreamError(e.code, retry, provider_code=provider_code) from None
 
 
 def header(resp, name):
@@ -194,6 +205,28 @@ def raise_embedded(obj):
         raise UpstreamError(code, message=f"upstream embedded error {code}")
 
 
+class SlotStream:
+    def __init__(self, inner, slot):
+        self.inner = inner
+        self.slot = slot
+        self._released = False
+
+    def __iter__(self):
+        try:
+            yield from self.inner
+        finally:
+            self.close()
+
+    def close(self):
+        self.inner.close()
+        if not self._released:
+            self._released = True
+            self.slot.release()
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
 class SendToolStream:
     """Inspect streamed chunks for send-type tool calls without buffering the stream."""
 
@@ -295,6 +328,11 @@ class Router:
             clock=store.clock,
         )
         self.inflight = Inflight()
+        self._slots = {}
+        for name, p in cfg["providers"].items():
+            n = p.get("max_concurrency")
+            if n:
+                self._slots[name] = threading.BoundedSemaphore(n)
 
     @property
     def last_flags(self):
@@ -381,6 +419,7 @@ class Router:
         candidates = self.resolve(requested)
         if not isinstance(body.get("messages"), list) or not body["messages"]:
             raise RequestError(400, "messages must be a non-empty array")
+        task = classify_task(body, headers, self.cfg)
         unknown = set(body) - ALLOWED - IGNORED
         if unknown:
             raise RequestError(400, "unsupported request fields: " + ", ".join(sorted(unknown)))
@@ -398,7 +437,13 @@ class Router:
         work = dict(body)
         trust = classify_trust(work, headers, self.cfg)
         agent = agent_identity(work, headers)
-        self.last_flags = {"trust": trust, "agent": agent, "send_tools": []}
+        self.last_flags = {"trust": trust, "agent": agent, "task": task, "send_tools": []}
+        if requested == "auto" and (self.cfg.get("routing") or {}).get("enabled", True):
+            ranked = candidates
+            candidates = order_for_task(self.cfg, self.store, self.models(), ranked, task)
+        candidates = [(p, m) for p, m in candidates if provider_allows(self.cfg, p, task)]
+        if not candidates:
+            raise RequestError(403, "no free model is allowed for this task class", "task_class_refused")
         terms = load_denylist(self.cfg)
         if terms:
             work["messages"] = redact_messages(work["messages"], terms)
@@ -448,15 +493,26 @@ class Router:
     def _complete_upstream(self, work, candidates, streaming):
         errors = []
         for provider, mid in candidates:
+            if self.store.get_state(f"hard_disabled:{provider}"):
+                errors.append(f"{provider}: hard-disabled until the owner re-enables it")
+                continue
             key, base = self.credentials(provider)
             if not key:
                 continue
+            slot = self._slots.get(provider)
+            if slot is not None and not slot.acquire(blocking=False):
+                errors.append(f"{provider}: concurrency limit reached")
+                continue
             prepared = self.prepare(work, provider, mid)
             if prepared is None:
+                if slot is not None:
+                    slot.release()
                 errors.append(f"{model_key(provider, mid)}: request too large")
                 continue
             payload, neurons = prepared
             if not self.store.consume(provider, mid, neurons):
+                if slot is not None:
+                    slot.release()
                 continue
             started = time.monotonic()
             resp = None
@@ -499,6 +555,8 @@ class Router:
                     self._inspect_send_tools(obj)
                     finish(True, None, usage=safe_usage(obj))
                     resp.close()
+                    if slot is not None:
+                        slot.release()
                     return model_key(provider, mid), obj
 
                 if "text/event-stream" not in (header(resp, "Content-Type") or "").lower():
@@ -524,14 +582,21 @@ class Router:
                 stream.done = done
                 stream.usage = prefix_usage
                 stream = SendToolStream(stream, self)
+                if slot is not None:
+                    # Hold the slot until the stream closes.
+                    stream = SlotStream(stream, slot)
                 return model_key(provider, mid), stream
             except RequestError:
                 if resp is not None:
                     resp.close()
+                if slot is not None:
+                    slot.release()
                 raise
             except Exception as e:
                 if resp is not None:
                     resp.close()
+                if slot is not None:
+                    slot.release()
                 latency = time.monotonic() - started
                 errors.append(f"{model_key(provider, mid)}: {self._failure(provider, mid, latency, e)}")
 
@@ -558,6 +623,15 @@ class Router:
             status = error.status
             message = str(error)
             retry = error.retry_after
+            code = str(error.provider_code) if error.provider_code is not None else ""
+            if code == "1302":
+                status = 429
+                message = "HTTP 429 (provider rate limit 1302)"
+            elif code == "1113":
+                self.store.set_state(f"hard_disabled:{provider}", "1")
+                self.store.record(provider, mid, False, latency, "provider error 1113: no balance")
+                log.warning("%s hard-disabled after provider error 1113", provider)
+                return "provider error 1113: no balance"
         elif isinstance(error, (json.JSONDecodeError, UnicodeDecodeError)):
             status, message, retry = 502, "invalid upstream response", None
         else:
@@ -624,6 +698,8 @@ def remaining_capacity(cfg, store, env=None):
         per_model = sum(bs[f"model:{model_key(provider, m['id'])}"]["daily_remaining"]
                         for m in p.get("models", []) if m.get("enabled", True))
         remaining = min(shared["daily_remaining"], per_model)
+        if f"monthly:{provider}" in bs:
+            remaining = min(remaining, bs[f"monthly:{provider}"]["daily_remaining"])
         if f"neurons:{provider}" in bs:
             # Estimate a typical Cloudflare request at 150 Neurons.
             remaining = min(remaining, math.floor(bs[f"neurons:{provider}"]["daily_remaining"] / 150))
