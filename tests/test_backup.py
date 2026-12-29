@@ -127,7 +127,8 @@ def test_cli_backup_and_restore(cfg, store, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "backup" in out.lower() or "wrote" in out.lower() or str(tmp_path / "backups") in out
     os.remove(store.path)
-    assert main(["restore", "--latest", "--config", str(config_path)]) == 0
+    assert main(["restore", "--latest", "--config", str(config_path)]) == 2
+    assert main(["restore", "--latest", "--i-am-owner", "--config", str(config_path)]) == 0
     assert used(Store(cfg, store.clock)) == 3
 
 
@@ -173,3 +174,47 @@ def test_cli_verify_latest_backup(cfg, store, tmp_path, capsys):
     assert main(["verify", "--config", str(config_path)]) == 0
     out = capsys.readouterr().out.lower()
     assert "ok" in out or "integrity" in out
+    assert used(Store(cfg, store.clock)) == 1
+
+
+def test_cli_restore_requires_owner_flag(cfg, store, tmp_path, capsys):
+    from megacook.cli import main
+    for _ in range(4):
+        assert store.consume("openrouter", OR)
+    config_path = write_config(cfg, tmp_path)
+    assert main(["backup", "--config", str(config_path)]) == 0
+    store.consume("openrouter", OR)
+    assert used(store) == 5
+    capsys.readouterr()
+    assert main(["restore", "--latest", "--config", str(config_path)]) == 2
+    err = capsys.readouterr().err.lower()
+    assert "owner" in err or "i-am-owner" in err
+    assert used(Store(cfg, store.clock)) == 5
+
+
+def test_cli_restore_refuses_agent_and_systemd_context(cfg, store, tmp_path, monkeypatch, capsys):
+    from megacook.cli import main
+    assert store.consume("openrouter", OR)
+    config_path = write_config(cfg, tmp_path)
+    assert main(["backup", "--config", str(config_path)]) == 0
+    store.consume("openrouter", OR)
+    capsys.readouterr()
+    monkeypatch.setenv("MEGACOOK_AGENT", "1")
+    assert main(["restore", "--latest", "--i-am-owner", "--config", str(config_path)]) == 2
+    assert "agent" in capsys.readouterr().err.lower()
+    monkeypatch.delenv("MEGACOOK_AGENT")
+    monkeypatch.setenv("INVOCATION_ID", "systemd-unit-invocation")
+    assert main(["restore", "--latest", "--i-am-owner", "--config", str(config_path)]) == 2
+    assert used(Store(cfg, store.clock)) == 2
+
+
+def test_restore_refuses_when_backups_or_db_not_owned(cfg, store, tmp_path, monkeypatch):
+    from megacook.backup import assert_owner_restore
+    config_path = write_config(cfg, tmp_path)
+    backup(validate(cfg), config_path, clock=store.clock)
+    loaded = validate(cfg)
+    foreign = os.getuid() + 1
+    monkeypatch.setattr("megacook.backup.os.getuid", lambda: foreign)
+    with pytest.raises(BackupError) as e:
+        assert_owner_restore(loaded, True, env={})
+    assert "owned" in str(e.value).lower()

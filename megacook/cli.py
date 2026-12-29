@@ -64,6 +64,8 @@ def main(argv=None):
     restore = sub.add_parser("restore", help="restore the quota database and config from a backup")
     restore.add_argument("--from", dest="restore_from", help="backup snapshot directory")
     restore.add_argument("--latest", action="store_true", help="restore the newest snapshot")
+    restore.add_argument("--i-am-owner", action="store_true",
+                         help="required: confirm the owner is restoring interactively")
     sub.add_parser("verify", help="restore the latest backup to a temp directory and check it")
     crash = sub.add_parser("record-crash", help="append the last unit crash reason to the persistent log")
     crash.add_argument("--unit", required=True)
@@ -109,7 +111,8 @@ def main(argv=None):
             print(snap)
             return 0
         if args.command == "restore":
-            from .backup import BackupError, list_backups, restore
+            from .backup import BackupError, assert_owner_restore, list_backups, restore
+            assert_owner_restore(cfg, args.i_am_owner)
             snap = args.restore_from
             if args.latest or not snap:
                 snaps = list_backups(cfg)

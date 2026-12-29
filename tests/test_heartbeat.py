@@ -221,6 +221,24 @@ def test_http_transport_rejects_unauthenticated_post(cfg, tmp_path):
         node.stop_server()
 
 
+def test_takeover_and_peer_down_hooks_default_off(cfg, tmp_path):
+    loaded = validate(cfg)
+    assert loaded["heartbeat"]["on_peer_down"] == ""
+    assert loaded["heartbeat"]["takeover_command"] == ""
+    clock = Clock()
+    enabled = hb_cfg(cfg, tmp_path)
+    assert enabled["heartbeat"]["on_peer_down"] == ""
+    assert enabled["heartbeat"]["takeover_command"] == ""
+    marker = tmp_path / "should-not-exist"
+    node = Heartbeat(enabled, env={"MEGACOOK_HEARTBEAT_SECRET": SECRET}, clock=clock,
+                     health=lambda: {"router": "ok"})
+    node.tick()
+    clock.advance(15 * 6)
+    node.tick()
+    assert node.peer_status == "down"
+    assert not marker.exists()
+
+
 def test_disabled_heartbeat_tick_is_noop(cfg, tmp_path):
     loaded = validate(cfg)
     loaded["heartbeat"]["enabled"] = False
