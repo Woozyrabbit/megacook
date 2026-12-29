@@ -18,7 +18,7 @@ from megacook.server import make_server
 from megacook.store import Store, day_window, parse_retry_after
 
 OR = "recursive/flint-v1.1:free"
-NOUS = "upstage/solar-mini-4-5:free"
+GEMINI = "gemini-3.5-flash-lite"
 GROQ = "openai/gpt-oss-20b"
 GROQ2 = "openai/gpt-oss-120b"
 
@@ -98,12 +98,12 @@ def test_groq_limits_are_per_model(store):
 
 
 def test_concurrent_reservations_do_not_exceed_quota(cfg, store, clock):
-    cfg["providers"]["nous"]["daily"] = 7
-    cfg["providers"]["nous"]["rpm"] = 20
-    cfg["providers"]["nous"]["models"][0]["rpm"] = 20
+    cfg["providers"]["gemini"]["daily"] = 7
+    cfg["providers"]["gemini"]["rpm"] = 20
+    cfg["providers"]["gemini"]["models"][0]["rpm"] = 20
 
     def take(_):
-        return Store(cfg, clock).consume("nous", NOUS)
+        return Store(cfg, clock).consume("gemini", GEMINI)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(take, range(20)))
@@ -122,11 +122,11 @@ def test_minute_window_never_exceeds_rpm(cfg, store, clock):
 def test_provider_specific_daily_resets(cfg, store, clock):
     clock.now = datetime(2026, 12, 29, 7, 59, tzinfo=timezone.utc).timestamp()
     assert store.consume("gemini", "gemini-3.5-flash-lite")
-    assert store.consume("nous", NOUS)
+    assert store.consume("groq", GROQ2)
     clock.advance(60)
     snap = store.quota_snapshot()
     assert snap["gemini"]["buckets"]["provider:gemini"]["daily_used"] == 0
-    assert snap["nous"]["buckets"]["provider:nous"]["daily_used"] == 1
+    assert snap["groq"]["buckets"]["provider:groq"]["daily_used"] == 1
 
     start, end = day_window(clock.now, "UTC", "06:30")
     assert datetime.fromtimestamp(start, timezone.utc).hour == 6
@@ -153,7 +153,7 @@ def test_cloudflare_neuron_budget(cfg, router, store, upstream):
 
 @pytest.mark.parametrize("status", [500, 503])
 def test_backoff_and_failover(cfg, router, store, upstream, clock, status):
-    only(cfg, "openrouter", "nous")
+    only(cfg, "openrouter", "gemini")
     cfg["providers"]["openrouter"]["models"].append({
         **cfg["providers"]["openrouter"]["models"][0], "id": "example/second:free"})
     upstream.responses["openrouter"] = [
@@ -161,8 +161,8 @@ def test_backoff_and_failover(cfg, router, store, upstream, clock, status):
         {"status": status},
     ]
     selected, body = router.complete(request())
-    assert selected == "nous/" + NOUS
-    assert [c["provider"] for c in upstream.calls] == ["openrouter", "nous"]
+    assert selected == "gemini/" + GEMINI
+    assert [c["provider"] for c in upstream.calls] == ["openrouter", "gemini"]
 
     cool = Store(cfg, clock).quota_snapshot()["openrouter"]["buckets"]
     assert cool["provider:openrouter"]["daily_used"] == 1
@@ -172,11 +172,11 @@ def test_backoff_and_failover(cfg, router, store, upstream, clock, status):
     # Cooling survives restart and blocks the entire provider.
     clock.advance(29)
     router.complete(request())
-    assert [c["provider"] for c in upstream.calls] == ["openrouter", "nous", "nous"]
+    assert [c["provider"] for c in upstream.calls] == ["openrouter", "gemini", "gemini"]
     clock.advance(1)
 
     # Second failure: exponential delay, then jitter is checked separately.
-    cfg["providers"]["nous"]["enabled"] = False
+    cfg["providers"]["gemini"]["enabled"] = False
     with pytest.raises(RequestError):
         router.complete(request("openrouter/" + OR))
     c = store.quota_snapshot()["openrouter"]["cooldowns"]["openrouter"]
@@ -202,13 +202,71 @@ def test_exponential_jitter_and_retry_dates(store, clock):
     assert parse_retry_after("nonsense", clock.now) == 0
 
 
-@pytest.mark.parametrize("provider", ["openrouter", "nous"])
 @pytest.mark.parametrize("bad", ["openai/gpt-4o", "recursive/flint-v1.1", "openrouter/auto",
                                 "example/model:free:paid", "example/model:FREE"])
-def test_paid_models_rejected_in_config(cfg, provider, bad):
-    cfg["providers"][provider]["models"][0]["id"] = bad
+def test_paid_models_rejected_in_config(cfg, bad):
+    cfg["providers"]["openrouter"]["models"][0]["id"] = bad
     with pytest.raises(ConfigError):
         validate(cfg)
+
+
+def test_enabled_paid_provider_refused_in_config(cfg):
+    """A paid provider (Nous) is refused outright, even with a :free model id."""
+    cfg["providers"]["nous"] = {
+        "enabled": True,
+        "base_url": "https://inference-api.nousresearch.com/v1",
+        "api_key_env": "NOUS_API_KEY",
+        "rpm": 5,
+        "daily": 30,
+        "models": [{"id": "upstage/solar-mini-4-5:free", "free": True, "rpm": 5, "daily": 30}],
+    }
+    with pytest.raises(ConfigError, match="paid provider refused"):
+        validate(cfg)
+
+
+def test_disabled_paid_provider_stanza_is_tolerated_but_never_routed(cfg, env, upstream):
+    from megacook.router import Router
+    cfg["providers"]["nous"] = {
+        "enabled": False,
+        "base_url": "https://inference-api.nousresearch.com/v1",
+        "api_key_env": "NOUS_API_KEY",
+        "models": [{"id": "upstage/solar-mini-4-5:free", "free": True}],
+    }
+    from megacook.config import validate as v
+    v(cfg)  # disabled stanza is fine
+    store = Store(cfg)
+    router = Router(cfg, store, env=env)
+    assert "nous" not in {p for p, _ in router.models()}
+    with pytest.raises(RequestError) as e:
+        router.complete(request("nous/upstage/solar-mini-4-5:free"))
+    assert e.value.status == 400 and e.value.code == "model_not_allowed"
+    assert not upstream.calls
+
+
+def test_paid_provider_route_refused_even_if_cfg_bypasses_validation(cfg, env):
+    """Fail closed at runtime: a paid provider enabled in an unvalidated cfg is not routed."""
+    from megacook.router import Router
+    cfg["providers"]["nous"] = {
+        "enabled": True,
+        "base_url": "https://inference-api.nousresearch.com/v1",
+        "api_key_env": "NOUS_API_KEY",
+        "models": [{"id": "upstage/solar-mini-4-5:free", "free": True}],
+    }
+    router = Router(cfg, Store(cfg), env=env)
+    assert "nous" not in {p for p, _ in router.models()}
+    assert not any("nous" in m["id"] for m in router.list_models()["data"])
+    with pytest.raises(RequestError) as e2:
+        router.resolve("nous/upstage/solar-mini-4-5:free")
+    assert e2.value.code == "model_not_allowed"
+    with pytest.raises(RequestError) as e3:
+        router.complete(request("nous/upstage/solar-mini-4-5:free"))
+    assert e3.value.code == "model_not_allowed"
+
+
+def test_check_free_refuses_paid_provider_directly():
+    from megacook.config import check_free
+    with pytest.raises(ConfigError, match="free allowlist"):
+        check_free("nous", {"id": "upstage/solar-mini-4-5:free", "free": True})
 
 
 def test_request_guard(cfg, router, upstream):
@@ -357,16 +415,16 @@ def test_extra_provider_routes_through_router(cfg, store, upstream, env):
 
 
 def test_ranking_changes_with_measured_outcomes(cfg, router, store, clock, upstream):
-    only(cfg, "openrouter", "nous")
+    only(cfg, "openrouter", "gemini")
     store.record("openrouter", OR, True, 1.0)
-    store.record("nous", NOUS, True, 20.0)
+    store.record("gemini", GEMINI, True, 20.0)
     assert router.resolve("auto")[0] == ("openrouter", OR)
 
     for _ in range(4):
         store.record("openrouter", OR, False, 2.0, "HTTP 500")
-    assert router.resolve("auto")[0] == ("nous", NOUS)
+    assert router.resolve("auto")[0] == ("gemini", GEMINI)
     selected, _ = router.complete(request())
-    assert selected == "nous/" + NOUS
+    assert selected == "gemini/" + GEMINI
 
     rows = {r["provider"]: r for r in Store(cfg, clock).ranking(router.models())}
     assert rows["openrouter"]["success_rate"] == pytest.approx(0.2)
@@ -374,15 +432,15 @@ def test_ranking_changes_with_measured_outcomes(cfg, router, store, clock, upstr
     assert rows["openrouter"]["p95_latency_seconds"] == 2.0
 
     # Exhausted Nous quota causes auto to use the next model.
-    cfg["providers"]["nous"]["daily"] = 0
+    cfg["providers"]["gemini"]["daily"] = 0
     selected, _ = router.complete(request())
     assert selected == "openrouter/" + OR
 
 
 def test_ranking_decays(store, clock):
-    models = [("nous", NOUS)]
+    models = [("gemini", GEMINI)]
     for _ in range(5):
-        store.record("nous", NOUS, False, 1, "HTTP 500")
+        store.record("gemini", GEMINI, False, 1, "HTTP 500")
     before = store.ranking(models)[0]["score"]
     clock.advance(6 * 3600 * 16)
     after = store.ranking(models)[0]["score"]
@@ -427,11 +485,11 @@ def test_http_endpoints_and_streaming(cfg, local_server, upstream, router):
     assert upstream.calls[-1]["authorization"] == "Bearer test-groq"
     assert upstream.calls[-1]["body"]["model"] == GROQ
 
-    only(cfg, "openrouter", "nous")
+    only(cfg, "openrouter", "gemini")
     upstream.responses["openrouter"] = [{"events": [{"error": {"code": 429, "message": "limited"}}]}]
     status, data, headers = call(local_server, "/v1/chat/completions", request(stream=True))
     assert status == 200
-    assert headers["X-Megacook-Model"] == "nous/" + NOUS
+    assert headers["X-Megacook-Model"] == "gemini/" + GEMINI
     assert b"hello" in data and b"[DONE]" in data
 
     status, data, _ = call(local_server, "/v1/chat/completions", request("paid-model"))
@@ -440,15 +498,15 @@ def test_http_endpoints_and_streaming(cfg, local_server, upstream, router):
     status, data, _ = call(local_server, "/stats")
     stats = json.loads(data)
     assert status == 200 and len(stats["models"]) == 2
-    assert b"test-groq" not in data and b"test-nous" not in data
+    assert b"test-groq" not in data and b"test-gemini" not in data
 
     assert call(local_server, "/health", headers={"Origin": "https://example.com"})[0] == 403
     assert call(local_server, "/health", headers={"Host": "example.com"})[0] == 403
 
 
 def test_midstream_error_is_reported(cfg, local_server, upstream, router):
-    only(cfg, "nous")
-    upstream.responses["nous"] = [{"events": [
+    only(cfg, "gemini")
+    upstream.responses["gemini"] = [{"events": [
         {"choices": [{"delta": {"content": "partial"}, "finish_reason": None}]},
         {"error": {"code": 500}},
     ]}]
@@ -464,9 +522,9 @@ def test_missing_credentials_and_oversized_requests(cfg, router, env, upstream):
         router.complete(request("cloudflare/@cf/openai/gpt-oss-20b"))
     assert not upstream.calls
 
-    only(cfg, "groq", "nous")
+    only(cfg, "groq", "gemini")
     selected, _ = router.complete({"model": "auto", "messages": [{"role": "user", "content": "x" * 25000}]})
-    assert selected == "nous/" + NOUS
+    assert selected == "gemini/" + GEMINI
 
 
 class FakeAdapter:

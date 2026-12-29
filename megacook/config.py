@@ -15,7 +15,6 @@ DEFAULT_TEMPLATE = Path(__file__).with_name("config.toml")
 # Built-in providers: only these documented official endpoints may receive provider credentials.
 OFFICIAL = {
     "openrouter": "https://openrouter.ai/api/v1",
-    "nous": "https://inference-api.nousresearch.com/v1",
     "groq": "https://api.groq.com/openai/v1",
     "cloudflare": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -35,6 +34,11 @@ EXTRA_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 # "upstage/solar-mini-4-5:free" billed Nous's paid balance on 29 Dec, so a
 # ":free" name is not proof. [extra_providers] cannot declare these either.
 PAID_PROVIDERS = frozenset({"nous"})
+
+
+def provider_allowed(name: str) -> bool:
+    """The hard free allowlist: a built-in endpoint that is not a paid provider."""
+    return name in OFFICIAL and name not in PAID_PROVIDERS
 
 
 class ConfigError(ValueError):
@@ -110,12 +114,14 @@ def _peer_url(url: str) -> None:
 
 
 def check_free(provider: str, model: dict) -> None:
+    if not provider_allowed(provider):
+        raise ConfigError(f"{provider}: provider is not on the free allowlist")
     mid = model.get("id")
     if not isinstance(mid, str) or not mid or mid != mid.strip() or any(c.isspace() for c in mid):
         raise ConfigError(f"{provider}: invalid model id")
     if model.get("free") is not True:
         raise ConfigError(f"{provider}/{mid}: model must be explicitly marked free = true")
-    if provider in ("openrouter", "nous"):
+    if provider == "openrouter":
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:free", mid):
             raise ConfigError(f"{provider}/{mid}: refused; only model ids ending in :free are allowed")
     allowed = FREE_IDS.get(provider)
@@ -283,8 +289,14 @@ def validate(cfg: dict) -> dict:
         if not isinstance(providers, dict):
             raise ConfigError("providers must be a table")
         for name, p in providers.items():
+            if name in PAID_PROVIDERS:
+                if not isinstance(p, dict):
+                    raise ConfigError(f"providers.{name} must be a table")
+                if p.get("enabled", True):
+                    raise ConfigError(f"{name}: paid provider refused — not on the free allowlist")
+                continue  # disabled stanza: kept for reference, never routed
             if name not in allowed:
-                raise ConfigError(f"unknown provider {name}; allowed: {', '.join(allowed)}")
+                raise ConfigError(f"unknown provider {name}; allowed: {', '.join(OFFICIAL)}")
             if not isinstance(p.get("enabled", True), bool):
                 raise ConfigError(f"{name}.enabled must be boolean")
             raw_base = p.get("base_url")
