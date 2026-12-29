@@ -99,8 +99,13 @@ override with `ZC_DIR` or `--dir`. Identity comes from `--bot` or `ZC_BOT`; `act
   line go to `timeline.jsonl`; another live holder is refused with exit code 3.
 - `zc claim|done|release <item> <note>` — append to `claims.jsonl`
   (`claimed` / `done` / `released`).
-- `zc guard <item>` — exit 10 when `claims.jsonl` already has a `done` for that item in the
-  last 48 hours; exit 0 otherwise. Call it before any send, submit or call.
+- `zc guard <item> [--on-behalf]` — exit 10 when `claims.jsonl` has a `done` for that item
+  in the last 48 hours, or another bot's latest line for it is a `claimed` in that window
+  (the caller's own live claim passes; with no caller identity any live claim blocks);
+  exit 0 otherwise. `--on-behalf` first runs the token check and exits 11 when another bot
+  holds a live token. Call it before any send, submit or call.
+- `zc token-check` — exit 11 when another bot holds a live token, 0 when none is live or
+  the caller holds it.
 - `zc status <bot> <doing> [next]` — update `board.json` (per bot: doing, since, next,
   last_seen; `since` only moves when `doing` changes).
 - `zc event <text>` / `zc handoff <text>` — append to `timeline.jsonl` (handoff keeps at
@@ -117,7 +122,10 @@ atomically. Every call updates the caller's `last_seen` when an identity is know
 else `~/zenith-coord`; `null` when that directory does not exist.
 
 Do not store secrets, codes or personal identifiers (NI, NHS numbers) in any file the
-directory holds; callers keep them out of notes and event text.
+directory holds; callers keep them out of notes and event text. As a backstop, free text
+(claim notes, events, handoffs, reviews, status) is collapsed to one line, capped at 400
+chars, and refused (exit 2) when it looks like a password, API key, bearer token or card
+number.
 
 ## Development
 

@@ -192,3 +192,58 @@ def test_parallel_claims_are_serialized(zcenv, monkeypatch):
     assert sorted(x["item"] for x in lines) == sorted(f"item-{i}" for i in range(12))
     # board.json was rewritten atomically each time and stays valid JSON
     assert json.loads((d / "board.json").read_text())["bots"]["bigz"]["last_seen"]
+
+
+def test_guard_blocks_another_bots_open_claim_but_not_own(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "claim", "lift-item", "mine"]) == 0
+    # own live claim does not block the claimer
+    assert zc.main(["--dir", str(d), "guard", "lift-item"]) == 0
+    # another bot's claim in the window does
+    monkeypatch.setenv("ZC_BOT", "sentinel")
+    assert zc.main(["--dir", str(d), "guard", "lift-item"]) == 10
+    # after the claimer releases, it is clear again
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "release", "lift-item", "dropped"]) == 0
+    monkeypatch.setenv("ZC_BOT", "sentinel")
+    assert zc.main(["--dir", str(d), "guard", "lift-item"]) == 0
+    # without an identity any live claim blocks (fail closed)
+    monkeypatch.delenv("ZC_BOT")
+    assert zc.main(["--dir", str(d), "claim", "other-item", "x"]) == 2
+    assert zc.main(["--dir", str(d), "claim", "other-item", "x"]) == 2
+
+
+def test_token_check_and_on_behalf_guard(zcenv, monkeypatch):
+    d, clock = zcenv
+    assert zc.main(["--dir", str(d), "active", "atlas"]) == 0
+    monkeypatch.setenv("ZC_BOT", "sentinel")
+    assert zc.main(["--dir", str(d), "token-check"]) == 11
+    # even a clear item is refused on-behalf while another bot holds the token
+    assert zc.main(["--dir", str(d), "guard", "fresh-item", "--on-behalf"]) == 11
+    monkeypatch.setenv("ZC_BOT", "atlas")
+    assert zc.main(["--dir", str(d), "token-check"]) == 0
+    assert zc.main(["--dir", str(d), "guard", "fresh-item", "--on-behalf"]) == 0
+    # once the token expires, anyone passes
+    clock["t"] = T0 + timedelta(minutes=21)
+    monkeypatch.setenv("ZC_BOT", "sentinel")
+    assert zc.main(["--dir", str(d), "token-check"]) == 0
+    assert zc.main(["--dir", str(d), "guard", "fresh-item", "--on-behalf"]) == 0
+
+
+def test_secret_shaped_text_is_refused_everywhere(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "claim", "card-item", "card 4111111111111111 ready"]) == 2
+    assert zc.main(["--dir", str(d), "claim", "pw-item", "password is hunter2"]) == 2
+    assert zc.main(["--dir", str(d), "event", "token=abcdef123"]) == 2
+    assert zc.main(["--dir", str(d), "handoff", "sk-test12345678 leaked"]) == 2
+    assert zc.main(["--dir", str(d), "review", "did", "failed", "api key in log"]) == 2
+    assert not (d / "claims.jsonl").exists()
+    assert not (d / "timeline.jsonl").exists()
+    assert not (d / "reviews.jsonl").exists()
+    # ordinary notes still pass, and an empty note is allowed
+    assert zc.main(["--dir", str(d), "claim", "ok-item", "ordinary note"]) == 0
+    assert zc.main(["--dir", str(d), "claim", "ok-item2"]) == 0
+    # over-long text is refused
+    assert zc.main(["--dir", str(d), "claim", "long-item", "x" * 401]) == 2

@@ -22,6 +22,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import sys
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,26 @@ BOTS = ("atlas", "sentinel", "bigz")
 TOKEN_TTL_SECONDS = 1200       # 20-minute token, renewed while the chat continues
 STALE_AFTER_SECONDS = 2 * 3600  # a bot not seen for 2h is flagged in the brief
 CLAIM_WINDOW_SECONDS = 48 * 3600
+MAX_TEXT = 400
+# Fail-closed filter for free text written to the shared files: a note/text that
+# looks like a password, API key, bearer token or card number is refused.
+SECRET_RE = re.compile(
+    r"(?i)\b(password|passwd|pwd|secret|api[_ -]?key|bearer|token\s*[:=]|sk-[a-z0-9]{8,}|"
+    r"ghp_[a-z0-9]{10,})\b|\b(?:\d[ -]?){13,19}\b")
+
+
+def _clean_text(field, value, allow_empty=False):
+    """One line, <=400 chars, no secret-looking content. Returns '' when allowed to be empty."""
+    text = " ".join(str(value or "").split())
+    if not text:
+        if allow_empty:
+            return ""
+        raise Usage(f"{field} must not be empty", 2)
+    if len(text) > MAX_TEXT:
+        raise Usage(f"{field} is longer than {MAX_TEXT} chars", 2)
+    if SECRET_RE.search(text):
+        raise Usage(f"{field} looks like a secret (password/key/card) — refused", 2)
+    return text
 
 
 def _now():
@@ -150,6 +171,13 @@ def _trim_handoff(text):
     return "\n".join(lines[:5])
 
 
+def _clean_handoff(text):
+    lines = [ln for ln in str(text).strip().splitlines() if ln.strip()]
+    if not lines:
+        raise Usage("handoff note must not be empty", 2)
+    return "\n".join(_clean_text("handoff", ln) for ln in lines[:5])
+
+
 def _age(seconds):
     if seconds < 120:
         return f"{int(seconds)}s"
@@ -186,14 +214,14 @@ def cmd_active(d, bot, channel=None, handoff=None):
             if handoff:
                 _append_jsonl(_path(d, "timeline.jsonl"), {
                     "ts": _iso(now), "bot": prev, "kind": "handoff",
-                    "text": _trim_handoff(handoff)})
+                    "text": _clean_handoff(handoff)})
             _append_jsonl(_path(d, "timeline.jsonl"), {
                 "ts": _iso(now), "bot": bot, "kind": "token",
                 "text": f"token {prev} -> {bot}"})
         elif handoff:
             _append_jsonl(_path(d, "timeline.jsonl"), {
                 "ts": _iso(now), "bot": bot, "kind": "handoff",
-                "text": _trim_handoff(handoff)})
+                "text": _clean_handoff(handoff)})
         since = act.get("since") if (holder == bot and act.get("since")) else _iso(now)
         chan = channel or (act.get("channel") if holder == bot else None) or "shell"
         until = now + timedelta(seconds=TOKEN_TTL_SECONDS)
@@ -209,7 +237,8 @@ def cmd_active(d, bot, channel=None, handoff=None):
 def cmd_claim(d, status, item, note, bot_arg=None):
     bot = _bot_from(bot_arg)
     now = _now()
-    note = " ".join(note).strip() if isinstance(note, (list, tuple)) else str(note or "").strip()
+    note = _clean_text("note", " ".join(note) if isinstance(note, (list, tuple)) else note,
+                       allow_empty=True)
     if not item or any(ch.isspace() for ch in item):
         raise Usage("item must be one non-empty token (no spaces)", 2)
     with _lock(d):
@@ -222,19 +251,67 @@ def cmd_claim(d, status, item, note, bot_arg=None):
     return 0
 
 
-def cmd_guard(d, item):
-    now = _now()
+def _optional_bot(value=None):
+    raw = (value or os.environ.get("ZC_BOT") or os.environ.get("ZC_WHO") or "").strip().lower()
+    return raw if raw in BOTS else None
+
+
+def _token_state(d, now):
+    act = _read_json(_path(d, "active.json"), {}) or {}
+    holder = act.get("holder")
+    exp = _parse(act.get("expires"))
+    live = bool(holder in BOTS and exp and exp > now)
+    return holder, exp, live
+
+
+def cmd_token_check(d, bot_arg=None):
+    """rc 0 when no live token or the caller holds it; rc 11 when another bot holds it."""
+    bot = _optional_bot(bot_arg)
+    holder, exp, live = _token_state(d, _now())
+    if live and holder != bot:
+        print(f"refused: token held by {holder} until {_iso(exp)}", file=sys.stderr)
+        return 11
+    print("ok: " + (f"token held by {holder} until {_iso(exp)}" if live else "no live token"))
+    return 0
+
+
+def _guard_block(claims, item, bot, now):
+    """Latest line per bot in the 48h window: any done blocks; a claim by another bot (or
+    any claim when the caller has no identity) blocks; the caller's own live claim does not."""
     cutoff = now.timestamp() - CLAIM_WINDOW_SECONDS
-    with _lock(d, exclusive=False, create=False) if os.path.isdir(d) else _null():
-        claims = _read_jsonl(_path(d, "claims.jsonl"))
-    for c in reversed(claims):
-        if c.get("item") != item or c.get("status") != "done":
+    latest = {}
+    for c in claims:
+        if c.get("item") != item:
             continue
         t = _parse(c.get("ts"))
-        if t and t.timestamp() >= cutoff:
-            print(f"refused: {item} was done by {c.get('bot')} at {c.get('ts')} "
-                  f"({c.get('note', '')[:160]})", file=sys.stderr)
-            return 10
+        if not t or t.timestamp() < cutoff:
+            continue
+        latest[c.get("bot")] = c
+    for c in latest.values():
+        status = c.get("status")
+        if status == "done":
+            return c, "done"
+        if status == "claimed" and c.get("bot") != bot:
+            return c, "claimed by another bot" if bot else "claimed"
+    return None, ""
+
+
+def cmd_guard(d, item, bot_arg=None, on_behalf=False):
+    now = _now()
+    if on_behalf:
+        rc = cmd_token_check(d, bot_arg)
+        if rc:
+            return rc
+    if os.path.isdir(d):
+        with _lock(d, exclusive=False, create=False):
+            claims = _read_jsonl(_path(d, "claims.jsonl"))
+    else:
+        claims = []
+    c, why = _guard_block(claims, item, _optional_bot(bot_arg), now)
+    if c:
+        print(f"refused: {item} is {why} ({c.get('bot')} {c.get('status')} at {c.get('ts')}): "
+              f"{c.get('note', '')[:160]}", file=sys.stderr)
+        return 10
     print("ok")
     return 0
 
@@ -251,9 +328,9 @@ def cmd_status(d, bot, doing, next_=None):
     if bot not in BOTS:
         raise Usage(f"unknown bot {bot!r}; expected one of {', '.join(BOTS)}", 2)
     now = _now()
-    doing = str(doing).strip()
-    if not doing:
-        raise Usage("doing must not be empty", 2)
+    doing = _clean_text("doing", doing)
+    if next_ is not None:
+        next_ = _clean_text("next", next_)
     with _lock(d):
         board = _board(d)
         e = board["bots"].get(bot) or {}
@@ -270,9 +347,7 @@ def cmd_status(d, bot, doing, next_=None):
 
 def cmd_event(d, text, bot_arg=None):
     bot = _bot_from(bot_arg)
-    text = " ".join(text).strip() if isinstance(text, (list, tuple)) else str(text).strip()
-    if not text:
-        raise Usage("event text must not be empty", 2)
+    text = _clean_text("event", " ".join(text) if isinstance(text, (list, tuple)) else text)
     now = _now()
     with _lock(d):
         _append_jsonl(_path(d, "timeline.jsonl"), {
@@ -286,9 +361,7 @@ def cmd_event(d, text, bot_arg=None):
 
 def cmd_handoff(d, text, bot_arg=None):
     bot = _bot_from(bot_arg)
-    note = _trim_handoff(" ".join(text) if isinstance(text, (list, tuple)) else text)
-    if not note:
-        raise Usage("handoff note must not be empty", 2)
+    note = _clean_handoff(" ".join(text) if isinstance(text, (list, tuple)) else text)
     now = _now()
     with _lock(d):
         _append_jsonl(_path(d, "timeline.jsonl"), {
@@ -302,9 +375,9 @@ def cmd_handoff(d, text, bot_arg=None):
 
 def cmd_review(d, did, failed, improvement, bot_arg=None):
     bot = _bot_from(bot_arg)
-    did, failed, improvement = (str(x).strip() for x in (did, failed, improvement))
-    if not (did and failed and improvement):
-        raise Usage("review needs did, failed and improvement", 2)
+    did = _clean_text("did", did)
+    failed = _clean_text("failed", failed)
+    improvement = _clean_text("improvement", improvement)
     now = _now()
     with _lock(d):
         _append_jsonl(_path(d, "reviews.jsonl"), {
@@ -477,8 +550,12 @@ def _build_parser():
     h = sub.add_parser("handoff", help="append a handoff note to timeline.jsonl")
     h.add_argument("text", nargs="+")
 
-    g = sub.add_parser("guard", help="exit 10 if item was done in the last 48h")
+    g = sub.add_parser("guard", help="exit 10 if item is claimed by another bot or done in 48h")
     g.add_argument("item")
+    g.add_argument("--on-behalf", action="store_true",
+                   help="also refuse (exit 11) when another bot holds a live token")
+
+    sub.add_parser("token-check", help="exit 11 when another bot holds a live token")
 
     r = sub.add_parser("review", help="append a daily self-review line")
     r.add_argument("did")
@@ -506,7 +583,9 @@ def main(argv=None):
         if args.cmd == "handoff":
             return cmd_handoff(d, args.text, bot_arg=args.bot)
         if args.cmd == "guard":
-            return cmd_guard(d, args.item)
+            return cmd_guard(d, args.item, bot_arg=args.bot, on_behalf=args.on_behalf)
+        if args.cmd == "token-check":
+            return cmd_token_check(d, bot_arg=args.bot)
         if args.cmd == "review":
             return cmd_review(d, args.did, args.failed, args.improvement, bot_arg=args.bot)
         if args.cmd == "brief":
