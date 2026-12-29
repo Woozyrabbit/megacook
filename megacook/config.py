@@ -185,6 +185,8 @@ def validate(cfg: dict) -> dict:
                 raise ConfigError(f"roles.{name} must be a table")
             if "max_output_tokens" in rc:
                 _int(rc, "max_output_tokens", 1, 10_000_000)
+            if "model" in rc and (not isinstance(rc["model"], str) or not rc["model"].strip()):
+                raise ConfigError(f"roles.{name}.model must be a model id string")
             if "reasoning_effort" in rc and rc["reasoning_effort"] not in (
                     "low", "medium", "high", "minimal", "none"):
                 raise ConfigError(f"roles.{name}.reasoning_effort must be low/medium/high/none")
