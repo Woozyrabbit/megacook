@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .config import ConfigError, check_free
+from .config import ConfigError, check_free, load as load_config
 from .store import model_key
 
 log = logging.getLogger("megacook")
@@ -334,6 +334,28 @@ class Router:
         self.transport = transport or http_transport
         self.env = os.environ if env is None else env
         self.rand = rand
+        self.config_path = None
+        self.cfg_error = None
+        self.config_reloads = 0
+
+    def reload_config(self, path=None):
+        """Re-read the config file and swap it in, but only if it is valid.
+
+        A failed reload leaves the previous in-memory settings in place and sets
+        cfg_error, which makes the router refuse new requests until the file is
+        fixed. The router does not keep serving on a stale config.
+        """
+        path = path or self.config_path
+        try:
+            new_cfg = load_config(path)
+        except Exception as e:  # ConfigError, OSError, TOMLDecodeError
+            self.cfg_error = f"{type(e).__name__}: {e}"
+            return False
+        self.cfg = new_cfg
+        self.store.cfg = new_cfg
+        self.cfg_error = None
+        self.config_reloads += 1
+        return True
 
     def credentials(self, provider):
         return credentials(self.cfg, provider, self.env)
@@ -413,6 +435,8 @@ class Router:
         return payload, neurons
 
     def complete(self, body, task_id=None, role=None, session=None):
+        if self.cfg_error:
+            raise RequestError(503, f"configuration invalid: {self.cfg_error}", "config_error")
         if not isinstance(body, dict):
             raise RequestError(400, "request body must be a JSON object")
         requested = body.get("model", "auto")
@@ -620,6 +644,7 @@ class Router:
         auto = self.store.get_state("autoscaler")
         return {
             "free_only": True,
+            "config": {"reloads": self.config_reloads, "error": self.cfg_error},
             "models": ranking,
             "providers": self.store.quota_snapshot(),
             "autoscaler": json.loads(auto) if auto else None,

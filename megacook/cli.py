@@ -8,7 +8,7 @@ import logging
 import sys
 
 from . import __version__
-from .config import ConfigError, load, state_dir
+from .config import ConfigError, load, state_dir, config_path
 from .store import QuotaStateError
 
 
@@ -70,6 +70,7 @@ def main(argv=None):
         from .store import Store
         store = Store(cfg)
         router = Router(cfg, store)
+        router.config_path = str(config_path(args.config))
         if args.command == "router":
             from .server import serve
             serve(router)

@@ -1,6 +1,8 @@
 # megacook: free providers only. One existing account/key per provider.
 # API keys belong ONLY in ~/.config/megacook/env (chmod 600), never in this file.
-# Restart both services after editing: systemctl --user restart megacook-router megacook-autoscaler
+# The router hot-reloads this file when it changes (a valid change needs no
+# restart; an invalid change refuses requests until fixed).
+# Restart the autoscaler after editing: systemctl --user restart megacook-autoscaler
 
 [server]
 host = "127.0.0.1"
