@@ -319,15 +319,19 @@ class RouterClient:
         return content, used
 
 
-def _coord_action(action: str, item: str, note: str, coord_dir=None):
+def _coord_action(action: str, item: str, note: str, coord_dir=None, force_own_done=False):
     """Take a claim / done / release on the shared zc board.
 
     With ``coord_dir`` it writes that directory in-process (used on the laptop and in
     tests).  Otherwise it calls ``bigz-zc`` (the rig's signing wrapper) if present.
     Returns the zc exit code, or None when no board route exists.
+
+    ``force_own_done`` lets a claim reopen only a `done` this same bot wrote (a rerun of
+    its own goal); anything else blocking still refuses.  The takeover is recorded.
     """
+    flag = ["--force-own-done"] if force_own_done else []
     if coord_dir is not None:
-        argv = ["--bot", "bigz", "--dir", str(coord_dir), action, item, note]
+        argv = ["--bot", "bigz", "--dir", str(coord_dir), action, *flag, item, note]
         from contextlib import redirect_stderr, redirect_stdout
         from io import StringIO
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
@@ -336,7 +340,7 @@ def _coord_action(action: str, item: str, note: str, coord_dir=None):
     if not exe:
         return None
     try:
-        r = subprocess.run([exe, action, item, note], capture_output=True, text=True,
+        r = subprocess.run([exe, action, *flag, item, note], capture_output=True, text=True,
                            timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -363,7 +367,9 @@ def run_crew(goal: str, client, *, cfg: dict, out_root=None, coord_dir=None,
     out.mkdir(parents=True, exist_ok=True)
     item = coord_item(goal)
 
-    claim_rc = _coord_action("claim", item, "crew run planning", coord_dir)
+    # A rerun of this bot's own completed goal is allowed (a scoped ``--force-own-done``
+    # takeover, recorded on the timeline); another bot's live claim or done still blocks.
+    claim_rc = _coord_action("claim", item, "crew run planning", coord_dir, force_own_done=True)
     if claim_rc == 10:
         raise CrewError(f"coord item {item} is claimed or recently done by another bot")
     if claim_rc not in (0, None):
