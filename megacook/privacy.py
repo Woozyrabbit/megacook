@@ -7,6 +7,14 @@ from pathlib import Path
 from .sendguard import kill_switch_active
 
 PRIVATE_VALUES = {"private", "1", "true", "yes"}
+PUBLIC_TRUST = {"", "public", "0", "false", "no"}
+DEFAULT_PRIVATE_PATTERNS = (
+    r"\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b",
+    r"\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b",
+    r"(?:\+?\d[\d\s().-]{8,}\d)",
+    r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+    r"\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b",
+)
 
 
 def header_map(headers) -> dict:
@@ -26,11 +34,12 @@ def load_denylist(cfg) -> list[str]:
     path = sec.get("redact_denylist_file") or ""
     if path:
         p = Path(path).expanduser()
-        if p.is_file():
-            for line in p.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    terms.append(line)
+        if not p.is_file():
+            raise FileNotFoundError(f"denylist file {p} is missing")
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                terms.append(line)
     # Longest first so overlapping terms redact completely.
     return sorted(set(terms), key=lambda s: (-len(s), s))
 
@@ -58,12 +67,16 @@ def tagged_private(body, headers) -> bool:
     h = header_map(headers)
     trust = str(h.get("x-megacook-trust") or "").strip().lower()
     private = str(h.get("x-megacook-private") or "").strip().lower()
-    if trust == "private" or private in PRIVATE_VALUES:
+    if trust and trust not in PUBLIC_TRUST:
+        return True
+    if private and private not in PUBLIC_TRUST:
         return True
     meta = body.get("metadata") if isinstance(body, dict) else None
     if isinstance(meta, dict):
         trust = str(meta.get("trust") or meta.get("classification") or "").strip().lower()
-        if trust == "private" or meta.get("private") is True:
+        if trust and trust not in PUBLIC_TRUST:
+            return True
+        if meta.get("private") is True:
             return True
     return False
 
@@ -73,14 +86,22 @@ def content_private(body, cfg) -> bool:
     texts = message_texts(body.get("messages") if isinstance(body, dict) else None)
     blob = "\n".join(texts)
     lowered = blob.lower()
-    for term in load_denylist(cfg):
+    try:
+        terms = load_denylist(cfg)
+    except (FileNotFoundError, OSError):
+        return True
+    for term in terms:
         if term.lower() in lowered:
             return True
     for marker in sec.get("private_markers") or []:
         if isinstance(marker, str) and marker and marker.lower() in lowered:
             return True
+    patterns = list(DEFAULT_PRIVATE_PATTERNS)
     for pattern in sec.get("private_patterns") or []:
-        if isinstance(pattern, str) and pattern and re.search(pattern, blob, re.I):
+        if isinstance(pattern, str) and pattern and pattern not in patterns:
+            patterns.append(pattern)
+    for pattern in patterns:
+        if re.search(pattern, blob, re.I):
             return True
     return False
 

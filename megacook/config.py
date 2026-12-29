@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import stat
 import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -128,11 +129,16 @@ def _num(d, key, minimum=0, strict=False):
         raise ConfigError(f"invalid value for {key}")
 
 
+def dev_config_override() -> bool:
+    return os.environ.get("MEGACOOK_DEV_CONFIG", "").strip().lower() in {"1", "true", "yes"}
+
+
 def check_not_writable(path: Path, what: str) -> None:
     if not path.exists():
         raise ConfigError(f"{what} is missing")
-    if os.access(path, os.W_OK):
-        raise ConfigError(f"{what} must not be writable by the running user")
+    st = path.stat()
+    if st.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+        raise ConfigError(f"{what} must not be writable")
 
 
 def check_config_permissions(path, kill_switch_path=None) -> Path:
@@ -141,8 +147,19 @@ def check_config_permissions(path, kill_switch_path=None) -> Path:
     check_not_writable(p.parent, f"config directory {p.parent}")
     if kill_switch_path:
         switch_dir = Path(kill_switch_path).expanduser().parent
-        if switch_dir.exists():
+        if not switch_dir.exists():
+            if not dev_config_override():
+                raise ConfigError(f"kill-switch directory {switch_dir} is missing")
+        else:
             check_not_writable(switch_dir, f"kill-switch directory {switch_dir}")
+    if not dev_config_override():
+        for item, what in ((p, f"config file {p}"), (p.parent, f"config directory {p.parent}")):
+            if item.stat().st_uid != 0:
+                raise ConfigError(f"{what} must be owned by root")
+        if kill_switch_path:
+            switch_dir = Path(kill_switch_path).expanduser().parent
+            if switch_dir.exists() and switch_dir.stat().st_uid != 0:
+                raise ConfigError(f"kill-switch directory {switch_dir} must be owned by root")
     return p
 
 
@@ -223,6 +240,8 @@ def validate(cfg: dict) -> dict:
                 p.setdefault(k, sum(m[k] for m in active))
                 _int(p, k)
             if name == "cohere":
+                if "monthly" not in p:
+                    raise ConfigError("cohere: monthly limit is required")
                 if p.get("monthly", 0) > 500 or p.get("rpm", 0) > 10:
                     raise ConfigError("cohere: monthly cap cannot exceed 500 and rpm cannot exceed 10")
                 for m in p.get("models", []):
@@ -411,10 +430,14 @@ def config_path(path=None) -> Path:
 
 def load(path=None) -> dict:
     p = config_path(path)
-    check_config_permissions(p)
+    check_not_writable(p, f"config file {p}")
+    check_not_writable(p.parent, f"config directory {p.parent}")
     with p.open("rb") as f:
         cfg = validate(tomllib.load(f))
     check_config_permissions(p, cfg["security"]["kill_switch_path"])
+    denylist = cfg["security"].get("redact_denylist_file") or ""
+    if denylist and not Path(denylist).expanduser().is_file():
+        raise ConfigError(f"denylist file {denylist} is missing")
     return cfg
 
 

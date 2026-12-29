@@ -254,7 +254,6 @@ def test_held_cache_key_includes_agent_and_trust():
 
 # --- failures --------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: U+2028/U+0085/encoded-word subjects reach MIME")
 def test_unicode_and_encoded_subject_cannot_inject_bcc(tmp_path):
     guard = SendGuard(OWNER, tmp_path / "mime.sqlite3")
     for i, subject in enumerate([
@@ -267,7 +266,6 @@ def test_unicode_and_encoded_subject_cannot_inject_bcc(tmp_path):
             guard.vet({"to": OWNER, "subject": subject, "body": "b"}, f"uni-{i}")
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: sendguard ignores MEGACOOK_KILL_SWITCH and defaults kill path to None")
 def test_sendguard_honours_env_kill_switch(tmp_path, monkeypatch):
     monkeypatch.setenv("MEGACOOK_KILL_SWITCH", "1")
     guard = SendGuard(OWNER, tmp_path / "keys.sqlite3")
@@ -275,14 +273,12 @@ def test_sendguard_honours_env_kill_switch(tmp_path, monkeypatch):
         guard.vet({"to": OWNER, "subject": "s", "body": "b"}, "env-kill")
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: unknown privacy tags are treated as public")
 def test_unknown_privacy_tag_fails_closed(cfg):
     body = request(content="hello-canary")
     assert classify_trust(body, {"X-Megacook-Trust": "confidential"}, cfg) == "private"
     assert classify_trust(body, {"X-Megacook-Trust": "secret"}, cfg) == "private"
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: missing redact_denylist_file fails open")
 def test_missing_denylist_file_fails_closed(cfg):
     cfg["security"]["redact_denylist_file"] = "/tmp/megacook-missing-denylist-canary"
     cfg["security"]["private_patterns"] = []
@@ -291,7 +287,6 @@ def test_missing_denylist_file_fails_closed(cfg):
     assert classify_trust(request(content="CANARY_SECRET"), None, cfg) == "private"
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: group-writable config accepted when owner write bit is off")
 def test_group_writable_config_is_refused(tmp_path):
     path = write_locked_config(
         tmp_path / "grp", tmp_path / "grp-sw", file_mode=0o464, dir_mode=0o555,
@@ -305,7 +300,6 @@ def test_group_writable_config_is_refused(tmp_path):
         unlock(tmp_path / "grp-sw")
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: loader accepts config not owned by root")
 def test_non_root_owned_config_is_refused(tmp_path):
     path = write_locked_config(tmp_path / "noroot", tmp_path / "noroot-sw")
     try:
@@ -317,7 +311,6 @@ def test_non_root_owned_config_is_refused(tmp_path):
         unlock(tmp_path / "noroot-sw")
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: missing kill-switch directory skips the permission check")
 def test_missing_kill_switch_directory_fails_closed(tmp_path):
     directory = tmp_path / "ksw"
     directory.mkdir()
@@ -336,14 +329,12 @@ def test_missing_kill_switch_directory_fails_closed(tmp_path):
         unlock(path)
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: Cohere monthly cap is skipped when the monthly key is omitted")
 def test_cohere_monthly_key_cannot_be_omitted(cfg):
     cfg["providers"]["cohere"].pop("monthly", None)
     with pytest.raises(ConfigError, match="monthly"):
         validate(cfg)
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: unlabeled caller receives cached Cohere completion")
 def test_cache_does_not_serve_cohere_response_to_unlabeled_caller(cfg, router, upstream):
     only(cfg, "cohere")
     cfg["cache"]["enabled"] = True
@@ -359,7 +350,6 @@ def test_cache_does_not_serve_cohere_response_to_unlabeled_caller(cfg, router, u
     assert router.last_flags.get("cache") != "hit"
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: labeled groq failure falls back onto Cohere")
 def test_no_fallback_onto_cohere_after_allowed_provider_fails(cfg, router, upstream):
     only(cfg, "groq", "cohere")
     upstream.responses["groq"] = [{"status": 500}, {"status": 500}]
@@ -371,7 +361,6 @@ def test_no_fallback_onto_cohere_after_allowed_provider_fails(cfg, router, upstr
     assert all(call["provider"] != "cohere" for call in upstream.calls)
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: legacy function_call send to outsider is not rewritten")
 def test_function_call_send_to_outsider_is_refused(cfg, router, upstream):
     only(cfg, "groq")
     upstream.responses["groq"] = [{"body": {"choices": [{
@@ -386,7 +375,6 @@ def test_function_call_send_to_outsider_is_refused(cfg, router, upstream):
     assert EVIL not in json.dumps(body)
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: streamed function_call send leaks outsider recipient")
 def test_streamed_function_call_send_to_outsider_is_refused(cfg, router, upstream):
     only(cfg, "groq")
     upstream.responses["groq"] = [{"events": [
@@ -401,7 +389,6 @@ def test_streamed_function_call_send_to_outsider_is_refused(cfg, router, upstrea
     assert b"Send refused" in data
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: recipient smuggled in To while to is the owner")
 def test_send_tool_cannot_smuggle_recipient_in_To_field(cfg, router, upstream):
     only(cfg, "groq")
     args = json.dumps({"to": OWNER, "To": EVIL})
@@ -415,7 +402,6 @@ def test_send_tool_cannot_smuggle_recipient_in_To_field(cfg, router, upstream):
     assert EVIL not in json.dumps(rewritten)
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: callers without agent id share cache and coalescing")
 def test_missing_agent_id_does_not_share_cache(cfg, router, upstream):
     only(cfg, "groq")
     cfg["cache"]["enabled"] = True
@@ -424,7 +410,6 @@ def test_missing_agent_id_does_not_share_cache(cfg, router, upstream):
     assert len(upstream.calls) == 2
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: private-pattern match is not redacted when denylist is empty")
 def test_private_pattern_is_redacted_before_allowlisted_provider(cfg, router, upstream):
     only(cfg, "groq")
     cfg["security"]["private_providers"] = ["groq"]

@@ -25,10 +25,10 @@ def cached(cfg, router):
 
 def test_cache_hit_does_not_consume_quota(cfg, cached, store, upstream):
     router = cached
-    selected, body = router.complete(request())
+    selected, body = router.complete(request(), headers={"X-Megacook-Agent": "cache-agent"})
     assert selected.endswith("gpt-oss-20b")
     assert used(store) == 1
-    selected2, body2 = router.complete(request())
+    selected2, body2 = router.complete(request(), headers={"X-Megacook-Agent": "cache-agent"})
     assert selected2 == selected
     assert body2["choices"][0]["message"]["content"] == body["choices"][0]["message"]["content"]
     assert used(store) == 1
