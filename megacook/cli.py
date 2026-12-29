@@ -46,7 +46,7 @@ def _service_health(cfg, store):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler")
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("--config", help="configuration file (default: ~/.config/megacook/config.toml)")
+    parser.add_argument("--config", help="configuration file (default: /etc/megacook/config.toml)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("router", help="run the local OpenAI-compatible router")
     auto = sub.add_parser("autoscaler", help="run the worker autoscaler")

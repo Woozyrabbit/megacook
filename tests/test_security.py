@@ -184,25 +184,34 @@ def test_sendguard_normalizes_and_enforces_owner(tmp_path):
 
 
 def test_config_loader_refuses_unsafe_permissions(tmp_path):
-    src = DEFAULT_TEMPLATE.read_text()
+    src = DEFAULT_TEMPLATE.read_text().replace(
+        'kill_switch_path = "/etc/megacook/kill-switch"',
+        f'kill_switch_path = "{tmp_path / "switch" / "kill-switch"}"',
+    )
     directory = tmp_path / "conf"
     directory.mkdir()
+    switch = tmp_path / "switch"
+    switch.mkdir()
     path = directory / "config.toml"
     path.write_text(src)
-    os.chmod(directory, 0o700)
-    os.chmod(path, 0o600)
+    os.chmod(path, 0o444)
+    os.chmod(directory, 0o555)
+    os.chmod(switch, 0o555)
     load(path)
 
-    os.chmod(path, 0o666)
-    with pytest.raises(ConfigError, match="group- or world-writable"):
+    os.chmod(path, 0o644)
+    with pytest.raises(ConfigError, match="must not be writable"):
         load(path)
-    os.chmod(path, 0o600)
-    os.chmod(directory, 0o777)
-    with pytest.raises(ConfigError, match="group- or world-writable"):
+    os.chmod(path, 0o444)
+    os.chmod(directory, 0o755)
+    with pytest.raises(ConfigError, match="must not be writable"):
         load(path)
-    os.chmod(directory, 0o700)
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert Path(path).owner() or True
+    os.chmod(directory, 0o555)
+    os.chmod(switch, 0o755)
+    with pytest.raises(ConfigError, match="kill-switch directory"):
+        load(path)
+    os.chmod(switch, 0o755)
+    os.chmod(directory, 0o755)
 
 
 def test_owner_send_passes_and_outsiders_are_refused(cfg, router, upstream):
@@ -284,6 +293,30 @@ def test_kill_switch_blocks_send_tool_path(cfg, router, upstream, tmp_path):
         router.complete(request("groq/openai/gpt-oss-20b", content="kill-send"))
     assert e.value.code == "kill_switch"
     assert upstream.calls == []
+
+
+def test_default_private_patterns_fail_closed(cfg, router, upstream):
+    with pytest.raises(RequestError) as e:
+        router.complete(request(content="contact desk@example.invalid about universal credit"))
+    assert e.value.code == "private_provider_required"
+    assert upstream.calls == []
+
+    cfg["security"]["private_providers"] = ["groq"]
+    selected, _ = router.complete(request(content="SW1A 1AA appointment"))
+    assert selected.startswith("groq/")
+
+
+def test_sendguard_rejects_header_injection_and_requires_task_key(tmp_path):
+    from megacook.sendguard import mime_bytes
+    guard = SendGuard(OWNER, tmp_path / "mime.sqlite3")
+    with pytest.raises(SendGuardError, match="idempotency"):
+        guard.vet({"to": OWNER, "subject": "s", "body": "b"}, "")
+    with pytest.raises(SendGuardError, match="CR or LF"):
+        guard.vet({"to": OWNER, "subject": "hello\nBcc: outsider@example.invalid", "body": "b"}, "task-1")
+    vetted = guard.vet({"to": OWNER, "subject": "hello", "body": "b"}, "task-2")
+    raw = mime_bytes(vetted)
+    assert b"Subject: hello" in raw
+    assert b"Bcc:" not in raw
 
 
 def test_strict_request_refuses_send_tool_definitions(cfg, router, upstream):

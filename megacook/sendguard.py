@@ -155,7 +155,9 @@ class SendGuard:
         if kill_switch_active(self.kill_switch_path):
             raise SendGuardError("kill switch is active; refusing all sends")
         if not isinstance(idempotency_key, str) or not idempotency_key.strip() or idempotency_key != idempotency_key.strip():
-            raise SendGuardError("idempotency key is required")
+            raise SendGuardError("idempotency key is required and must be derived from the task id")
+        if "\r" in idempotency_key or "\n" in idempotency_key:
+            raise SendGuardError("idempotency key must not contain CR or LF")
         if not isinstance(message, dict):
             raise SendGuardError("message must be an object")
         fields = {name: _normalize_field(message.get(name), self.plus_addressing) for name in FIELDS}
@@ -169,12 +171,41 @@ class SendGuard:
         body = message.get("body", "")
         if not isinstance(subject, str) or not isinstance(body, str):
             raise SendGuardError("subject and body must be strings")
+        reject_header_value(subject, "subject")
+        for key, value in message.items():
+            if key in FIELDS or key in ("subject", "body"):
+                continue
+            if isinstance(value, str):
+                reject_header_value(value, key)
         # Reserve before returning so a crash after vet cannot send twice on retry.
         self.store.reserve(idempotency_key.strip())
         return VettedMessage(
             to=fields["to"], cc=fields["cc"], bcc=fields["bcc"], reply_to=fields["reply_to"],
             subject=subject, body=body, idempotency_key=idempotency_key.strip(), owner=self.owner,
         )
+
+
+def reject_header_value(value, what) -> None:
+    if not isinstance(value, str) or "\r" in value or "\n" in value:
+        raise SendGuardError(f"{what} must not contain CR or LF")
+
+
+def mime_bytes(vetted: VettedMessage) -> bytes:
+    """Build a minimal MIME message from a vetted object. No extra headers."""
+    reject_header_value(vetted.subject, "subject")
+    lines = [
+        "To: " + ", ".join(vetted.to),
+        "Subject: " + vetted.subject,
+        "MIME-Version: 1.0",
+        "Content-Type: text/plain; charset=utf-8",
+    ]
+    if vetted.cc:
+        lines.insert(1, "Cc: " + ", ".join(vetted.cc))
+    if vetted.reply_to:
+        lines.append("Reply-To: " + ", ".join(vetted.reply_to))
+    for line in lines:
+        reject_header_value(line, "header")
+    return ("\r\n".join(lines) + "\r\n\r\n" + vetted.body).encode()
 
 
 def vet(message, *, owner, idempotency_key, store_path, plus_addressing="exact", kill_switch_path=None):

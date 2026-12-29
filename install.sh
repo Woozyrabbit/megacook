@@ -23,10 +23,9 @@ umask 077
 mkdir -p "$SHARE" "$CONF" "$UNITS" "$HOME/.local/bin" "$HOME/.local/state/megacook"
 chmod 700 "$CONF" "$HOME/.local/state/megacook"
 
-if [[ ! -e "$CONF/config.toml" ]]; then
-  cp "$SRC/megacook/config.toml" "$CONF/config.toml"
-fi
-chmod 600 "$CONF/config.toml"
+# Runtime config lives in root-owned /etc/megacook. The owner activates that
+# path with sudo after install; see INSTALL.md. Do not leave a user-writable
+# config as the service default.
 
 if [[ ! -e "$CONF/env" ]]; then
   cat > "$CONF/env" <<'ENV'
@@ -47,7 +46,11 @@ fi
 chmod 600 "$CONF/env"
 
 cd "$SRC"
-PYTHONPATH="$SRC" python3 -m megacook --config "$CONF/config.toml" check-config
+if [[ -f /etc/megacook/config.toml ]]; then
+  PYTHONPATH="$SRC" python3 -m megacook --config /etc/megacook/config.toml check-config
+else
+  echo "Owner activation required: install root-owned /etc/megacook/config.toml (see INSTALL.md)."
+fi
 
 # Zero runtime dependencies: installation does not download packages.
 if [[ ! -x "$VENV/bin/python" ]]; then
