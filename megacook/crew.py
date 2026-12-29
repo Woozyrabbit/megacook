@@ -67,7 +67,8 @@ ROLE_PROFILES = {
     "wraith": {
         "name": "Wraith", "title": "challenge",
         "duty": "Attack assumptions, find contradicting evidence, red-team plans.",
-        "prefs": ["gemini/gemini-3.5-flash-lite", "openrouter/recursive/flint-v1.1:free",
+        "prefs": ["nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+                  "gemini/gemini-3.5-flash-lite", "openrouter/recursive/flint-v1.1:free",
                   "groq/openai/gpt-oss-120b"],
     },
     "hand": {
@@ -109,7 +110,8 @@ ROLE_PROFILES = {
     "receipt": {
         "name": "Receipt", "title": "reality check",
         "duty": "Separate what actually happened from what bots claimed; every 'done' needs live proof.",
-        "prefs": ["openrouter/recursive/flint-v1.1:free", "gemini/gemini-3.5-flash-lite",
+        "prefs": ["nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+                  "openrouter/recursive/flint-v1.1:free", "gemini/gemini-3.5-flash-lite",
                   "groq/openai/gpt-oss-120b"],
     },
     "parallax": {
@@ -237,12 +239,17 @@ def _verdict(text: str):
 class RouterClient:
     """Minimal OpenAI-compatible client for the local megacook router."""
 
-    def __init__(self, base_url: str = "http://127.0.0.1:8787", timeout: float = 120.0):
+    def __init__(self, base_url: str = "http://127.0.0.1:8787", timeout: float = 120.0,
+                 max_tokens: int | None = 4096):
         self.base_url = base_url.rstrip("/")
         self.timeout = float(timeout)
+        self.max_tokens = max_tokens
 
     def complete(self, role: str, model: str, messages: list, task_id: str):
-        body = json.dumps({"model": model, "messages": messages}).encode("utf-8")
+        payload = {"model": model, "messages": messages}
+        if self.max_tokens:
+            payload["max_tokens"] = int(self.max_tokens)
+        body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             self.base_url + "/v1/chat/completions", data=body, method="POST",
             headers={"Content-Type": "application/json", "X-Megacook-Task": role,
