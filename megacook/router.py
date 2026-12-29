@@ -100,6 +100,58 @@ def inspect_event(event):
     return False, finished, True
 
 
+def extract_usage(obj):
+    """Normalise a chat-completion `usage` block into integer token counts, or None."""
+    if not isinstance(obj, dict):
+        return None
+    u = obj.get("usage")
+    if not isinstance(u, dict):
+        return None
+
+    def num(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        v = int(v)
+        return v if v >= 0 else None
+
+    prompt = num(u.get("prompt_tokens"))
+    completion = num(u.get("completion_tokens"))
+    total = num(u.get("total_tokens"))
+    if prompt is None and completion is None and total is None:
+        return None
+    if total is None:
+        total = (prompt or 0) + (completion or 0)
+    cdetails = u.get("completion_tokens_details")
+    pdetails = u.get("prompt_tokens_details")
+    reasoning = num(cdetails.get("reasoning_tokens")) if isinstance(cdetails, dict) else None
+    cached = num(pdetails.get("cached_tokens")) if isinstance(pdetails, dict) else None
+    if reasoning is None:
+        reasoning = num(u.get("reasoning_tokens"))
+    if cached is None:
+        cached = num(u.get("cached_tokens"))
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total,
+            "reasoning_tokens": reasoning, "cached_tokens": cached}
+
+
+def event_usage(event):
+    """Usage from one SSE event (final stream chunk), or None."""
+    if b'"usage"' not in event:
+        return None
+    data = []
+    for line in event.decode("utf-8").splitlines():
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip())
+    if not data:
+        return None
+    text = chr(10).join(data)
+    if text.strip() == "[DONE]":
+        return None
+    try:
+        return extract_usage(json.loads(text))
+    except ValueError:
+        return None
+
+
 def raise_embedded(obj):
     if obj.get("error"):
         err = obj["error"]
@@ -120,6 +172,7 @@ class Stream:
         self.prefix = prefix
         self.finish = finish
         self.closed = False
+        self.usage = None
 
     def __iter__(self):
         done = self.done
@@ -130,6 +183,9 @@ class Stream:
                 for event in self.events:
                     d, f, _ = inspect_event(event)
                     self.finished = self.finished or f
+                    u = event_usage(event)
+                    if u is not None:
+                        self.usage = u
                     yield event
                     if d:
                         done = True
@@ -146,7 +202,7 @@ class Stream:
             self.fail(e)
             raise
         else:
-            self.finish(True, None)
+            self.finish(True, None, usage=self.usage)
             self.close()
 
     def fail(self, e):
@@ -285,13 +341,14 @@ class Router:
 
                 record_state = {"done": False}
 
-                def finish(success, error, provider=provider, mid=mid, started=started, record_state=record_state):
+                def finish(success, error, provider=provider, mid=mid, started=started,
+                           record_state=record_state, usage=None):
                     if record_state["done"]:
                         return
                     record_state["done"] = True
                     latency = time.monotonic() - started
                     if success:
-                        self.store.record(provider, mid, True, latency)
+                        self.store.record(provider, mid, True, latency, usage=usage)
                     else:
                         self._failure(provider, mid, latency, error)
 
@@ -305,7 +362,7 @@ class Router:
                     raise_embedded(obj)
                     if not isinstance(obj.get("choices"), list) or not obj["choices"]:
                         raise UpstreamError(502, message="upstream response has no choices")
-                    finish(True, None)
+                    finish(True, None, usage=extract_usage(obj))
                     resp.close()
                     return model_key(provider, mid), obj
 
@@ -314,9 +371,13 @@ class Router:
                 events = sse_events(resp)
                 prefix = []
                 done = finished = False
+                prefix_usage = None
                 for event in events:
                     prefix.append(event)
                     done, finished, has_data = inspect_event(event)
+                    u = event_usage(event)
+                    if u is not None:
+                        prefix_usage = u
                     if has_data:
                         break
                     if len(prefix) > 100:
@@ -326,6 +387,7 @@ class Router:
                 stream = Stream(resp, events, prefix, finish)
                 stream.finished = finished
                 stream.done = done
+                stream.usage = prefix_usage
                 return model_key(provider, mid), stream
             except RequestError:
                 if resp is not None:
@@ -380,6 +442,7 @@ class Router:
             "models": ranking,
             "providers": self.store.quota_snapshot(),
             "autoscaler": json.loads(auto) if auto else None,
+            "usage": self.store.usage_summary(),
         }
 
 

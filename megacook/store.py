@@ -92,6 +92,11 @@ class Store:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL,
                 ts REAL NOT NULL, success INTEGER NOT NULL, latency REAL NOT NULL, error TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS events_model ON events(model, id)")
+            db.execute("""CREATE TABLE IF NOT EXISTS usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL, ts REAL NOT NULL,
+                success INTEGER NOT NULL, prompt_tokens INTEGER, completion_tokens INTEGER,
+                total_tokens INTEGER, reasoning_tokens INTEGER, cached_tokens INTEGER)""")
+            db.execute("CREATE INDEX IF NOT EXISTS usage_model ON usage(model, id)")
             db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         if not initialised:
             self._write_marker(marker)
@@ -217,13 +222,22 @@ class Store:
                 (target, until, failures))
         return until - now
 
-    def record(self, provider, mid, success, latency, error=None):
+    def record(self, provider, mid, success, latency, error=None, usage=None):
         key = model_key(provider, mid)
         with self.tx() as db:
             db.execute("INSERT INTO events(model,ts,success,latency,error) VALUES(?,?,?,?,?)",
                        (key, self.clock(), int(success), max(0.0, latency), error))
             db.execute("""DELETE FROM events WHERE model=? AND id NOT IN
                 (SELECT id FROM events WHERE model=? ORDER BY id DESC LIMIT 200)""", (key, key))
+            if usage is not None:
+                db.execute("""INSERT INTO usage(model,ts,success,prompt_tokens,completion_tokens,
+                    total_tokens,reasoning_tokens,cached_tokens) VALUES(?,?,?,?,?,?,?,?)""",
+                           (key, self.clock(), int(success),
+                            usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                            usage.get("total_tokens"), usage.get("reasoning_tokens"),
+                            usage.get("cached_tokens")))
+                # Keep the table bounded; aggregates cover the retained window.
+                db.execute("DELETE FROM usage WHERE id <= (SELECT MAX(id) FROM usage) - 50000")
             if success:
                 # A concurrent success must not clear an active cooldown imposed by another request.
                 db.execute("DELETE FROM cooldowns WHERE provider IN (?,?) AND until<=?",
@@ -291,6 +305,33 @@ class Store:
                         cooldowns[row["provider"]] = {"until": row["until"], "failures": row["failures"]}
                 result[provider] = {"buckets": buckets, "cooldowns": cooldowns}
         return result
+
+    def usage_summary(self):
+        """Aggregate upstream-reported token usage (all retained rows)."""
+        fields = ("prompt_tokens", "completion_tokens", "total_tokens",
+                  "reasoning_tokens", "cached_tokens")
+        sums = ", ".join(f"COALESCE(SUM({f}),0) AS {f}" for f in fields)
+        query = ("SELECT COUNT(*) AS requests, COALESCE(SUM(success),0) AS successful, "
+                 + sums + " FROM usage")
+        grouped = ("SELECT model, COUNT(*) AS requests, COALESCE(SUM(success),0) AS successful, "
+                   + sums + " FROM usage GROUP BY model ORDER BY model")
+        with self.tx() as db:
+            total = db.execute(query).fetchone()
+            models = {}
+            for r in db.execute(grouped).fetchall():
+                models[r["model"]] = self._usage_row(r, fields)
+        out = self._usage_row(total, fields)
+        out["by_model"] = models
+        return out
+
+    @staticmethod
+    def _usage_row(row, fields):
+        out = {"requests": int(row["requests"]), "successful": int(row["successful"])}
+        for f in fields:
+            out[f] = int(row[f])
+        out["tokens_per_success"] = (round(out["total_tokens"] / out["successful"], 1)
+                                     if out["successful"] else None)
+        return out
 
     def set_state(self, key, value):
         with self.tx() as db:
