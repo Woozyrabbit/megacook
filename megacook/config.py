@@ -173,6 +173,23 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("prefix_guard.enabled must be boolean")
         cfg["prefix_guard"] = pg
 
+        roles = cfg.get("roles")
+        if roles is None:
+            roles = {}
+        if not isinstance(roles, dict):
+            raise ConfigError("roles must be a table")
+        for name, rc in roles.items():
+            if not re.match(r"^[A-Za-z0-9._-]{1,32}$", name):
+                raise ConfigError(f"roles.{name}: invalid role name")
+            if not isinstance(rc, dict):
+                raise ConfigError(f"roles.{name} must be a table")
+            if "max_output_tokens" in rc:
+                _int(rc, "max_output_tokens", 1, 10_000_000)
+            if "reasoning_effort" in rc and rc["reasoning_effort"] not in (
+                    "low", "medium", "high", "minimal", "none"):
+                raise ConfigError(f"roles.{name}.reasoning_effort must be low/medium/high/none")
+        cfg["roles"] = roles
+
         providers = cfg["providers"]
         if not isinstance(providers, dict):
             raise ConfigError("providers must be a table")

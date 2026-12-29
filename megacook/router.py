@@ -371,7 +371,7 @@ class Router:
              "owned_by": "megacook" if x == "auto" else x.split("/", 1)[0]} for x in ids
         ]}
 
-    def prepare(self, body, provider, mid):
+    def prepare(self, body, provider, mid, role=None):
         p = self.cfg["providers"][provider]
         m = next((m for m in p.get("models", []) if m["id"] == mid), None)
         if m is None or (provider, mid) not in self.models():
@@ -385,6 +385,14 @@ class Router:
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
                 raise RequestError(400, "token limits must be positive integers")
         output = min([cap] + requested)
+        role_cfg = (self.cfg.get("roles") or {}).get(role) if role else None
+        if isinstance(role_cfg, dict):
+            role_cap = role_cfg.get("max_output_tokens")
+            if isinstance(role_cap, int) and role_cap > 0:
+                output = min(output, role_cap)
+            effort = role_cfg.get("reasoning_effort")
+            if effort and "reasoning_effort" not in payload:
+                payload["reasoning_effort"] = effort
         payload.pop("max_completion_tokens", None)
         payload["max_tokens"] = output
         opts = self.cfg.get("tool_results") or {}
@@ -448,7 +456,7 @@ class Router:
             key, base = self.credentials(provider)
             if not key:
                 continue
-            prepared = self.prepare(body, provider, mid)
+            prepared = self.prepare(body, provider, mid, role=role)
             if prepared is None:
                 errors.append(f"{model_key(provider, mid)}: request too large")
                 continue

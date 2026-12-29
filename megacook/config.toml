@@ -31,6 +31,11 @@ keep_fields = []
 [prefix_guard]
 enabled = true
 
+# Optional per-role caps (role = X-Megacook-Task header value).
+# [roles.research]
+# max_output_tokens = 4096
+# reasoning_effort = "low"
+
 # OpenRouter limits are shared by ALL its free models.
 [providers.openrouter]
 enabled = true
