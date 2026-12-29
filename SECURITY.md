@@ -1,5 +1,59 @@
 # Security policy
 
+## What megacook enforces
+
+These controls are implemented in this repository. Anything not listed here is **not**
+enforced by the router.
+
+- **Loopback only.** The HTTP server binds `127.0.0.1` and rejects unexpected Host and
+  Origin headers.
+- **Free-only models.** Every model must be listed with `free = true`. OpenRouter and Nous
+  IDs must end in `:free`. Request fields that could select another provider or model are
+  refused.
+- **Untrusted content wrapping.** Tool-role message content is wrapped as delimited data
+  before it is forwarded. Delimiter sequences in that content are stripped so the wrapper
+  cannot be closed from inside. Call `megacook.untrusted.wrap_untrusted` for any other
+  fetched, tool or web content that is injected into a prompt.
+- **Send-type tool detection.** Model output is inspected for configured send-type tool
+  names (email, message, post). Policy is `flag` (default), `block`, or `off`. Flagging
+  does not stop a client from executing the tool.
+- **Private request routing.** A request tagged private (`X-Megacook-Trust: private`,
+  `X-Megacook-Private`, metadata, or a content match against the redaction denylist or
+  `private_markers`) is sent only to `security.private_providers`. If that list is empty
+  or none of those providers can serve the request, the router refuses. It does not fall
+  back to a provider outside the list.
+- **Optional redaction.** `security.redact_denylist` and `redact_denylist_file` replace
+  matching outbound prompt text with `[REDACTED]`. The default list is empty. Do not put
+  real personal data in the repository.
+- **Kill switch.** If `security.kill_switch_path` exists, or `MEGACOOK_KILL_SWITCH` is
+  set, the router refuses every external model call. `megacook.sendguard` refuses every
+  send while the same path exists. Keep the file where agents cannot remove it.
+- **Config permissions.** The loader refuses to run if the config file or its directory
+  is group- or world-writable, or is not owned by the running user. Adapter `command`
+  values run via `/bin/sh -c`; treat `config.toml` as owner-owned and not agent-writable.
+
+## What megacook does not enforce
+
+- **The router does not send mail** and does not enforce "mail only to the owner".
+  Clients receive model output, including tool calls, and may ignore a flag.
+- **`megacook.sendguard` is a library.** A sending process must call `vet()` (or
+  `SendGuard.vet`) inside its single send function and then send the returned
+  `VettedMessage` directly. Enforcement exists only where that integration is done.
+  The guard normalises addresses (case, whitespace, display names, IDNA, and the
+  explicit plus-addressing policy), checks To/CC/BCC/Reply-To against a one-address
+  owner allowlist, and persists idempotency keys so retries do not send twice.
+- **Same-user agents.** Permission checks stop group/world writers. A process running as
+  the same user can still edit owner-owned files unless the owner places the config and
+  kill switch on a path that agent cannot write.
+- **Provider data handling.** Free providers receive prompt text that is not classified
+  private. Read each provider's terms before sending anything sensitive.
+
+## Operator rule: personal data
+
+Operator personal data (health, benefits, identity details) must never be placed in this
+repository or sent in prompts to outside model providers. Keep such data off disk in
+this project, out of issues and pull requests, and out of requests to free tiers.
+
 ## Reporting a vulnerability
 
 Report security problems privately. Do **not** open a public issue, pull request, discussion
