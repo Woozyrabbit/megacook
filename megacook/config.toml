@@ -16,6 +16,11 @@ half_life_seconds = 21600
 latency_scale_seconds = 10.0
 latency_penalty = 0.30
 
+# Per-task circuit breaker (task id comes from the X-Megacook-Task-Id header).
+[limits]
+max_attempts_per_task = 6
+max_identical_requests_per_task = 3
+
 # OpenRouter limits are shared by ALL its free models.
 [providers.openrouter]
 enabled = true
