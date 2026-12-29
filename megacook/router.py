@@ -598,7 +598,12 @@ class Router:
         self.store.record(provider, mid, False, latency, message, task_id=task_id, role=role)
         target = provider
         minimum = 0
-        if status in (401, 402, 403):
+        if status == 429:
+            # Rate limits are per model on free tiers: cool just this model and
+            # let the loop rotate to the next free one.
+            target = model_key(provider, mid)
+            self.store.record_rate_limit(provider, mid, retry)
+        elif status in (401, 402, 403):
             minimum = self.cfg["server"]["backoff_max_seconds"]
         elif status in (400, 404, 409, 413, 422):
             # Request/model-specific rejection: don't cool other models on this provider.
@@ -625,6 +630,7 @@ class Router:
             "autoscaler": json.loads(auto) if auto else None,
             "usage": self.store.usage_summary(),
             "tasks": self.store.task_summary(),
+            "rate_limits": self.store.rate_limit_summary(),
             "prefix": self.store.prefix_summary(),
         }
 
