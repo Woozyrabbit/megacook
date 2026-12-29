@@ -59,7 +59,15 @@ def test_attempt_budget_exhausted(router, upstream):
         router.complete(request(), task_id="budget-1")
     assert ei.value.status == 429
     assert ei.value.code == "task_attempt_limit"
-    assert "2 upstream attempts" in str(ei.value)
+    assert "2 failed upstream attempts" in str(ei.value)
+
+
+def test_successful_calls_do_not_consume_attempt_budget(router, upstream):
+    router.cfg["limits"]["max_attempts_per_task"] = 2
+    upstream.responses["openrouter"] = [{"body": completion({"total_tokens": 5})}] * 10
+    for i in range(4):  # 4 good calls: a success must not count against the breaker
+        router.complete(request("openrouter/" + OR, content=f"turn {i}"), task_id="good-1")
+    assert router.stats()["usage"]["requests"] == 4
 
 
 def test_without_task_id_no_limit(router, upstream):

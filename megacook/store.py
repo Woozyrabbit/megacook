@@ -412,9 +412,14 @@ class Store:
         return out
 
     def task_attempts(self, task_id):
-        """Upstream attempts recorded so far for a task id."""
+        """Failed upstream attempts recorded so far for a task id.
+
+        Only rows with success=0 count: successful calls are not attempts
+        against the breaker, otherwise a task doing N good calls would trip
+        max_attempts_per_task on call N+1.
+        """
         with self.tx() as db:
-            return int(db.execute("SELECT COUNT(*) FROM usage WHERE task_id=?",
+            return int(db.execute("SELECT COUNT(*) FROM usage WHERE task_id=? AND success=0",
                                   (task_id,)).fetchone()[0])
 
     def record_task_request(self, task_id, req_hash):

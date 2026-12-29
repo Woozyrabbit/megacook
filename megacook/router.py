@@ -460,7 +460,7 @@ class Router:
             if task_id and self.store.task_attempts(task_id) >= max_attempts:
                 last = ("; last error: " + errors[-1]) if errors else ""
                 raise RequestError(429, f"task {task_id}: attempt budget exhausted "
-                                        f"({max_attempts} upstream attempts){last}",
+                                        f"({max_attempts} failed upstream attempts){last}",
                                    "task_attempt_limit")
             key, base = self.credentials(provider)
             if not key:
