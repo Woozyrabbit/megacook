@@ -1,6 +1,14 @@
 # megacook: free providers only. One existing account/key per provider.
 # API keys belong ONLY in ~/.config/megacook/env (chmod 600), never in this file.
 # Restart both services after editing: systemctl --user restart megacook-router megacook-autoscaler
+#
+# To add another free OpenAI-compatible provider without code changes, declare its
+# https base URL in an optional [extra_providers] table, then configure it under
+# [providers.<name>] with the same base_url and an api_key_env. Extra providers cannot
+# reuse a built-in name, and every model still requires free = true.
+# Example:
+#   [extra_providers]
+#   zai = "https://api.z.ai/api/paas/v4"
 
 [server]
 host = "127.0.0.1"
