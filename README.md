@@ -112,8 +112,11 @@ that moment and answers "Jarvis" until the token expires or moves.
   exit 10 (nothing written) when the item has any `done` in the last 48h or another
   bot's latest line is `claimed`. Re-claiming your own live claim is fine. `--force` is
   a deliberate takeover: writes the claim with a `takeover:` note and a `takeover` line
-  in `timeline.jsonl`. `--on-behalf` also requires the token (exit 11 when another bot
-  holds a live token). `done` and `release` are unconditional.
+  in `timeline.jsonl`. `--force-own-done` is the narrow rerun form: it reopens a `done`
+  this same bot wrote inside the 48h window (same takeover note and timeline line) and
+  still refuses when another bot's `done` or another bot's live claim is what blocks.
+  `--on-behalf` also requires the token (exit 11 when another bot holds a live token).
+  `done` and `release` are unconditional.
 - `zc guard <item> [--on-behalf]` — read-only pre-check with the same rules: exit 10 on
   any `done` in the last 48h (sticky — a later release does not erase it) or another
   bot's latest line being `claimed` (the caller's own live claim passes; with no caller
@@ -169,10 +172,12 @@ actually reported by the router are checked, the plan and build are framed to ch
 untrusted data under test, and a reply's verdict counts only on its final non-empty line
 (else the gate fails closed). Before starting, the crew claims a stable item
 `crew-<goal-hash>` on the shared `zc` board under the `bigz` identity (`--coord-dir DIR`,
-or the `bigz-zc` wrapper when present), so another bot's live claim on the same goal
-blocks the run; same-bot claims still pass, so it is cross-bot coordination plus an audit
-trail, not a mutex. The item is marked `done` only on a complete run and `release`d
-otherwise, and a failed final update is printed in the report.
+or the `bigz-zc` wrapper when present), so another bot's live claim or `done` on the same
+goal blocks the run. A rerun of the same goal by the same bot reopens its own `done` with
+a `--force-own-done` takeover (recorded on the timeline), so the fix-and-rerun loop works;
+it is cross-bot coordination plus an audit trail, not a mutex. The item is marked `done`
+only on a complete run and `release`d otherwise, and a failed final update is printed in
+the report.
 
 Every role's system prompt carries the same hard limits: no sending to anyone (crew runs
 send nothing; outputs stay in local files), no spending or paid tiers, no GP/DWP/council
