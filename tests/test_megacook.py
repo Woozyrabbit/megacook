@@ -275,7 +275,8 @@ def test_extra_provider_trailing_slash_normalised(cfg):
 
 
 @pytest.mark.parametrize("change", ["wrong_base", "http_base", "unknown", "shadow", "not_table",
-                                    "bad_name", "bad_url", "non_string", "unmarked"])
+                                    "bad_name", "bad_url", "userinfo", "fragment", "whitespace",
+                                    "backslash", "non_string", "non_string_base", "unmarked"])
 def test_extra_provider_rejects_unsafe_settings(cfg, change):
     if change == "not_table":
         cfg["extra_providers"] = "https://api.z.ai/api/paas/v4"
@@ -285,6 +286,14 @@ def test_extra_provider_rejects_unsafe_settings(cfg, change):
         cfg["extra_providers"] = {"Z.ai": "https://api.z.ai/api/paas/v4"}
     elif change == "bad_url":
         cfg["extra_providers"] = {"zai": "https://api.z.ai/api/paas/v4?key=x"}
+    elif change == "userinfo":
+        cfg["extra_providers"] = {"zai": "https://user:pass@api.z.ai/api/paas/v4"}
+    elif change == "fragment":
+        cfg["extra_providers"] = {"zai": "https://api.z.ai/api/paas/v4#frag"}
+    elif change == "whitespace":
+        cfg["extra_providers"] = {"zai": "https://api.z.ai/api/paas v4"}
+    elif change == "backslash":
+        cfg["extra_providers"] = {"zai": "https://api.z.ai/api\\paas/v4"}
     elif change == "non_string":
         cfg["extra_providers"] = {"zai": 5}
     else:
@@ -297,6 +306,8 @@ def test_extra_provider_rejects_unsafe_settings(cfg, change):
         elif change == "unknown":
             cfg["providers"]["cohere"] = copy.deepcopy(cfg["providers"]["zai"])
             cfg["providers"]["cohere"]["base_url"] = "https://api.cohere.ai/compatibility/v1"
+        elif change == "non_string_base":
+            cfg["providers"]["zai"]["base_url"] = ["https://api.z.ai/api/paas/v4"]
         elif change == "unmarked":
             cfg["providers"]["zai"]["models"][0]["free"] = False
     with pytest.raises(ConfigError):
@@ -308,9 +319,16 @@ def test_extra_provider_routes_through_router(cfg, store, upstream, env):
     only(cfg, "zai")
     store = rebuild(cfg, store)
     env = {**env, "ZAI_API_KEY": "test-zai"}
-    router = Router(validate(cfg), store, transport=upstream.transport, env=env, rand=lambda: 0.5)
+    urls = []
+
+    def transport(provider, url, payload, headers, timeout):
+        urls.append(url)
+        return upstream.transport(provider, url, payload, headers, timeout)
+
+    router = Router(validate(cfg), store, transport=transport, env=env, rand=lambda: 0.5)
     selected, _ = router.complete(request("zai/glm-4.7-flash"))
     assert selected == "zai/glm-4.7-flash"
+    assert urls == ["https://api.z.ai/api/paas/v4/chat/completions"]
     assert upstream.calls[-1]["provider"] == "zai"
     assert upstream.calls[-1]["authorization"] == "Bearer test-zai"
 
