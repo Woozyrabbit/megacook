@@ -3,11 +3,16 @@
 State lives in a coordination directory (default ``~/zenith-coord``, override
 ``ZC_DIR`` or ``--dir``):
 
-  active.json     token: {"holder","since","expires","channel"}
-  claims.jsonl    {"ts","bot","item","status","note"}    claimed | done | released
-  board.json      {"schema":1,"bots":{bot:{"doing","since","next","last_seen"}}}
-  timeline.jsonl  {"ts","bot","kind","text"}             kind: event | token | handoff
-  reviews.jsonl   {"ts","bot","date","did","failed","improvement"}
+  active.json     token: {"holder","since","expires","channel"[,"key","sig"]}
+  claims.jsonl    {"ts","bot","item","status","note"[,"key","sig"]}    claimed | done | released
+  board.json      {"schema":1,"bots":{...}[,"keys":{bot:{"fingerprint","since","retired"}}]}
+  timeline.jsonl  {"ts","bot","kind","text"[,"key","sig"]}  kind: event | token | handoff | takeover | verify
+  reviews.jsonl   {"ts","bot","date","did","failed","improvement"[,"key","sig"]}
+
+Every write is signed with the bot's Ed25519 key when available (private key in
+``~/.config/zc/keys/<bot>.ed25519``, 0600; public keys in ``<dir>/keys/<bot>.pub``).
+Verification is advisory and never blocks; unsigned entries stay accepted during the
+grace period and are flagged by ``zc verify`` / ``zc brief``.
 
 Every mutation takes an exclusive flock on ``.claims.lock`` (shared with the other bots' helpers) and JSON files are replaced
 atomically.  Nothing here stores secrets: callers must keep keys, codes and personal
@@ -19,7 +24,9 @@ Identity comes from ``--bot NAME`` or ``ZC_BOT`` (atlas | sentinel | bigz); the
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -37,6 +44,118 @@ MAX_TEXT = 400
 SECRET_RE = re.compile(
     r"(?i)\b(password|passwd|pwd|secret|api[_ -]?key|bearer|token\s*[:=]|sk-[a-z0-9]{8,}|"
     r"ghp_[a-z0-9]{10,})\b|\b(?:\d[ -]?){13,19}\b")
+
+# ---------------------------------------------------------------- Ed25519 (RFC 8032)
+# Pure-stdlib Ed25519 so zc has no external dependency. Used only to sign and verify
+# the ledger entries; keys never touch the shared directory (only public keys do).
+_P = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = (-121665 * pow(121666, _P - 2, _P)) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _ed_xrecover(y):
+    xx = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P != 0:
+        x = (x * _I) % _P
+    if x % 2 != 0:
+        x = _P - x
+    return x
+
+
+_B_Y = 4 * pow(5, _P - 2, _P) % _P
+_B = (_ed_xrecover(_B_Y), _B_Y)
+
+
+def _ed_add(P, Q):
+    x1, y1 = P
+    x2, y2 = Q
+    t = (_D * x1 * x2 * y1 * y2) % _P
+    x3 = (x1 * y2 + x2 * y1) * pow((1 + t) % _P, _P - 2, _P) % _P
+    y3 = (y1 * y2 + x1 * x2) * pow((1 - t) % _P, _P - 2, _P) % _P
+    return x3, y3
+
+
+def _ed_mul(P, e):
+    R = (0, 1)
+    while e:
+        if e & 1:
+            R = _ed_add(R, P)
+        P = _ed_add(P, P)
+        e >>= 1
+    return R
+
+
+def _ed_encode(P):
+    x, y = P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_decode(b):
+    if len(b) != 32:
+        return None
+    v = int.from_bytes(b, "little")
+    y = v & ((1 << 255) - 1)
+    sign = v >> 255
+    if y >= _P:
+        return None
+    x = _ed_xrecover(y)
+    if x & 1 != sign:
+        x = _P - x
+    if (-x * x + y * y - 1 - _D * x * x * y * y) % _P != 0:
+        return None
+    return x, y
+
+
+def ed_public(seed):
+    h = hashlib.sha512(seed).digest()
+    a = bytearray(h[:32])
+    a[0] &= 248
+    a[31] &= 127
+    a[31] |= 64
+    return _ed_encode(_ed_mul(_B, int.from_bytes(a, "little")))
+
+
+def ed_sign(seed, msg):
+    if len(seed) != 32:
+        raise ValueError("ed25519 seed must be 32 bytes")
+    h = hashlib.sha512(seed).digest()
+    a = bytearray(h[:32])
+    a[0] &= 248
+    a[31] &= 127
+    a[31] |= 64
+    A = _ed_encode(_ed_mul(_B, int.from_bytes(a, "little")))
+    r = int.from_bytes(hashlib.sha512(bytes(h[32:]) + msg).digest(), "little") % _L
+    R = _ed_encode(_ed_mul(_B, r))
+    k = int.from_bytes(hashlib.sha512(R + A + msg).digest(), "little") % _L
+    S = (r + k * int.from_bytes(a, "little")) % _L
+    return R + S.to_bytes(32, "little")
+
+
+def ed_verify(pub, msg, sig):
+    try:
+        if len(pub) != 32 or len(sig) != 64:
+            return False
+        A = _ed_decode(pub)
+        R = _ed_decode(sig[:32])
+        if A is None or R is None:
+            return False
+        S = int.from_bytes(sig[32:], "little")
+        if S >= _L:
+            return False
+        k = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % _L
+        return _ed_mul(_B, S) == _ed_add(R, _ed_mul(A, k))
+    except Exception:
+        return False
+
+
+def canonical(entry):
+    """Canonical bytes that are signed: JSON of the entry without 'sig', sorted keys,
+    no whitespace, UTF-8, non-ASCII kept.  The 'key' field is part of the entry and so
+    is covered by the signature too."""
+    return json.dumps({k: v for k, v in entry.items() if k != "sig"},
+                      ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def _clean_text(field, value, allow_empty=False):
@@ -160,6 +279,319 @@ def _bot_from(value=None):
     return b
 
 
+# ---------------------------------------------------------------- keys and signatures
+
+KEY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,40}$")
+SIG_RE = re.compile(r"^[A-Za-z0-9+/=_-]{40,120}$")
+
+
+def default_key_dir():
+    return os.environ.get("ZC_KEY_DIR") or os.path.expanduser("~/.config/zc/keys")
+
+
+def _priv_path(bot):
+    return os.path.join(default_key_dir(), bot + ".ed25519")
+
+
+def _fingerprint(pub):
+    return hashlib.sha256(pub).hexdigest()[:16]
+
+
+def _load_private(bot):
+    try:
+        with open(_priv_path(bot), "r", encoding="ascii") as f:
+            raw = f.read().strip()
+        seed = bytes.fromhex(raw)
+        return seed if len(seed) == 32 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_private_path(path, seed):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (seed.hex() + "\n").encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _keys_dir(d):
+    return os.path.join(d, "keys")
+
+
+def _write_pub(path, pub):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="ascii") as f:
+        f.write(base64.b64encode(pub).decode("ascii") + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _read_pub_file(path):
+    try:
+        with open(path, "r", encoding="ascii") as f:
+            raw = f.read().strip()
+        pub = base64.b64decode(raw, validate=True)
+        return pub if len(pub) == 32 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _decode_pub_arg(arg):
+    if arg is None:
+        text = sys.stdin.read().strip()
+    elif os.path.isfile(os.path.expanduser(arg)):
+        with open(os.path.expanduser(arg), "r", encoding="ascii") as f:
+            text = f.read().strip()
+    else:
+        text = arg.strip()
+    if len(text) == 64 and re.fullmatch(r"[0-9a-fA-F]{64}", text):
+        return bytes.fromhex(text)
+    try:
+        pub = base64.b64decode(text, validate=True)
+    except ValueError:
+        raise Usage("public key must be 32 bytes as base64 or hex", 2)
+    if len(pub) != 32:
+        raise Usage("public key must be 32 bytes as base64 or hex", 2)
+    return pub
+
+
+def _current_pub(d, bot):
+    pub = _read_pub_file(os.path.join(_keys_dir(d), bot + ".pub"))
+    return (_fingerprint(pub), pub) if pub else None
+
+
+def _registered_keys(d, bot):
+    """All public keys ever registered for bot (current + retired), fp -> bytes."""
+    out = {}
+    kdir = _keys_dir(d)
+    try:
+        names = os.listdir(kdir)
+    except OSError:
+        return out
+    for name in names:
+        if name == bot + ".pub" or (name.startswith(bot + ".") and name.endswith(".pub")):
+            pub = _read_pub_file(os.path.join(kdir, name))
+            if pub:
+                out[_fingerprint(pub)] = pub
+    return out
+
+
+def _seal(d, entry, bot, key_id=None, sig=None):
+    """Add key+sig to an entry.
+
+    Explicit --key-id/--sig are stored as given (the client signed on its own machine).
+    Otherwise, when this machine holds bot's private key and it matches the registered
+    current public key, sign automatically.  Otherwise write unsigned (grace period;
+    verification flags it, never blocks).
+    """
+    out = dict(entry)
+    if key_id is not None or sig is not None:
+        if not key_id or not sig:
+            raise Usage("--key-id and --sig must be given together", 2)
+        if not KEY_ID_RE.match(str(key_id)) or not SIG_RE.match(str(sig)):
+            raise Usage("malformed --key-id or --sig", 2)
+        out["key"] = str(key_id)
+        out["sig"] = str(sig)
+        return out
+    seed = _load_private(bot)
+    if seed is None:
+        return out
+    pub = ed_public(seed)
+    fp = _fingerprint(pub)
+    cur = _current_pub(d, bot)
+    if not cur or cur[0] != fp:
+        return out
+    out["key"] = fp
+    out["sig"] = base64.b64encode(ed_sign(seed, canonical(out))).decode("ascii")
+    return out
+
+
+def _as_ts(value):
+    if value is None:
+        return _now()
+    t = _parse(value)
+    if t is None:
+        raise Usage("bad --ts (want YYYY-MM-DDTHH:MM:SSZ)", 2)
+    return t
+
+
+def _verify_entry(d, entry):
+    """'signed-ok' | 'unsigned' | 'BAD-SIG' for one ledger entry."""
+    if not isinstance(entry, dict):
+        return "BAD-SIG"
+    if not entry.get("sig"):
+        return "unsigned"
+    bot = entry.get("bot") or entry.get("holder")
+    key_id, sig = entry.get("key"), entry.get("sig")
+    if bot not in BOTS or not isinstance(key_id, str) or not isinstance(sig, str):
+        return "BAD-SIG"
+    pub = _registered_keys(d, bot).get(key_id)
+    if pub is None:
+        return "BAD-SIG"
+    try:
+        raw = base64.b64decode(sig, validate=True)
+    except ValueError:
+        return "BAD-SIG"
+    return "signed-ok" if ed_verify(pub, canonical(entry), raw) else "BAD-SIG"
+
+
+def _ledger_entries(d):
+    """Every verifiable entry: (label, entry).  Tool audit lines (kind=verify) are skipped."""
+    items = []
+    for name in ("claims.jsonl", "timeline.jsonl", "reviews.jsonl"):
+        for i, e in enumerate(_read_jsonl(_path(d, name)), 1):
+            if isinstance(e, dict) and e.get("kind") == "verify":
+                continue
+            items.append((f"{name}:{i}", e))
+    act = _read_json(_path(d, "active.json"), None)
+    if isinstance(act, dict) and act:
+        items.append(("active.json", act))
+    return items
+
+
+def _verify_counts(d):
+    results = [(label, _verify_entry(d, e)) for label, e in _ledger_entries(d)]
+    counts = {"signed-ok": 0, "unsigned": 0, "BAD-SIG": 0}
+    for _, state in results:
+        counts[state] += 1
+    return results, counts
+
+
+def _flag_verify(d, results, counts):
+    """Append one timeline audit line when the set of unsigned/BAD-SIG entries changes."""
+    flagged = [f"{label}={state}" for label, state in results if state != "signed-ok"]
+    if not flagged:
+        return
+    digest = hashlib.sha256("\n".join(flagged).encode("utf-8")).hexdigest()[:16]
+    state_path = _path(d, ".verify-state.json")
+    if (_read_json(state_path, {}) or {}).get("digest") == digest:
+        return
+    bad = [label for label, state in results if state == "BAD-SIG"]
+    text = (f"ledger verify: {counts['signed-ok']} signed-ok, {counts['unsigned']} unsigned, "
+            f"{counts['BAD-SIG']} BAD-SIG" + (f"; first BAD-SIG {bad[0]}" if bad else ""))
+    with _lock(d):
+        entry = _seal(d, {"ts": _iso(_now()), "bot": "zc-verify", "kind": "verify",
+                          "text": text[:MAX_TEXT]}, "bigz")
+        _append_jsonl(_path(d, "timeline.jsonl"), entry)
+        _write_json(state_path, {"digest": digest, "at": _iso(_now())})
+
+
+def cmd_keygen(d, bot_arg=None):
+    bot = _bot_from(bot_arg)
+    keydir = default_key_dir()
+    os.makedirs(keydir, mode=0o700, exist_ok=True)
+    with _lock(d):
+        if os.path.exists(_priv_path(bot)):
+            raise Usage(f"private key already exists for {bot}; use rotate-key", 2)
+        if _current_pub(d, bot):
+            raise Usage(f"a public key is already registered for {bot}; use rotate-key", 2)
+        seed = os.urandom(32)
+        pub = ed_public(seed)
+        fp = _fingerprint(pub)
+        _write_private_path(_priv_path(bot), seed)
+        _write_pub(os.path.join(_keys_dir(d), bot + ".pub"), pub)
+        board = _board(d)
+        board.setdefault("keys", {})[bot] = {
+            "fingerprint": fp, "since": _iso(_now()), "retired": []}
+        _write_json(_path(d, "board.json"), board)
+    print(f"keygen: {bot} {fp}")
+    return 0
+
+
+def cmd_register_key(d, bot_arg=None, pub_arg=None):
+    bot = _bot_from(bot_arg)
+    pub = _decode_pub_arg(pub_arg)
+    fp = _fingerprint(pub)
+    with _lock(d):
+        cur = _current_pub(d, bot)
+        if cur and cur[0] != fp:
+            raise Usage(f"a different key is already registered for {bot}; use rotate-key", 2)
+        _write_pub(os.path.join(_keys_dir(d), bot + ".pub"), pub)
+        board = _board(d)
+        ks = board.setdefault("keys", {})
+        entry = ks.get(bot) if isinstance(ks.get(bot), dict) else {}
+        entry.update({"fingerprint": fp, "since": entry.get("since") or _iso(_now()),
+                      "retired": entry.get("retired", [])})
+        ks[bot] = entry
+        _write_json(_path(d, "board.json"), board)
+    print(f"registered {bot} {fp}")
+    return 0
+
+
+def cmd_rotate_key(d, bot_arg=None):
+    bot = _bot_from(bot_arg)
+    now = _now()
+    with _lock(d):
+        cur = _current_pub(d, bot)
+        if not cur:
+            raise Usage(f"no current key for {bot}; use keygen", 2)
+        old_fp, old_pub = cur
+        seed = os.urandom(32)
+        pub = ed_public(seed)
+        fp = _fingerprint(pub)
+        old_priv = _priv_path(bot)
+        if os.path.exists(old_priv):
+            retired_key = os.path.join(default_key_dir(), f"{bot}.{old_fp}.ed25519")
+            os.replace(old_priv, retired_key)
+            os.chmod(retired_key, 0o600)
+        _write_private_path(old_priv, seed)
+        _write_pub(os.path.join(_keys_dir(d), f"{bot}.{old_fp}.pub"), old_pub)
+        _write_pub(os.path.join(_keys_dir(d), bot + ".pub"), pub)
+        board = _board(d)
+        ks = board.setdefault("keys", {})
+        entry = ks.get(bot) if isinstance(ks.get(bot), dict) else {}
+        retired = list(entry.get("retired") or [])
+        retired.append({"fingerprint": old_fp, "at": _iso(now)})
+        ks[bot] = {"fingerprint": fp, "since": _iso(now), "retired": retired}
+        _write_json(_path(d, "board.json"), board)
+        ev = _seal(d, {"ts": _iso(now), "bot": bot, "kind": "event",
+                       "text": f"key rotated for {bot}: {old_fp} -> {fp}"}, bot)
+        _append_jsonl(_path(d, "timeline.jsonl"), ev)
+    print(f"rotated {bot}: {old_fp} -> {fp}")
+    return 0
+
+
+def cmd_verify(d, as_json=False):
+    if os.path.isdir(d):
+        results, counts = _verify_counts(d)
+        try:
+            _flag_verify(d, results, counts)
+        except OSError:
+            pass
+    else:
+        results, counts = [], {"signed-ok": 0, "unsigned": 0, "BAD-SIG": 0}
+    if as_json:
+        print(json.dumps({"counts": counts, "entries": [
+            {"entry": label, "state": state} for label, state in results]}))
+    else:
+        for label, state in results:
+            print(f"{label} {state}")
+        print(f"summary: {counts['signed-ok']} signed-ok, {counts['unsigned']} unsigned, "
+              f"{counts['BAD-SIG']} BAD-SIG")
+    return 0
+
+
+def cmd_verify_counts_line(d):
+    if not os.path.isdir(d):
+        return None
+    _, counts = _verify_counts(d)
+    line = (f"ledger: {counts['signed-ok']} signed-ok, {counts['unsigned']} unsigned, "
+            f"{counts['BAD-SIG']} BAD-SIG")
+    if counts["BAD-SIG"]:
+        line += " | BAD-SIG FLAGGED"
+    elif counts["unsigned"]:
+        line += " | unsigned flagged"
+    return line
+
+
 class Usage(Exception):
     def __init__(self, message, code=2):
         self.code = code
@@ -199,8 +631,9 @@ def _one_line(text, limit=110):
 
 # ---------------------------------------------------------------- commands
 
-def cmd_active(d, bot, channel=None, handoff=None):
-    now = _now()
+def cmd_active(d, bot, channel=None, handoff=None, ts=None, since=None,
+               key_id=None, sig=None):
+    now = _as_ts(ts)
     with _lock(d):
         act = _read_json(_path(d, "active.json"), {}) or {}
         holder = act.get("holder")
@@ -212,21 +645,26 @@ def cmd_active(d, bot, channel=None, handoff=None):
         prev = holder if holder in BOTS and holder != bot else None
         if prev:
             if handoff:
-                _append_jsonl(_path(d, "timeline.jsonl"), {
+                _append_jsonl(_path(d, "timeline.jsonl"), _seal(d, {
                     "ts": _iso(now), "bot": prev, "kind": "handoff",
-                    "text": _clean_handoff(handoff)})
-            _append_jsonl(_path(d, "timeline.jsonl"), {
+                    "text": _clean_handoff(handoff)}, prev))
+            _append_jsonl(_path(d, "timeline.jsonl"), _seal(d, {
                 "ts": _iso(now), "bot": bot, "kind": "token",
-                "text": f"token {prev} -> {bot}"})
+                "text": f"token {prev} -> {bot}"}, bot))
         elif handoff:
-            _append_jsonl(_path(d, "timeline.jsonl"), {
+            _append_jsonl(_path(d, "timeline.jsonl"), _seal(d, {
                 "ts": _iso(now), "bot": bot, "kind": "handoff",
-                "text": _clean_handoff(handoff)})
-        since = act.get("since") if (holder == bot and act.get("since")) else _iso(now)
+                "text": _clean_handoff(handoff)}, bot))
+        since_val = act.get("since") if (holder == bot and act.get("since")) else _iso(now)
+        if since is not None:
+            if _parse(since) is None:
+                raise Usage("bad --since (want YYYY-MM-DDTHH:MM:SSZ)", 2)
+            since_val = since
         chan = channel or (act.get("channel") if holder == bot else None) or "shell"
         until = now + timedelta(seconds=TOKEN_TTL_SECONDS)
-        _write_json(_path(d, "active.json"), {
-            "holder": bot, "since": since, "expires": _iso(until), "channel": chan})
+        entry = _seal(d, {"holder": bot, "since": since_val, "expires": _iso(until),
+                          "channel": chan}, bot, key_id=key_id, sig=sig)
+        _write_json(_path(d, "active.json"), entry)
         board = _board(d)
         _touch(board, bot, now)
         _write_json(_path(d, "board.json"), board)
@@ -234,9 +672,10 @@ def cmd_active(d, bot, channel=None, handoff=None):
     return 0
 
 
-def cmd_claim(d, status, item, note, bot_arg=None, force=False, on_behalf=False):
+def cmd_claim(d, status, item, note, bot_arg=None, force=False, on_behalf=False,
+              ts=None, key_id=None, sig=None):
     bot = _bot_from(bot_arg)
-    now = _now()
+    now = _as_ts(ts)
     note = _clean_text("note", " ".join(note) if isinstance(note, (list, tuple)) else note,
                        allow_empty=True)
     if not item or any(ch.isspace() for ch in item):
@@ -255,12 +694,13 @@ def cmd_claim(d, status, item, note, bot_arg=None, force=False, on_behalf=False)
                 return 10
             if c and force:
                 note = _clean_text("note", f"takeover: {note}" if note else "takeover")
-                _append_jsonl(_path(d, "timeline.jsonl"), {
+                _append_jsonl(_path(d, "timeline.jsonl"), _seal(d, {
                     "ts": _iso(now), "bot": bot, "kind": "takeover",
                     "text": f"takeover: {bot} claimed {item} over {c.get('bot')} "
-                            f"{c.get('status')} — {note}"})
-        _append_jsonl(_path(d, "claims.jsonl"), {
-            "ts": _iso(now), "bot": bot, "item": item, "status": status, "note": note})
+                            f"{c.get('status')} — {note}"}, bot))
+        entry = _seal(d, {"ts": _iso(now), "bot": bot, "item": item, "status": status,
+                          "note": note}, bot, key_id=key_id, sig=sig)
+        _append_jsonl(_path(d, "claims.jsonl"), entry)
         board = _board(d)
         _touch(board, bot, now)
         _write_json(_path(d, "board.json"), board)
@@ -359,16 +799,20 @@ def cmd_status(d, bot, doing, next_=None):
         board["bots"][bot] = entry
         _write_json(_path(d, "board.json"), board)
     print(f"status: {bot} doing={doing!r}" + (f" next={entry['next']!r}" if entry["next"] else ""))
+    ledger = cmd_verify_counts_line(d)
+    if ledger:
+        print(ledger)
     return 0
 
 
-def cmd_event(d, text, bot_arg=None):
+def cmd_event(d, text, bot_arg=None, ts=None, key_id=None, sig=None):
     bot = _bot_from(bot_arg)
     text = _clean_text("event", " ".join(text) if isinstance(text, (list, tuple)) else text)
-    now = _now()
+    now = _as_ts(ts)
     with _lock(d):
-        _append_jsonl(_path(d, "timeline.jsonl"), {
-            "ts": _iso(now), "bot": bot, "kind": "event", "text": text})
+        _append_jsonl(_path(d, "timeline.jsonl"), _seal(d, {
+            "ts": _iso(now), "bot": bot, "kind": "event", "text": text},
+            bot, key_id=key_id, sig=sig))
         board = _board(d)
         _touch(board, bot, now)
         _write_json(_path(d, "board.json"), board)
@@ -376,13 +820,14 @@ def cmd_event(d, text, bot_arg=None):
     return 0
 
 
-def cmd_handoff(d, text, bot_arg=None):
+def cmd_handoff(d, text, bot_arg=None, ts=None, key_id=None, sig=None):
     bot = _bot_from(bot_arg)
     note = _clean_handoff(" ".join(text) if isinstance(text, (list, tuple)) else text)
-    now = _now()
+    now = _as_ts(ts)
     with _lock(d):
-        _append_jsonl(_path(d, "timeline.jsonl"), {
-            "ts": _iso(now), "bot": bot, "kind": "handoff", "text": note})
+        _append_jsonl(_path(d, "timeline.jsonl"), _seal(d, {
+            "ts": _iso(now), "bot": bot, "kind": "handoff", "text": note},
+            bot, key_id=key_id, sig=sig))
         board = _board(d)
         _touch(board, bot, now)
         _write_json(_path(d, "board.json"), board)
@@ -390,16 +835,17 @@ def cmd_handoff(d, text, bot_arg=None):
     return 0
 
 
-def cmd_review(d, did, failed, improvement, bot_arg=None):
+def cmd_review(d, did, failed, improvement, bot_arg=None, ts=None, key_id=None, sig=None):
     bot = _bot_from(bot_arg)
     did = _clean_text("did", did)
     failed = _clean_text("failed", failed)
     improvement = _clean_text("improvement", improvement)
-    now = _now()
+    now = _as_ts(ts)
     with _lock(d):
-        _append_jsonl(_path(d, "reviews.jsonl"), {
+        _append_jsonl(_path(d, "reviews.jsonl"), _seal(d, {
             "ts": _iso(now), "bot": bot, "date": now.strftime("%Y-%m-%d"),
-            "did": did, "failed": failed, "improvement": improvement})
+            "did": did, "failed": failed, "improvement": improvement},
+            bot, key_id=key_id, sig=sig))
         board = _board(d)
         _touch(board, bot, now)
         _write_json(_path(d, "board.json"), board)
@@ -466,6 +912,9 @@ def _compose_brief(d, now):
         lines.append(f"open claims: {shown}{more}")
     else:
         lines.append("open claims: none")
+    ledger = cmd_verify_counts_line(d)
+    if ledger:
+        lines.append(ledger)
     # Last 10 events, but never more lines than the 15-line brief allows.
     events = timeline[-10:]
     room = max(0, 15 - len(lines))
@@ -550,6 +999,8 @@ def _build_parser():
     a.add_argument("bot", choices=BOTS)
     a.add_argument("--channel", default=None)
     a.add_argument("--handoff", default=None, help="5-line note from the outgoing holder")
+    a.add_argument("--since", default=None, help=argparse.SUPPRESS)
+    _add_sign_opts(a)
 
     for name in ("claim", "done", "release"):
         c = sub.add_parser(name, help=f"write a {name} line to claims.jsonl")
@@ -560,6 +1011,7 @@ def _build_parser():
                            help="deliberate takeover of a guarded item; records a takeover note")
             c.add_argument("--on-behalf", action="store_true",
                            help="also require the token (exit 11 when another bot holds it)")
+        _add_sign_opts(c)
 
     s = sub.add_parser("status", help="update board.json: what a bot is doing and next")
     s.add_argument("bot", choices=BOTS)
@@ -568,9 +1020,11 @@ def _build_parser():
 
     e = sub.add_parser("event", help="append an event to timeline.jsonl")
     e.add_argument("text", nargs="+")
+    _add_sign_opts(e)
 
     h = sub.add_parser("handoff", help="append a handoff note to timeline.jsonl")
     h.add_argument("text", nargs="+")
+    _add_sign_opts(h)
 
     g = sub.add_parser("guard", help="exit 10 if item is claimed by another bot or done in 48h")
     g.add_argument("item")
@@ -583,9 +1037,29 @@ def _build_parser():
     r.add_argument("did")
     r.add_argument("failed")
     r.add_argument("improvement")
+    _add_sign_opts(r)
+
+    kg = sub.add_parser("keygen", help="generate this bot's Ed25519 key and publish its public key")
+    kg.add_argument("bot", nargs="?", choices=BOTS, default=None)
+
+    rk = sub.add_parser("register-key", help="register a bot's public key (base64/hex or '-' for stdin)")
+    rk.add_argument("bot", choices=BOTS)
+    rk.add_argument("pub", nargs="?", default=None)
+
+    rot = sub.add_parser("rotate-key", help="rotate this bot's key; old key is retired, not deleted")
+    rot.add_argument("bot", nargs="?", choices=BOTS, default=None)
+
+    v = sub.add_parser("verify", help="verify signatures on the ledger (advisory)")
+    v.add_argument("--json", action="store_true", dest="as_json")
 
     sub.add_parser("brief", help="print the 15-line summary")
     return p
+
+
+def _add_sign_opts(sp):
+    sp.add_argument("--ts", default=None, help=argparse.SUPPRESS)
+    sp.add_argument("--key-id", default=None, help=argparse.SUPPRESS)
+    sp.add_argument("--sig", default=None, help=argparse.SUPPRESS)
 
 
 def main(argv=None):
@@ -594,24 +1068,37 @@ def main(argv=None):
     d = args.dir or default_dir()
     try:
         if args.cmd == "active":
-            return cmd_active(d, args.bot, channel=args.channel, handoff=args.handoff)
+            return cmd_active(d, args.bot, channel=args.channel, handoff=args.handoff,
+                              ts=args.ts, since=args.since, key_id=args.key_id, sig=args.sig)
         if args.cmd in ("claim", "done", "release"):
             status = {"claim": "claimed", "done": "done", "release": "released"}[args.cmd]
             return cmd_claim(d, status, args.item, args.note, bot_arg=args.bot,
                              force=getattr(args, "force", False),
-                             on_behalf=getattr(args, "on_behalf", False))
+                             on_behalf=getattr(args, "on_behalf", False),
+                             ts=args.ts, key_id=args.key_id, sig=args.sig)
         if args.cmd == "status":
             return cmd_status(d, args.bot, args.doing, args.next)
         if args.cmd == "event":
-            return cmd_event(d, args.text, bot_arg=args.bot)
+            return cmd_event(d, args.text, bot_arg=args.bot, ts=args.ts,
+                             key_id=args.key_id, sig=args.sig)
         if args.cmd == "handoff":
-            return cmd_handoff(d, args.text, bot_arg=args.bot)
+            return cmd_handoff(d, args.text, bot_arg=args.bot, ts=args.ts,
+                               key_id=args.key_id, sig=args.sig)
         if args.cmd == "guard":
             return cmd_guard(d, args.item, bot_arg=args.bot, on_behalf=args.on_behalf)
         if args.cmd == "token-check":
             return cmd_token_check(d, bot_arg=args.bot)
         if args.cmd == "review":
-            return cmd_review(d, args.did, args.failed, args.improvement, bot_arg=args.bot)
+            return cmd_review(d, args.did, args.failed, args.improvement, bot_arg=args.bot,
+                              ts=args.ts, key_id=args.key_id, sig=args.sig)
+        if args.cmd == "keygen":
+            return cmd_keygen(d, args.bot)
+        if args.cmd == "register-key":
+            return cmd_register_key(d, args.bot, args.pub)
+        if args.cmd == "rotate-key":
+            return cmd_rotate_key(d, args.bot)
+        if args.cmd == "verify":
+            return cmd_verify(d, as_json=args.as_json)
         if args.cmd == "brief":
             return cmd_brief(d, bot_arg=args.bot)
     except Usage as e:
