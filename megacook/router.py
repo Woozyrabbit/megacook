@@ -15,6 +15,7 @@ from .config import ConfigError, check_free
 from .config import check_paid, provider_allowed
 from .config import PAID_PROVIDER
 from .store import day_window, model_key
+from . import zc as jarvis_zc
 
 log = logging.getLogger("megacook")
 
@@ -742,6 +743,7 @@ class Router:
             "tasks": self.store.task_summary(),
             "rate_limits": self.store.rate_limit_summary(),
             "prefix": self.store.prefix_summary(),
+            "jarvis": jarvis_zc.snapshot(),
         }
 
     def status_report(self):

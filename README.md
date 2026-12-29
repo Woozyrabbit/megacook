@@ -55,6 +55,39 @@ database in `~/.local/state/megacook`.
 
 See [PROVIDERS.md](PROVIDERS.md) for the configured providers, endpoints and limits.
 
+## Jarvis shared awareness (`zc`)
+
+`zc` (installed next to `megacook`) is a small shared-state CLI for the three Jarvis bots
+(`atlas`, `sentinel`, `bigz`) over one coordination directory — default `~/zenith-coord`,
+override with `ZC_DIR` or `--dir`. Identity comes from `--bot` or `ZC_BOT`; `active` and
+`status` take the bot as an argument.
+
+- `zc active <bot> [--channel C] [--handoff TEXT]` — take or renew the 20-minute token
+  (`active.json`: holder, since, expires, channel). Renewing the same holder keeps `since`.
+  When the holder changes, the outgoing bot's 5-line context note (if given) and a token
+  line go to `timeline.jsonl`; another live holder is refused with exit code 3.
+- `zc claim|done|release <item> <note>` — append to `claims.jsonl`
+  (`claimed` / `done` / `released`).
+- `zc guard <item>` — exit 10 when `claims.jsonl` already has a `done` for that item in the
+  last 48 hours; exit 0 otherwise. Call it before any send, submit or call.
+- `zc status <bot> <doing> [next]` — update `board.json` (per bot: doing, since, next,
+  last_seen; `since` only moves when `doing` changes).
+- `zc event <text>` / `zc handoff <text>` — append to `timeline.jsonl` (handoff keeps at
+  most 5 lines).
+- `zc review <did> <failed> <improvement>` — append today's self-review to `reviews.jsonl`.
+- `zc brief` — at most 15 lines: token state, each bot's board row (2h unseen = STALE),
+  open claims, and the last 10 timeline events.
+
+Every mutation takes an exclusive `flock` on `.zc.lock`; JSON files are replaced
+atomically. Every call updates the caller's `last_seen` when an identity is known.
+
+`GET /stats` includes a read-only `jarvis` block (`token`, `board`, `stale`,
+`open_claims`, `claims_last_48h`, last 10 `events`) read from `MEGACOOK_ZC_DIR` if set,
+else `~/zenith-coord`; `null` when that directory does not exist.
+
+Do not store secrets, codes or personal identifiers (NI, NHS numbers) in any file the
+directory holds; callers keep them out of notes and event text.
+
 ## Development
 
     uv venv .venv
