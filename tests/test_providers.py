@@ -32,7 +32,7 @@ def test_paid_or_unlisted_free_ids_are_refused(cfg):
     with pytest.raises(ConfigError, match="allowlisted free model"):
         validate(cfg)
     cfg["providers"]["zai"]["models"][0]["id"] = "glm-4.7-flash"
-    cfg["providers"]["cohere"]["models"][0]["id"] = "command-a-03-2025"
+    cfg["providers"]["cohere"]["models"][0]["id"] = "command-r7b-12-2024"
     with pytest.raises(ConfigError, match="allowlisted free model"):
         validate(cfg)
 
@@ -158,6 +158,52 @@ def test_month_window_utc():
     start, end = month_window(now)
     assert datetime.fromtimestamp(start, timezone.utc).day == 1
     assert datetime.fromtimestamp(end, timezone.utc).month == 1
+
+
+def test_cohere_falls_back_on_model_not_found(cfg, router, store, upstream):
+    enable(cfg, "cohere")
+    headers = {"X-Megacook-Task": "second_opinion"}
+    upstream.responses["cohere"] = [
+        {"status": 404, "body": {"error": {"message": "model not found", "code": "not_found"}}},
+    ]
+    selected, _ = router.complete(request(COHERE, content="fallback-404"), headers=headers)
+    assert selected == "cohere/command-a-03-2025"
+    assert [c["body"]["model"] for c in upstream.calls] == [
+        "north-mini-code-1.0", "command-a-03-2025"]
+    assert store.quota_snapshot()["cohere"]["buckets"]["monthly:cohere"]["daily_used"] == 2
+    assert store.get_state("unavailable_model:cohere/north-mini-code-1.0")
+
+    upstream.calls.clear()
+    selected, _ = router.complete(request(COHERE, content="fallback-skip"), headers=headers)
+    assert selected == "cohere/command-a-03-2025"
+    assert [c["body"]["model"] for c in upstream.calls] == ["command-a-03-2025"]
+
+
+def test_cohere_fallback_counts_against_monthly_cap(cfg, store, clock, upstream, env):
+    enable(cfg, "cohere")
+    cfg["providers"]["cohere"]["monthly"] = 1
+    cfg = validate(cfg)
+    store = Store(cfg, clock)
+    router = Router(cfg, store, transport=upstream.transport, env=env, rand=lambda: 0.5)
+    upstream.responses["cohere"] = [
+        {"status": 400, "body": {"error": {"message": "invalid model id"}}},
+    ]
+    with pytest.raises(RequestError):
+        router.complete(request(COHERE, content="cap-fallback"),
+                        headers={"X-Megacook-Task": "review"})
+    assert [c["body"]["model"] for c in upstream.calls] == ["north-mini-code-1.0"]
+    assert store.quota_snapshot()["cohere"]["buckets"]["monthly:cohere"]["daily_used"] == 1
+
+
+def test_cohere_unrelated_400_does_not_fallback(cfg, router, upstream):
+    enable(cfg, "cohere")
+    upstream.responses["cohere"] = [
+        {"status": 400, "body": {"error": {"message": "temperature out of range"}}},
+    ]
+    with pytest.raises(RequestError):
+        router.complete(request(COHERE, content="no-fallback"),
+                        headers={"X-Megacook-Task": "second_opinion"})
+    assert [c["body"]["model"] for c in upstream.calls] == ["north-mini-code-1.0"]
 
 
 def test_smart_routing_prefers_class_model(cfg, router, upstream):
