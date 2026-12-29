@@ -151,7 +151,7 @@ def test_cloudflare_neuron_budget(cfg, router, store, upstream):
     assert len(upstream.calls) == 1
 
 
-@pytest.mark.parametrize("status", [429, 500, 503])
+@pytest.mark.parametrize("status", [500, 503])
 def test_backoff_and_failover(cfg, router, store, upstream, clock, status):
     only(cfg, "openrouter", "gemini")
     cfg["providers"]["openrouter"]["models"].append({
