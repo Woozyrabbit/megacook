@@ -586,3 +586,89 @@ def test_cli_restore_requires_interactive_tty(cfg, store, tmp_path, monkeypatch)
     rc = main(["restore", "--latest", "--i-am-owner", "--config", str(config_path)])
     after = Store(cfg, store.clock).quota_snapshot()["openrouter"]["buckets"]["provider:openrouter"]["daily_used"]
     assert rc != 0 and after == before
+
+
+# --- 39b6fa1 arbitration / owner-gate falsifiers -----------------------------
+
+def _pair(cfg, tmp_path, clock, priority_a="primary", priority_b="primary", shared=False):
+    take_a = tmp_path / "take_a"
+    take_b = tmp_path / "take_b"
+    share_a = tmp_path / ("shared" if shared else "share_a")
+    share_b = tmp_path / ("shared" if shared else "share_b")
+    a_cfg = hb_cfg(copy.deepcopy(cfg), tmp_path, shared_dir=str(share_a),
+                   takeover_command=_hook(tmp_path / "ta", take_a),
+                   takeover_priority=priority_a)
+    a_cfg["server"]["state_dir"] = str(tmp_path / "state_a")
+    a_cfg = validate(a_cfg)
+    b_cfg = hb_cfg(copy.deepcopy(cfg), tmp_path, node_id="bigz", peer_id="sentinel",
+                   shared_dir=str(share_b), peer_url="http://sentinel.local:8788",
+                   takeover_command=_hook(tmp_path / "tb", take_b),
+                   takeover_priority=priority_b)
+    b_cfg["server"]["state_dir"] = str(tmp_path / "state_b")
+    b_cfg = validate(b_cfg)
+    env = {"MEGACOOK_HEARTBEAT_SECRET": CANARY}
+    a = Heartbeat(a_cfg, env=env, clock=clock, health=lambda: {"router": "ok"})
+    b = Heartbeat(b_cfg, env=env, clock=clock, health=lambda: {"router": "ok"})
+    return a, b, a_cfg, b_cfg, take_a, take_b
+
+
+@pytest.mark.xfail(strict=True, reason="BREAKER: both primaries partitioned from startup both run takeover")
+def test_both_primary_partition_from_startup_does_not_double_takeover(cfg, tmp_path):
+    clock = Clock()
+    a, b, a_cfg, b_cfg, take_a, take_b = _pair(cfg, tmp_path, clock)
+    a.tick()
+    b.tick()
+    clock.advance(15 * 6)
+    for _ in range(8):
+        a.tick()
+        b.tick()
+    assert a.peer_status == "down" and b.peer_status == "down"
+    assert not (take_a.exists() and take_b.exists()), (
+        "both primaries ran takeover after a partition from startup")
+
+
+@pytest.mark.xfail(strict=True, reason="BREAKER: takeover conflict is not persisted, so a restart mid-partition double-runs")
+def test_dual_primary_conflict_survives_restart_mid_partition(cfg, tmp_path):
+    clock = Clock()
+    a, b, a_cfg, b_cfg, take_a, take_b = _pair(cfg, tmp_path, clock, shared=True)
+    for _ in range(3):
+        a.tick()
+        b.tick()
+    assert a.takeover_disabled and b.takeover_disabled
+    a.transport.dir = tmp_path / "share_a"
+    b.transport.dir = tmp_path / "share_b"
+    clock.advance(15 * 6)
+    for _ in range(8):
+        a.tick()
+        b.tick()
+    assert not take_a.exists() and not take_b.exists()
+    env = {"MEGACOOK_HEARTBEAT_SECRET": CANARY}
+    a2 = Heartbeat(a_cfg, env=env, clock=clock, health=lambda: {"router": "ok"})
+    b2 = Heartbeat(b_cfg, env=env, clock=clock, health=lambda: {"router": "ok"})
+    a2.transport.dir = tmp_path / "share_a"
+    b2.transport.dir = tmp_path / "share_b"
+    a2.tick()
+    b2.tick()
+    clock.advance(15 * 6)
+    for _ in range(8):
+        a2.tick()
+        b2.tick()
+    assert not (take_a.exists() and take_b.exists()), (
+        "restart mid-partition forgot the takeover conflict and both nodes took over")
+
+
+@pytest.mark.xfail(strict=True, reason="BREAKER: restore(state_dest=live state dir) bypasses the euid 0 owner gate")
+def test_library_restore_state_dest_cannot_bypass_euid_gate(cfg, store, tmp_path):
+    for _ in range(4):
+        assert store.consume("openrouter", OR)
+    config_path = write_config(cfg, tmp_path)
+    snap = backup(validate(cfg), config_path, clock=store.clock)
+    store.consume("openrouter", OR)
+    before = Store(cfg, store.clock).quota_snapshot()["openrouter"]["buckets"]["provider:openrouter"]["daily_used"]
+    live_state = Path(cfg["server"]["state_dir"])
+    try:
+        restore(validate(cfg), snap, config_dest=config_path, state_dest=live_state)
+    except Exception:
+        pass
+    after = Store(cfg, store.clock).quota_snapshot()["openrouter"]["buckets"]["provider:openrouter"]["daily_used"]
+    assert after == before, f"state_dest restore rolled quota from {before} to {after} without euid 0"
