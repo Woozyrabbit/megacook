@@ -42,10 +42,11 @@ class RequestError(Exception):
 
 
 class UpstreamError(Exception):
-    def __init__(self, status, retry_after=None, message=None, provider_code=None):
+    def __init__(self, status, retry_after=None, message=None, provider_code=None, provider_message=None):
         self.status = status
         self.retry_after = retry_after
         self.provider_code = provider_code
+        self.provider_message = provider_message
         super().__init__(message or (f"HTTP {status}" if status else "upstream connection error"))
 
 
@@ -62,16 +63,22 @@ def http_transport(provider, url, payload, headers, timeout):
     except urllib.error.HTTPError as e:
         retry = e.headers.get("Retry-After") if e.headers else None
         provider_code = None
+        provider_message = None
         try:
             raw = e.read(65536)
             obj = json.loads(raw) if raw else None
             if isinstance(obj, dict):
                 err = obj.get("error") if isinstance(obj.get("error"), dict) else obj
-                provider_code = err.get("code") if isinstance(err, dict) else None
+                if isinstance(err, dict):
+                    provider_code = err.get("code")
+                    provider_message = err.get("message")
+                elif isinstance(obj.get("message"), str):
+                    provider_message = obj.get("message")
         except (OSError, ValueError, TypeError):
             provider_code = None
+            provider_message = None
         e.close()
-        raise UpstreamError(e.code, retry, provider_code=provider_code) from None
+        raise UpstreamError(e.code, retry, provider_code=provider_code, provider_message=provider_message) from None
 
 
 def header(resp, name):
@@ -445,6 +452,29 @@ class Router:
                     out.append((name, m["id"]))
         return out
 
+    def _cohere_candidates(self, requested, candidates):
+        chain = [(p, m) for p, m in self.models() if p == "cohere"]
+        if not chain:
+            return candidates
+        if isinstance(requested, str) and requested != "auto":
+            pinned = [c for c in candidates if c[0] == "cohere"]
+            if not pinned:
+                return candidates
+            start = next((i for i, pair in enumerate(chain) if pair in pinned), None)
+            return chain[start:] if start is not None else candidates
+        if not any(p == "cohere" for p, _ in candidates):
+            return candidates
+        out = []
+        inserted = False
+        for pair in candidates:
+            if pair[0] != "cohere":
+                out.append(pair)
+                continue
+            if not inserted:
+                out.extend(chain)
+                inserted = True
+        return out
+
     def resolve(self, requested):
         models = self.models()
         if requested == "auto":
@@ -516,7 +546,11 @@ class Router:
         if kill_switch_on(self.cfg):
             raise RequestError(503, "kill switch is active; refusing external model calls", "kill_switch")
         requested = body.get("model", "auto")
-        candidates = self.resolve(requested)
+        pinned_cohere = isinstance(requested, str) and requested != "auto" and (
+            requested.startswith("cohere/") or requested in {
+                m["id"] for m in self.cfg["providers"].get("cohere", {}).get("models", [])
+            })
+        candidates = self._cohere_candidates(requested, self.resolve(requested))
         if requested == "auto" and role:
             role_model = ((self.cfg.get("roles") or {}).get(role) or {}).get("model")
             if role_model:
@@ -603,7 +637,8 @@ class Router:
         try:
             selected, result = self._complete_upstream(work, candidates, streaming,
                                                         task_id=task_id, role=role,
-                                                        max_attempts=max_attempts)
+                                                        max_attempts=max_attempts,
+                                                        pinned_cohere=pinned_cohere)
             if use_cache and isinstance(result, dict):
                 self.cache.put(ckey, {"model": selected, "body": result})
             if slot is not None:
@@ -616,7 +651,8 @@ class Router:
                 self.inflight.finish(ckey, slot, error=e)
             raise
 
-    def _complete_upstream(self, work, candidates, streaming, task_id=None, role=None, max_attempts=6):
+    def _complete_upstream(self, work, candidates, streaming, task_id=None, role=None,
+                           max_attempts=6, pinned_cohere=False):
         errors = []
         for provider, mid in candidates:
             if task_id and self.store.task_attempts(task_id) >= max_attempts:
@@ -626,6 +662,9 @@ class Router:
                                    "task_attempt_limit")
             if self.store.get_state(f"hard_disabled:{provider}"):
                 errors.append(f"{provider}: hard-disabled until the owner re-enables it")
+                continue
+            if provider == "cohere" and self.store.get_state(f"unavailable_model:{model_key(provider, mid)}"):
+                errors.append(f"{model_key(provider, mid)}: marked unavailable")
                 continue
             key, base = self.credentials(provider)
             if not key:
@@ -731,7 +770,16 @@ class Router:
                 if slot is not None:
                     slot.release()
                 latency = time.monotonic() - started
+                if provider == "cohere" and model_not_found(e):
+                    self.store.set_state(f"unavailable_model:{model_key(provider, mid)}", "1")
+                    self.store.record(provider, mid, False, latency, "model not found",
+                                      task_id=task_id, role=role)
+                    log.warning("%s marked unavailable after model-not-found", model_key(provider, mid))
+                    errors.append(f"{model_key(provider, mid)}: model not found")
+                    continue
                 errors.append(f"{model_key(provider, mid)}: {self._failure(provider, mid, latency, e, task_id=task_id, role=role)}")
+                if pinned_cohere and provider == "cohere":
+                    break
 
         status = 503
         message = "no free model is currently available (missing credentials, quota, cooldown, or upstream failure)"
@@ -830,6 +878,18 @@ class Router:
             "prefix": self.store.prefix_summary(),
             "cache": self.cache.snapshot(),
         }
+
+
+def model_not_found(error) -> bool:
+    if not isinstance(error, UpstreamError) or error.status not in (400, 404):
+        return False
+    if error.status == 404:
+        return True
+    text = " ".join(str(x) for x in (error.provider_code, error.provider_message, error) if x)
+    return bool(re.search(
+        r"model.{0,48}(not found|does not exist|unknown|invalid|not available)|"
+        r"(unknown|invalid|no such) model",
+        text, re.I))
 
 
 def credentials(cfg, provider, env=None):

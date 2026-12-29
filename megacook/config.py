@@ -24,7 +24,7 @@ OFFICIAL = {
 
 # Exact free model ids. A paid or unlisted id is refused even if marked free = true.
 FREE_IDS = {
-    "cohere": frozenset({"north-mini-code-1.0"}),
+    "cohere": frozenset({"north-mini-code-1.0", "command-a-03-2025"}),
     "zai": frozenset({"glm-4.7-flash", "glm-4.6v-flash"}),
 }
 

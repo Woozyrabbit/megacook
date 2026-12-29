@@ -152,8 +152,16 @@ allowed_classes = ["second_opinion", "review"]
 reset_timezone = "UTC"
 reset_time = "00:00"
 
+# Ordered fallback: try north-mini-code-1.0 first. Compatibility-endpoint support
+# for that id is unverified; command-a-03-2025 is the trial-key fallback.
 [[providers.cohere.models]]
 id = "north-mini-code-1.0"
+free = true
+rpm = 10
+daily = 500
+
+[[providers.cohere.models]]
+id = "command-a-03-2025"
 free = true
 rpm = 10
 daily = 500
@@ -198,8 +206,8 @@ chat = []
 drafting = ["zai/glm-4.7-flash"]
 summarising = ["zai/glm-4.7-flash"]
 extraction = ["zai/glm-4.7-flash", "zai/glm-4.6v-flash"]
-second_opinion = ["cohere/north-mini-code-1.0"]
-review = ["cohere/north-mini-code-1.0"]
+second_opinion = ["cohere/north-mini-code-1.0", "cohere/command-a-03-2025"]
+review = ["cohere/north-mini-code-1.0", "cohere/command-a-03-2025"]
 
 # Adapter commands in this file run via /bin/sh -c. The config file and its
 # directory must be owned by the operator and not group- or world-writable.
