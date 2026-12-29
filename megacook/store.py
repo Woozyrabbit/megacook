@@ -121,6 +121,9 @@ class Store:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
                 provider TEXT NOT NULL, model TEXT NOT NULL, usd REAL NOT NULL,
                 prompt_tokens INTEGER, completion_tokens INTEGER)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS rate_limits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+                provider TEXT NOT NULL, model TEXT NOT NULL, retry_after TEXT)""")
         if not initialised:
             self._write_marker(marker)
 
@@ -287,6 +290,29 @@ class Store:
         with self.tx() as db:
             row = db.execute("SELECT COALESCE(SUM(usd),0) FROM paid_spend").fetchone()
             return float(row[0])
+
+    def record_rate_limit(self, provider, mid, retry_after=None):
+        """Count a 429 for the metrics; the model cooldown itself is in `cooldowns`."""
+        with self.tx() as db:
+            db.execute("INSERT INTO rate_limits(ts,provider,model,retry_after) VALUES(?,?,?,?)",
+                       (self.clock(), provider, mid,
+                        str(retry_after) if retry_after is not None else None))
+            db.execute("DELETE FROM rate_limits WHERE id <= (SELECT MAX(id) FROM rate_limits) - 10000")
+
+    def rate_limit_summary(self):
+        now = self.clock()
+        day_start, _ = day_window(now, "UTC", "00:00")
+        with self.tx() as db:
+            rows = db.execute("""SELECT provider, model, COUNT(*) AS n, MAX(ts) AS last,
+                    SUM(CASE WHEN ts>=? THEN 1 ELSE 0 END) AS today
+                FROM rate_limits GROUP BY provider, model ORDER BY n DESC LIMIT 50""",
+                              (day_start,)).fetchall()
+            total = db.execute("SELECT COUNT(*) FROM rate_limits").fetchone()[0]
+            today = db.execute("SELECT COUNT(*) FROM rate_limits WHERE ts>=?",
+                               (day_start,)).fetchone()[0]
+        return {"total": total, "today": today, "by_model": {
+            model_key(r["provider"], r["model"]): {"count": r["n"], "today": r["today"],
+                                                   "last_at": r["last"]} for r in rows}}
 
     def ranking(self, models):
         now = self.clock()
