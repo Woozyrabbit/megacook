@@ -85,6 +85,12 @@ def test_sessions_are_independent(router):
     assert router.stats()["prefix"]["changes"] == 0
 
 
+def test_unscoped_requests_do_not_share_a_default_bucket(router):
+    router.complete(body_with(tools=[TOOL_A]))
+    router.complete(body_with(tools=[TOOL_A, TOOL_B]))
+    assert router.stats()["prefix"]["changes"] == 0
+
+
 def test_prefix_change_via_http_header(local_server, router):
     import json
     import urllib.request

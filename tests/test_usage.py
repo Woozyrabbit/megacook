@@ -30,6 +30,7 @@ def test_non_streaming_usage_recorded(cfg, router, upstream):
     assert summary["reasoning_tokens"] == 10
     assert summary["cached_tokens"] == 40
     assert summary["tokens_per_success"] == 150.0
+    assert summary["no_usage"] == 0
     row = summary["by_model"]["openrouter/" + OR]
     assert row["requests"] == 1 and row["total_tokens"] == 150
 
@@ -51,6 +52,26 @@ def test_streaming_usage_captured_from_final_chunk(cfg, router, upstream):
     assert summary["prompt_tokens"] == 80
     assert summary["completion_tokens"] == 12
     assert summary["total_tokens"] == 92
+
+
+def test_stream_without_usage_does_not_dilute_tokens_per_success(cfg, router, upstream):
+    upstream.responses["openrouter"] = [
+        {"body": completion({"prompt_tokens": 90, "completion_tokens": 10, "total_tokens": 100})},
+        {"events": [
+            {"id": "fake", "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": None}]},
+            {"id": "fake", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            "[DONE]"]},
+    ]
+    router.complete(request("openrouter/" + OR, messages=[{"role": "user", "content": "a"}]), task_id="u-1")
+    _, stream = router.complete(request("openrouter/" + OR, stream=True,
+                                        messages=[{"role": "user", "content": "b"}]), task_id="u-1")
+    assert list(stream)
+    s = router.stats()["usage"]
+    assert s["requests"] == 2 and s["successful"] == 2
+    assert s["no_usage"] == 1
+    assert s["total_tokens"] == 100
+    # the no-usage success is counted separately and is NOT in the denominator
+    assert s["tokens_per_success"] == 100.0
 
 
 def test_usage_aggregates_across_models(cfg, router, upstream):
