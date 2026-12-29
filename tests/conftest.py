@@ -7,6 +7,8 @@ import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from pathlib import Path
+
 import pytest
 
 from megacook.config import DEFAULT_TEMPLATE, validate
@@ -132,8 +134,31 @@ _STRICT_CONFIG_TESTS = {
 def dev_config_for_unlocked_tests(request, monkeypatch):
     # Production load() requires root-owned files and an installed kill-switch directory.
     # Tests that assert those refusals run without the override.
-    if request.node.name not in _STRICT_CONFIG_TESTS:
-        monkeypatch.setenv("MEGACOOK_DEV_CONFIG", "1")
+    if request.node.name in _STRICT_CONFIG_TESTS:
+        return
+    monkeypatch.setenv("MEGACOOK_DEV_CONFIG", "1")
+    # PR #2 CLI tests write a normal user config and then call the CLI. Lock that
+    # file only for the duration of load(), then restore modes so the test can rewrite it.
+    import megacook.cli as cli_mod
+    real_load = cli_mod.load
+
+    def load_locked(path=None):
+        target = Path(path) if path else None
+        saved = []
+        if target is not None and target.exists():
+            for item, mode in ((target, 0o444), (target.parent, 0o555)):
+                saved.append((item, item.stat().st_mode))
+                os.chmod(item, mode)
+        try:
+            return real_load(path)
+        finally:
+            for item, mode in saved:
+                try:
+                    os.chmod(item, mode)
+                except OSError:
+                    pass
+
+    monkeypatch.setattr(cli_mod, "load", load_locked)
 
 
 @pytest.fixture
