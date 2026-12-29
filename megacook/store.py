@@ -336,6 +336,8 @@ class Store:
         Rows with no usage block (a stream that did not ask for include_usage)
         are counted in requests and no_usage, and excluded from the
         tokens_per_success denominator so they do not silently dilute it.
+        no_usage counts every recorded row with NULL total_tokens, including
+        failed upstream attempts, not only successful calls.
         """
         fields = ("prompt_tokens", "completion_tokens", "total_tokens",
                   "reasoning_tokens", "cached_tokens")
