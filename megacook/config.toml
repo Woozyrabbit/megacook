@@ -47,6 +47,7 @@ enabled = true
 base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 rpm = 20
+# Free-model daily limit: 50 without purchased credits, 1,000 with credits.
 daily = 50
 reset_timezone = "UTC"
 reset_time = "00:00"
