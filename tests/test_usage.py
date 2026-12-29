@@ -113,6 +113,17 @@ def test_extract_usage_drops_non_finite_negative_and_oversized_counts():
     assert event_usage(b"data: {\"usage\": {\"prompt_tokens\": \"nan\"}}\n\n") is None
 
 
+def test_usage_summary_counts_only_successful_tokens(cfg, router):
+    s = router.store
+    s.record("m", "x", False, 0.1,
+             usage={"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150})
+    s.record("m", "x", True, 0.1,
+             usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+    u = s.usage_summary()
+    assert (u["requests"], u["successful"], u["total_tokens"]) == (2, 1, 15)
+    assert u["by_model"]["m/x"]["total_tokens"] == 15
+
+
 def test_non_streaming_bad_usage_never_fails_the_completion(cfg, router, upstream):
     usage = {"prompt_tokens": float("inf"), "completion_tokens": float("nan"),
              "total_tokens": 1e30}

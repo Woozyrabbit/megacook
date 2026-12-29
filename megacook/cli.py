@@ -116,7 +116,7 @@ def main(argv=None):
 
                 def line(name, row):
                     r = {**empty, **(row or {})}
-                    tps = "-" if r["tokens_per_success"] is None else str(int(r["tokens_per_success"]))
+                    tps = "-" if r["tokens_per_success"] is None else f"{float(r['tokens_per_success']):.1f}"
                     print(f"{name:55} {r['requests']:7d} {r['successful']:7d} {r['total_tokens']:11d} "
                           f"{tps:>8} {r['prompt_tokens']:10d} {r['completion_tokens']:8d} "
                           f"{r['reasoning_tokens']:8d} {r['cached_tokens']:8d}")

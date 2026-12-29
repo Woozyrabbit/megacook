@@ -316,7 +316,8 @@ class Store:
         """Aggregate upstream-reported token usage (all retained rows)."""
         fields = ("prompt_tokens", "completion_tokens", "total_tokens",
                   "reasoning_tokens", "cached_tokens")
-        sums = ", ".join(f"COALESCE(SUM({f}),0) AS {f}" for f in fields)
+        sums = ", ".join(
+            f"COALESCE(SUM(CASE WHEN success=1 THEN {f} ELSE 0 END),0) AS {f}" for f in fields)
         query = ("SELECT COUNT(*) AS requests, COALESCE(SUM(success),0) AS successful, "
                  + sums + " FROM usage")
         grouped = ("SELECT model, COUNT(*) AS requests, COALESCE(SUM(success),0) AS successful, "
