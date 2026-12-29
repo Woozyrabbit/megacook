@@ -535,6 +535,10 @@ def test_cli_rank(cfg, tmp_path, capsys):
     p.write_text(text.replace("port = 8787", "port = 1"))
     p.chmod(0o444)
     conf.chmod(0o555)
-    assert main(["rank", "--config", str(p), "--json"]) == 0
+    os.environ["MEGACOOK_DEV_CONFIG"] = "1"
+    try:
+        assert main(["rank", "--config", str(p), "--json"]) == 0
+    finally:
+        os.environ.pop("MEGACOOK_DEV_CONFIG", None)
     conf.chmod(0o755)
     assert len(json.loads(capsys.readouterr().out)) == 6

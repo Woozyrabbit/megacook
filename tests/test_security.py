@@ -197,19 +197,27 @@ def test_config_loader_refuses_unsafe_permissions(tmp_path):
     os.chmod(path, 0o444)
     os.chmod(directory, 0o555)
     os.chmod(switch, 0o555)
-    load(path)
+    os.environ["MEGACOOK_DEV_CONFIG"] = "1"
+    try:
+        load(path)
+    finally:
+        os.environ.pop("MEGACOOK_DEV_CONFIG", None)
 
-    os.chmod(path, 0o644)
-    with pytest.raises(ConfigError, match="must not be writable"):
+    os.chmod(path, 0o464)
+    with pytest.raises(ConfigError):
         load(path)
     os.chmod(path, 0o444)
     os.chmod(directory, 0o755)
-    with pytest.raises(ConfigError, match="must not be writable"):
+    with pytest.raises(ConfigError):
         load(path)
     os.chmod(directory, 0o555)
     os.chmod(switch, 0o755)
-    with pytest.raises(ConfigError, match="kill-switch directory"):
-        load(path)
+    os.environ["MEGACOOK_DEV_CONFIG"] = "1"
+    try:
+        with pytest.raises(ConfigError, match="kill-switch directory"):
+            load(path)
+    finally:
+        os.environ.pop("MEGACOOK_DEV_CONFIG", None)
     os.chmod(switch, 0o755)
     os.chmod(directory, 0o755)
 

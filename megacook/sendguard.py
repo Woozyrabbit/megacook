@@ -15,6 +15,7 @@ import os
 import sqlite3
 import time
 from dataclasses import dataclass
+from email.header import decode_header
 from email.utils import getaddresses
 from pathlib import Path
 
@@ -152,7 +153,9 @@ class SendGuard:
         self.kill_switch_path = kill_switch_path
 
     def vet(self, message, idempotency_key) -> VettedMessage:
-        if kill_switch_active(self.kill_switch_path):
+        from .privacy import kill_switch_on
+        switch_cfg = {"security": {"kill_switch_path": self.kill_switch_path or "/etc/megacook/kill-switch"}}
+        if kill_switch_on(switch_cfg) or kill_switch_active(self.kill_switch_path):
             raise SendGuardError("kill switch is active; refusing all sends")
         if not isinstance(idempotency_key, str) or not idempotency_key.strip() or idempotency_key != idempotency_key.strip():
             raise SendGuardError("idempotency key is required and must be derived from the task id")
@@ -185,9 +188,29 @@ class SendGuard:
         )
 
 
+def _decoded_header_text(value: str) -> str:
+    parts = []
+    try:
+        decoded = decode_header(value)
+    except Exception:
+        return value
+    for chunk, charset in decoded:
+        if isinstance(chunk, bytes):
+            parts.append(chunk.decode(charset or "utf-8", "replace"))
+        else:
+            parts.append(chunk)
+    return "".join(parts)
+
+
 def reject_header_value(value, what) -> None:
-    if not isinstance(value, str) or "\r" in value or "\n" in value:
+    if not isinstance(value, str):
         raise SendGuardError(f"{what} must not contain CR or LF")
+    texts = [value, _decoded_header_text(value)]
+    for text in texts:
+        for ch in text:
+            code = ord(ch)
+            if ch in "\r\n\u2028\u2029\u0085" or code < 32 or 127 <= code <= 159:
+                raise SendGuardError(f"{what} must not contain CR or LF")
 
 
 def mime_bytes(vetted: VettedMessage) -> bytes:
