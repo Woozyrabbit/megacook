@@ -83,7 +83,7 @@ Groq has token-per-minute limits. megacook skips Groq and Cloudflare for request
 
 ## 5. TODO: fill in the Hermes adapter
 
-The exact Hermes kanban API/CLI was not known when this was built. Verify the following for your Hermes version, then edit `~/.config/megacook/config.toml`:
+The exact Hermes kanban API/CLI was not known when this was built. Verify the following for your Hermes version, then edit `/etc/megacook/config.toml`:
 
 ```toml
 [autoscaler.adapter]
