@@ -35,12 +35,12 @@ provider tiers and decides how many local agent workers the machine can afford t
    install -d -m 700 ~/.config/megacook
    (umask 077; touch ~/.config/megacook/env)   # add your free-tier keys, chmod 600
    bash install.sh
-   ~/.local/bin/megacook check-config
+   ~/.local/bin/megacook --config /etc/megacook/config.toml check-config
    ```
 
    `install.sh` creates a private venv under `~/.local/share/megacook`, installs the
-   systemd **user** services and backup timer, and writes
-   `~/.config/megacook/config.toml` if one does not already exist.
+   systemd **user** services and backup timer. Runtime configuration is the
+   root-owned `/etc/megacook/config.toml` described in INSTALL.md.
 4. Point your OpenAI-compatible client at `http://127.0.0.1:8787/v1` with model `auto`.
 5. Keep every provider account on its free or unbilled plan. megacook enforces its own
    request limits but cannot see usage from other clients or change provider billing.
