@@ -49,6 +49,7 @@ provider tiers and decides how many local agent workers the machine can afford t
 database in `~/.local/state/megacook`.
 
 See [PROVIDERS.md](PROVIDERS.md) for the configured providers, endpoints and limits.
+Cohere and Z.ai ship disabled. SambaNova is excluded because it requires payment.
 
 ## Development
 
