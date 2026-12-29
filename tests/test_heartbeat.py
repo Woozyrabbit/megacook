@@ -274,6 +274,8 @@ def test_peer_down_alerts_once_and_can_take_over_locally(cfg, tmp_path):
     clock.advance(15 * 6)
     node.tick()
     assert node.peer_status == "down"
+    for _ in range(5):
+        node.tick()
     assert takeover_out.read_text() == "local-takeover bigz"
     assert alert_log.read_text().splitlines() == ["peer-down:bigz"]
     node.tick()
