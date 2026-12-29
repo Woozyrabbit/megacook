@@ -574,8 +574,9 @@ def cmd_sign(d, rest, bot_arg=None):
     now = _as_ts(getattr(sp, "ts", None))
     ts = _iso(now)
     if sp.cmd in ("claim", "done", "release"):
-        if getattr(sp, "force", False):
-            raise Usage("claim --force cannot be pre-signed; the server rewrites its note", 2)
+        if getattr(sp, "force", False) or getattr(sp, "force_own_done", False):
+            raise Usage("claim --force/--force-own-done cannot be pre-signed; "
+                        "the server rewrites its note", 2)
         note = _clean_text("note", " ".join(sp.note), allow_empty=True)
         status = {"claim": "claimed", "done": "done", "release": "released"}[sp.cmd]
         entry = {"ts": ts, "bot": bot, "item": sp.item, "status": status, "note": note}
@@ -842,7 +843,7 @@ def cmd_active(d, bot, channel=None, handoff=None, ts=None, since=None,
 
 
 def cmd_claim(d, status, item, note, bot_arg=None, force=False, on_behalf=False,
-              ts=None, key_id=None, sig=None):
+              ts=None, key_id=None, sig=None, force_own_done=False):
     bot = _bot_from(bot_arg)
     now = _as_ts(ts)
     note = _clean_text("note", " ".join(note) if isinstance(note, (list, tuple)) else note,
@@ -856,7 +857,10 @@ def cmd_claim(d, status, item, note, bot_arg=None, force=False, on_behalf=False,
                 if live and holder != bot:
                     print(f"refused: token held by {holder} until {_iso(exp)}", file=sys.stderr)
                     return 11
-            c, why = _guard_block(_read_jsonl(_path(d, "claims.jsonl")), item, bot, now)
+            claims = _read_jsonl(_path(d, "claims.jsonl"))
+            c, why = _guard_block(claims, item, bot, now)
+            if c and not force and force_own_done and _own_done_only(claims, item, bot, now):
+                force = True
             if c and not force:
                 print(f"refused: {item} is {why} ({c.get('bot')} {c.get('status')} at "
                       f"{c.get('ts')}): {c.get('note', '')[:160]}", file=sys.stderr)
@@ -920,6 +924,33 @@ def _guard_block(claims, item, bot, now):
         if c.get("status") == "claimed" and c.get("bot") != bot:
             return c, "claimed by another bot" if bot else "claimed"
     return None, ""
+
+
+def _own_done_only(claims, item, bot, now):
+    """True when the only thing blocking a guarded claim is a `done` this bot wrote itself
+    in the 48h window (a rerun of its own goal).  Another bot's done, or another bot's
+    latest blanket claim, makes the blocker someone else's and the claim stays refused."""
+    if not bot:
+        return False
+    cutoff = now.timestamp() - CLAIM_WINDOW_SECONDS
+    latest = {}
+    own_done = False
+    for c in claims:
+        if c.get("item") != item:
+            continue
+        t = _parse(c.get("ts"))
+        if not t or t.timestamp() < cutoff:
+            continue
+        if c.get("status") == "done":
+            if c.get("bot") != bot:
+                return False
+            own_done = True
+            continue
+        latest[c.get("bot")] = c
+    if not own_done:
+        return False
+    return not any(c.get("status") == "claimed" and c.get("bot") != bot
+                   for c in latest.values())
 
 
 def cmd_guard(d, item, bot_arg=None, on_behalf=False):
@@ -1178,6 +1209,9 @@ def _build_parser():
         if name == "claim":
             c.add_argument("--force", action="store_true",
                            help="deliberate takeover of a guarded item; records a takeover note")
+            c.add_argument("--force-own-done", action="store_true", dest="force_own_done",
+                           help="reopen only a `done` this same bot wrote (a rerun); records a "
+                                "takeover; refused when anything else blocks")
             c.add_argument("--on-behalf", action="store_true",
                            help="also require the token (exit 11 when another bot holds it)")
         _add_sign_opts(c)
@@ -1269,6 +1303,7 @@ def main(argv=None):
             return cmd_claim(d, status, args.item, args.note, bot_arg=args.bot,
                              force=getattr(args, "force", False),
                              on_behalf=getattr(args, "on_behalf", False),
+                             force_own_done=getattr(args, "force_own_done", False),
                              ts=args.ts, key_id=args.key_id, sig=args.sig)
         if args.cmd == "status":
             return cmd_status(d, args.bot, args.doing, args.next)
