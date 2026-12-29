@@ -57,7 +57,7 @@ def test_unknown_role_uses_model_cap(router, upstream):
 
 def test_roles_config_validation():
     cfg = load(DEFAULT_TEMPLATE)
-    assert cfg["roles"] == {}
+    assert len(cfg["roles"]) == 13 and "helm" in cfg["roles"] and "receipt" in cfg["roles"]
     cfg["roles"] = {"research": {"max_output_tokens": 300, "reasoning_effort": "low"}}
     assert validate(cfg)["roles"]["research"]["max_output_tokens"] == 300
     bad = load(DEFAULT_TEMPLATE)
