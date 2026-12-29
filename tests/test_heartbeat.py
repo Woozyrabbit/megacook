@@ -286,6 +286,12 @@ def test_peer_down_alerts_once_and_can_take_over_locally(cfg, tmp_path):
     }
     env = {"MEGACOOK_HEARTBEAT_SECRET": SECRET, "OPENROUTER_API_KEY": "must-not-leak"}
     node = Heartbeat(loaded, env=env, clock=clock, health=lambda: {"router": "ok"})
+    peer = encode_message("bigz", clock(), 1, {
+        "router": "ok", "takeover_priority": "secondary", "takeover_enabled": False,
+    }, SECRET)
+    shared = Path(loaded["heartbeat"]["shared_dir"])
+    shared.mkdir(parents=True, exist_ok=True)
+    (shared / "bigz.json").write_text(json.dumps(peer))
     node.tick()
     clock.advance(15 * 6)
     node.tick()

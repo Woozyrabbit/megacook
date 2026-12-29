@@ -151,9 +151,13 @@ If the owner opts in to `takeover_command`, set `takeover_priority = "primary"` 
 exactly one node and `"secondary"` on the other. Only the primary may run takeover,
 and only after `down_threshold` consecutive confirmed misses. Heartbeats carry each
 node's role. If a node sees the peer also claim primary or also enable takeover, it
-disables local takeover and raises one alert. Identical configs leave both nodes
-secondary, so a partition cannot make both take over. `check-config` prints a
-split-brain warning when `takeover_command` is set.
+disables local takeover and raises one alert. That disablement is persisted and
+stays in force until the owner clears it. Takeover is refused until the peer's
+role has been verified from an HMAC heartbeat at least once; an unknown role
+means no takeover. A pair that has never exchanged heartbeats cannot fail over.
+Identical configs leave both nodes secondary, so a partition cannot make both
+take over. `check-config` prints a split-brain warning when `takeover_command`
+is set.
 
 Only one node should run a router that holds any given provider key. Put each key on
 one machine and leave that provider disabled (`enabled = false`) on the other node.
