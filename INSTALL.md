@@ -31,7 +31,6 @@ Fill only the providers you already have. Leave unused providers absent or empty
 
 ```ini
 OPENROUTER_API_KEY=
-NOUS_API_KEY=
 GROQ_API_KEY=
 CLOUDFLARE_API_TOKEN=
 CLOUDFLARE_ACCOUNT_ID=

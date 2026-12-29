@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 
 from .config import ConfigError, check_free
+from .config import provider_allowed
 from .store import model_key
 
 log = logging.getLogger("megacook")
@@ -343,6 +344,8 @@ class Router:
         for name, p in self.cfg["providers"].items():
             if not p.get("enabled", True):
                 continue
+            if not provider_allowed(name):
+                continue  # hard free allowlist — never list or route anything else
             for m in p.get("models", []):
                 if m.get("enabled", True):
                     check_free(name, m)

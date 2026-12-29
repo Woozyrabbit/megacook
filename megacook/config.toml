@@ -57,21 +57,8 @@ free = true
 rpm = 20
 daily = 50
 
-# Nous limits below are conservative assumptions, not published provider limits.
-[providers.nous]
-enabled = true
-base_url = "https://inference-api.nousresearch.com/v1"
-api_key_env = "NOUS_API_KEY"
-rpm = 5
-daily = 30
-reset_timezone = "UTC"
-reset_time = "00:00"
-
-[[providers.nous.models]]
-id = "upstage/solar-mini-4-5:free"
-free = true
-rpm = 5
-daily = 30
+# Nous is refused by the hard free allowlist in config.py: its ":free" model ids
+# bill the account's paid balance. A disabled [providers.nous] stanza is tolerated.
 
 # Groq limits are per model. Omit provider rpm/daily to sum the model limits.
 [providers.groq]

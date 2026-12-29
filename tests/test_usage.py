@@ -3,7 +3,7 @@ import pytest
 from megacook.router import RequestError, extract_usage
 
 OR = "recursive/flint-v1.1:free"
-NOUS = "upstage/solar-mini-4-5:free"
+GEMINI = "gemini-3.5-flash-lite"
 
 
 def request(model="auto", **kw):
@@ -77,16 +77,16 @@ def test_stream_without_usage_does_not_dilute_tokens_per_success(cfg, router, up
 def test_usage_aggregates_across_models(cfg, router, upstream):
     upstream.responses["openrouter"] = [{"body": completion(
         {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})}]
-    upstream.responses["nous"] = [{"body": completion(
+    upstream.responses["gemini"] = [{"body": completion(
         {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25})}]
     router.complete(request("openrouter/" + OR))
-    router.complete(request("nous/" + NOUS))
+    router.complete(request("gemini/" + GEMINI))
     summary = router.stats()["usage"]
     assert summary["requests"] == 2 and summary["successful"] == 2
     assert summary["total_tokens"] == 40
     assert summary["tokens_per_success"] == 20.0
     assert summary["by_model"]["openrouter/" + OR]["total_tokens"] == 15
-    assert summary["by_model"]["nous/" + NOUS]["total_tokens"] == 25
+    assert summary["by_model"]["gemini/" + GEMINI]["total_tokens"] == 25
 
 
 def test_failed_request_has_no_usage_row(cfg, router, upstream):

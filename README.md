@@ -5,7 +5,9 @@ It puts one OpenAI-compatible endpoint on `127.0.0.1:8787` in front of several f
 provider tiers and decides how many local agent workers the machine can afford to run.
 
 - **Free only by design.** Every configured model must be declared `free = true`, and
-  OpenRouter and Nous model IDs must end in `:free`. There is no paid-model fallback.
+  OpenRouter model IDs must end in `:free`. Providers outside the built-in free
+  allowlist (e.g. Nous, whose `:free` ids still bill a paid balance) are refused
+  outright — enabling one is a config error and the router never lists or routes it.
 - **Quota aware.** Per-provider requests-per-minute and daily limits, persistent token
   buckets, reset timezones and a local SQLite ledger. Failed upstream attempts count.
 - **Measured routing.** `auto` picks the best-ranked model from observed success rate and

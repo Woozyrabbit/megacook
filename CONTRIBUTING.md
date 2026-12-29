@@ -21,7 +21,8 @@ Two things will get a pull request closed regardless of quality:
    a free tier, do not add billing or payment code, and do not add an option that lets a
    paid model be routed.
 2. **Do not weaken the allowlist.** Every model must stay explicitly listed with
-   `free = true`, and OpenRouter/Nous model IDs must keep ending in `:free`. Do not relax
+   `free = true`, and OpenRouter model IDs must keep ending in `:free`. A provider
+   outside the built-in free allowlist (e.g. Nous) must stay refused. Do not relax
    that validation, add a wildcard or "any model" escape hatch, or disable the check for
    a provider.
 

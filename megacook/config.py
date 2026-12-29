@@ -9,14 +9,25 @@ from zoneinfo import ZoneInfo
 
 DEFAULT_TEMPLATE = Path(__file__).with_name("config.toml")
 
-# Only the documented official endpoints may receive provider credentials.
+# Built-in free providers. Only these documented endpoints may receive provider
+# credentials; the router refuses anything else (see PAID_PROVIDERS below).
 OFFICIAL = {
     "openrouter": "https://openrouter.ai/api/v1",
-    "nous": "https://inference-api.nousresearch.com/v1",
     "groq": "https://api.groq.com/openai/v1",
     "cloudflare": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
 }
+
+# Providers refused even with a ":free" model id: their ":free" models bill the
+# account's paid balance (Nous did, 2026-12-29 — a ":free" name is not proof).
+# A disabled stanza is tolerated in an existing config file, but enabling one is
+# a hard config error, and the router never lists or routes the provider.
+PAID_PROVIDERS = frozenset({"nous"})
+
+
+def provider_allowed(name: str) -> bool:
+    """The hard free allowlist: a built-in endpoint that is not a paid provider."""
+    return name in OFFICIAL and name not in PAID_PROVIDERS
 
 
 class ConfigError(ValueError):
@@ -24,12 +35,14 @@ class ConfigError(ValueError):
 
 
 def check_free(provider: str, model: dict) -> None:
+    if not provider_allowed(provider):
+        raise ConfigError(f"{provider}: provider is not on the free allowlist")
     mid = model.get("id")
     if not isinstance(mid, str) or not mid or mid != mid.strip() or any(c.isspace() for c in mid):
         raise ConfigError(f"{provider}: invalid model id")
     if model.get("free") is not True:
         raise ConfigError(f"{provider}/{mid}: model must be explicitly marked free = true")
-    if provider in ("openrouter", "nous"):
+    if provider == "openrouter":
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:free", mid):
             raise ConfigError(f"{provider}/{mid}: refused; only model ids ending in :free are allowed")
 
@@ -127,6 +140,12 @@ def validate(cfg: dict) -> dict:
         if not isinstance(providers, dict):
             raise ConfigError("providers must be a table")
         for name, p in providers.items():
+            if name in PAID_PROVIDERS:
+                if not isinstance(p, dict):
+                    raise ConfigError(f"providers.{name} must be a table")
+                if p.get("enabled", True):
+                    raise ConfigError(f"{name}: paid provider refused — not on the free allowlist")
+                continue  # disabled stanza: kept for reference, never routed
             if name not in OFFICIAL:
                 raise ConfigError(f"unknown provider {name}; allowed: {', '.join(OFFICIAL)}")
             if not isinstance(p.get("enabled", True), bool):
