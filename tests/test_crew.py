@@ -68,7 +68,7 @@ def test_safety_limits_are_in_every_system_prompt(cfg, tmp_path, keys):
                   coord_dir=tmp_path / "coord", run_id="crew-safety", now=T0)
     for c in client.calls:
         s = c["system"]
-        for needle in ("No sending to anyone except Zenith", "Never spend money",
+        for needle in ("No sending at all", "Never spend money",
                        "Never contact GP, DWP, council", "No secrets, credentials",
                        "captcha-solving services", "Hand acts only with explicit Helm approval"):
             assert needle in s, (c["role"], needle)
@@ -83,6 +83,8 @@ def test_independent_checkers_never_share_author_family(cfg, tmp_path, keys):
     assert cands and all(avail[m]["family"] != "openai-gpt-oss" for m in cands)
     cands = crew.role_candidates("receipt", cfg, exclude_families={"openai-gpt-oss"})
     assert cands and all(avail[m]["family"] != "openai-gpt-oss" for m in cands)
+    cands = crew.role_candidates("breaker", cfg, exclude_families={"openai-gpt-oss"})
+    assert cands and all(avail[m]["family"] != "openai-gpt-oss" for m in cands)
 
     client = FakeClient()
     res = crew.run_crew("independence goal", client, cfg=cfg,
@@ -90,7 +92,7 @@ def test_independent_checkers_never_share_author_family(cfg, tmp_path, keys):
                         run_id="crew-indep", now=T0)
     assert res["status"] == "complete"
     authors = {crew.model_family(c["model"]) for c in client.calls if c["role"] in ("helm", "forge")}
-    for role in ("wraith", "receipt"):
+    for role in (crew.INDEPENDENT_ROLES):
         used = [c["model"] for c in client.calls if c["role"] == role]
         assert used, role
         assert all(crew.model_family(m) not in authors for m in used), (role, used, authors)
@@ -105,7 +107,7 @@ def test_flow_order_artifacts_and_complete_claim(cfg, tmp_path, keys):
     assert res["status"] == "complete" and res["rounds"] == 1
     roles = [c["role"] for c in client.calls]
     assert roles == ["helm", "forge", "wraith", "breaker", "receipt", "helm"]
-    assert all(c["task_id"] == "crew-flow" for c in client.calls)
+    assert all(c["task_id"] == f"crew-flow:{c['role']}" for c in client.calls)
     for c in client.calls:
         if c["role"] in ("wraith", "breaker", "receipt"):
             assert "under 350 words" in c["user"], c["role"]
@@ -168,7 +170,7 @@ def test_failed_free_model_fails_over_within_candidates(cfg, tmp_path, keys):
     # authors ended on a gpt-oss family model; reviewers still left that family
     authors = {crew.model_family(c["model"]) for c in res["calls"]
                if c["role"] in ("helm", "forge") and c["ok"]}
-    for role in ("wraith", "receipt"):
+    for role in crew.INDEPENDENT_ROLES:
         used = [c["model"] for c in res["calls"] if c["role"] == role and c["ok"]]
         assert used and all(crew.model_family(m) not in authors for m in used)
 
@@ -192,3 +194,78 @@ def test_cli_roles_lists_all_thirteen(cfg, capsys, keys):
     for name in ("Helm", "Ledger", "Cartographer", "Raven", "Wraith", "Hand", "Forge",
                  "Circuit", "Kernel", "Breaker", "Ship", "Receipt", "Parallax"):
         assert name in out
+
+
+def test_verdict_and_decision_require_standalone_lines():
+    assert crew._verdict("text\nVERDICT: PASS\n") == ("PASS", None)
+    assert crew._verdict("text\n**VERDICT: BLOCK**\n")[0] == "BLOCK"
+    assert crew._verdict("text\nVERDICT: **BLOCK**\n")[0] == "BLOCK"
+    # a negated or inline mention must never unlock the gate
+    v, why = crew._verdict("Tests were never run, so I cannot give VERDICT: PASS until evidence exists.\n")
+    assert v == "BLOCK" and "inline" in why
+    v, why = crew._verdict("VERDICT: PASS\nlater\nVERDICT: BLOCK\n")
+    assert v == "BLOCK" and "multiple" in why
+    assert crew._decision("plain\nDECISION: GO\n")[0] == "GO"
+    assert crew._decision("I cannot say DECISION: GO without checkers.\n")[0] is None
+
+
+def test_roles_config_route_is_honoured(cfg, tmp_path, keys):
+    cfg["roles"]["helm"]["model"] = "cloudflare/@cf/openai/gpt-oss-20b"
+    assert crew.role_candidates("helm", cfg)[0] == "cloudflare/@cf/openai/gpt-oss-20b"
+    client = FakeClient()
+    crew.run_crew("route goal", client, cfg=cfg, out_root=tmp_path / "runs",
+                  coord_dir=tmp_path / "coord", run_id="crew-route", now=T0)
+    helm_first = [c for c in client.calls if c["role"] == "helm"][0]
+    assert helm_first["model"] == "cloudflare/@cf/openai/gpt-oss-20b"
+    # an author-family role route must not defeat checker independence
+    cfg["roles"]["wraith"]["model"] = "groq/openai/gpt-oss-120b"
+    assert "groq/openai/gpt-oss-120b" not in crew.role_candidates(
+        "wraith", cfg, exclude_families={"openai-gpt-oss"})
+
+
+def test_independence_checks_the_model_that_actually_answered(cfg, tmp_path, keys):
+    class AliasFirst(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.aliased = False
+
+        def complete(self, role, model, messages, task_id):
+            if role == "wraith" and not self.aliased:
+                self.aliased = True
+                return "# Wraith\nVERDICT: PASS\n", "groq/openai/gpt-oss-120b"
+            return super().complete(role, model, messages, task_id)
+
+    res = crew.run_crew("alias goal", AliasFirst(), cfg=cfg, out_root=tmp_path / "runs",
+                        coord_dir=tmp_path / "coord", run_id="crew-alias", now=T0)
+    assert res["status"] == "complete"
+    rejected = [c for c in res["calls"] if c["role"] == "wraith" and not c["ok"]]
+    assert rejected and rejected[0].get("error", "").startswith("independence:")
+    accepted = [c for c in res["calls"] if c["role"] == "wraith" and c["ok"]]
+    assert accepted and crew.model_family(accepted[0]["model"]) != "openai-gpt-oss"
+
+
+def test_final_coord_rc_is_folded_into_report(cfg, tmp_path, keys, monkeypatch):
+    real = crew._coord_action
+
+    def flaky(action, item, note, coord_dir=None):
+        if action == "done":
+            return 11
+        return real(action, item, note, coord_dir)
+
+    monkeypatch.setattr(crew, "_coord_action", flaky)
+    res = crew.run_crew("rc goal", FakeClient(), cfg=cfg, out_root=tmp_path / "runs",
+                        coord_dir=tmp_path / "coord", run_id="crew-rc", now=T0)
+    assert res["status"] == "complete"
+    assert res["coordinator"] == "claimed, final update failed (rc 11)"
+    report = (tmp_path / "runs" / "crew-rc" / "crew-report.md").read_text()
+    assert "final update failed (rc 11)" in report
+
+
+def test_role_prompts_are_packaged_resources():
+    from importlib import resources
+    from pathlib import Path
+    for slug in crew.ROLE_ORDER:
+        res = resources.files("megacook").joinpath("crew_roles", f"{slug}.md")
+        assert res.is_file(), slug
+    pyproject = Path(crew.__file__).resolve().parents[1] / "pyproject.toml"
+    assert "crew_roles/*.md" in pyproject.read_text()
