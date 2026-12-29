@@ -232,6 +232,36 @@ def normalise_messages(messages, opts):
     return messages if out is None else out
 
 
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
+
+
+def prefix_fingerprint(body):
+    """Fingerprint the cacheable prefix: leading system/developer messages + tools."""
+    messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+    head = []
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") in ("system", "developer"):
+            head.append(m)
+        else:
+            break
+    tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+    raw = json.dumps({"system": head, "tools": tools}, ensure_ascii=False)
+    canonical = json.dumps({"system": head, "tools": tools}, sort_keys=True,
+                           ensure_ascii=False, separators=(",", ":"))
+    text = json.dumps(head, ensure_ascii=False)
+    volatile = []
+    if TIMESTAMP_RE.search(text):
+        volatile.append("system_timestamp")
+    if UUID_RE.search(text):
+        volatile.append("system_uuid")
+    names = [(t.get("function", {}).get("name") if isinstance(t.get("function"), dict) else None)
+             if isinstance(t, dict) else None for t in tools]
+    return {"hash": hashlib.sha256(raw.encode()).hexdigest()[:24],
+            "canonical": hashlib.sha256(canonical.encode()).hexdigest()[:24],
+            "tool_names": names, "volatile": volatile}
+
+
 def raise_embedded(obj):
     if obj.get("error"):
         err = obj["error"]
@@ -373,7 +403,7 @@ class Router:
             )
         return payload, neurons
 
-    def complete(self, body, task_id=None, role=None):
+    def complete(self, body, task_id=None, role=None, session=None):
         if not isinstance(body, dict):
             raise RequestError(400, "request body must be a JSON object")
         requested = body.get("model", "auto")
@@ -393,6 +423,9 @@ class Router:
                 not isinstance(t, dict) or t.get("type") != "function" for t in tools
             ):
                 raise RequestError(400, "only client-side function tools are allowed")
+
+        if (self.cfg.get("prefix_guard") or {}).get("enabled", True):
+            self._check_prefix(body, session or task_id or "default")
 
         limits = self.cfg.get("limits") or {}
         max_attempts = int(limits.get("max_attempts_per_task", 6))
@@ -505,6 +538,34 @@ class Router:
             message += "; " + "; ".join(errors)
         raise RequestError(status, message, "no_free_model_available")
 
+    def _check_prefix(self, body, scope):
+        """Report-only stable-prefix guard: log when system+tools prefix changes per scope."""
+        cur = prefix_fingerprint(body)
+        key = f"prefix:{scope}"
+        prev_raw = self.store.get_state(key)
+        if prev_raw:
+            try:
+                prev = json.loads(prev_raw)
+            except ValueError:
+                prev = None
+            if isinstance(prev, dict) and prev.get("hash") != cur["hash"]:
+                reasons = []
+                if prev.get("canonical") != cur["canonical"]:
+                    if prev.get("tool_names") != cur["tool_names"]:
+                        same = sorted(prev.get("tool_names") or []) == sorted(cur["tool_names"])
+                        reasons.append("tool_order_change" if same else "tools_changed")
+                    else:
+                        reasons.append("system_changed")
+                    reasons.extend(cur["volatile"])
+                else:
+                    reasons.append("whitespace_or_key_order")
+                if not reasons:
+                    reasons = ["prefix_changed"]
+                self.store.record_prefix_change(scope, reasons)
+                log.info("prefix change scope=%s reasons=%s", scope, ",".join(reasons))
+        self.store.set_state(key, json.dumps({"hash": cur["hash"], "canonical": cur["canonical"],
+                                              "tool_names": cur["tool_names"]}))
+
     def _failure(self, provider, mid, latency, error, task_id=None, role=None):
         if isinstance(error, UpstreamError):
             status = error.status
@@ -544,6 +605,7 @@ class Router:
             "autoscaler": json.loads(auto) if auto else None,
             "usage": self.store.usage_summary(),
             "tasks": self.store.task_summary(),
+            "prefix": self.store.prefix_summary(),
         }
 
 
