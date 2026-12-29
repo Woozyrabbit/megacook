@@ -112,6 +112,10 @@ class Store:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
                 task_id TEXT NOT NULL, req_hash TEXT NOT NULL)
                 """)
+            db.execute("""CREATE TABLE IF NOT EXISTS prefix_changes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+                scope TEXT NOT NULL, reasons TEXT NOT NULL)
+                """)
             db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         if not initialised:
             self._write_marker(marker)
@@ -427,6 +431,28 @@ class Store:
         with self.tx() as db:
             return int(db.execute("SELECT COUNT(*) FROM task_requests WHERE task_id=? AND req_hash=?",
                                   (task_id, req_hash)).fetchone()[0])
+
+    def record_prefix_change(self, scope, reasons):
+        """Log a change of the cacheable prefix (system message + tools) for a scope."""
+        with self.tx() as db:
+            db.execute("INSERT INTO prefix_changes(ts,scope,reasons) VALUES(?,?,?)",
+                       (self.clock(), scope, ",".join(reasons)))
+            db.execute("DELETE FROM prefix_changes WHERE id <= "
+                       "(SELECT MAX(id) FROM prefix_changes) - 1000")
+
+    def prefix_summary(self, recent=10):
+        """Prefix-change report: total, counts by reason, latest rows."""
+        with self.tx() as db:
+            total = db.execute("SELECT COUNT(*) FROM prefix_changes").fetchone()[0]
+            by_reason = {}
+            for r in db.execute("SELECT reasons FROM prefix_changes").fetchall():
+                for reason in r["reasons"].split(","):
+                    by_reason[reason] = by_reason.get(reason, 0) + 1
+            rows = db.execute("SELECT ts, scope, reasons FROM prefix_changes "
+                              "ORDER BY id DESC LIMIT ?", (recent,)).fetchall()
+        return {"changes": int(total), "by_reason": by_reason,
+                "recent": [{"ts": r["ts"], "scope": r["scope"],
+                            "reasons": r["reasons"].split(",")} for r in rows]}
 
     def set_state(self, key, value):
         with self.tx() as db:

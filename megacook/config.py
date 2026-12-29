@@ -163,6 +163,16 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("tool_results.keep_fields must be a list of field names")
         cfg["tool_results"] = tr
 
+        pg = cfg.get("prefix_guard")
+        if pg is None:
+            pg = {}
+        if not isinstance(pg, dict):
+            raise ConfigError("prefix_guard must be a table")
+        pg.setdefault("enabled", True)
+        if not isinstance(pg["enabled"], bool):
+            raise ConfigError("prefix_guard.enabled must be boolean")
+        cfg["prefix_guard"] = pg
+
         providers = cfg["providers"]
         if not isinstance(providers, dict):
             raise ConfigError("providers must be a table")

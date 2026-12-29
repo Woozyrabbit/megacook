@@ -27,6 +27,10 @@ enabled = false
 compact_over_chars = 4000
 keep_fields = []
 
+# Report-only stable-prefix watcher (scope: X-Megacook-Session, else task id).
+[prefix_guard]
+enabled = true
+
 # OpenRouter limits are shared by ALL its free models.
 [providers.openrouter]
 enabled = true
