@@ -427,3 +427,76 @@ def test_explicit_remote_signature_and_rotation(zcenv, monkeypatch):
     assert ev["key"] == new_fp and zc._verify_entry(d, ev) == "signed-ok"
     assert any("key rotated for atlas" in (e.get("text") or "")
                for e in jl(d / "timeline.jsonl"))
+
+
+def test_installed_file_runs_directly_via_shebang(zcenv, tmp_path):
+    d, clock = zcenv
+    import shutil
+    import subprocess
+    src = zc.__file__
+    assert open(src, "rb").read().startswith(b"#!/usr/bin/env python3\n")
+    dst = tmp_path / "zc"
+    shutil.copyfile(src, dst)
+    os.chmod(dst, 0o755)
+    r = subprocess.run([str(dst), "--dir", str(d), "brief"], capture_output=True, text=True,
+                       env=dict(os.environ, ZC_KEY_DIR=str(tmp_path / "zckeys")))
+    assert r.returncode == 0 and "Jarvis brief" in r.stdout
+
+
+def test_sign_and_append_signed_roundtrip_with_guards(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "atlas")
+    assert zc.main(["--dir", str(d), "keygen", "atlas"]) == 0
+    assert zc.main(["--dir", str(d), "keygen", "sentinel"]) == 0
+    capsys.readouterr()
+
+    # sign builds the entry and writes nothing
+    assert zc.main(["--dir", str(d), "sign", "--bot", "atlas",
+                    "claim", "remote-item", "from my box"]) == 0
+    claim = json.loads(capsys.readouterr().out)
+    assert claim["bot"] == "atlas" and claim["item"] == "remote-item"
+    assert zc._verify_entry(d, claim) == "signed-ok"
+    assert not (d / "claims.jsonl").exists()
+
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(claim)]) == 0
+    assert jl(d / "claims.jsonl")[-1] == claim
+    capsys.readouterr()
+
+    # tampered after signing: refused rc 12, nothing written
+    bad = dict(claim, note="changed after signing")
+    before = (d / "claims.jsonl").read_text()
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(bad)]) == 12
+    assert (d / "claims.jsonl").read_text() == before
+    capsys.readouterr()
+
+    # another bot's valid signed claim on a guarded item: rc 10, nothing written
+    assert zc.main(["--dir", str(d), "sign", "--bot", "sentinel",
+                    "claim", "remote-item", "taking over"]) == 0
+    other = json.loads(capsys.readouterr().out)
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(other)]) == 10
+    assert jl(d / "claims.jsonl")[-1] == claim
+    capsys.readouterr()
+
+    # event via stdin uses the same path and verifies
+    assert zc.main(["--dir", str(d), "sign", "--bot", "atlas",
+                    "event", "signed via append"]) == 0
+    ev = capsys.readouterr().out.strip()
+    import io
+    monkeypatch.setattr("sys.stdin", io.StringIO(ev))
+    assert zc.main(["--dir", str(d), "append-signed", "-"]) == 0
+    assert zc._verify_entry(d, jl(d / "timeline.jsonl")[-1]) == "signed-ok"
+    capsys.readouterr()
+
+    # signed active entry appends; a second bot cannot take a live token
+    assert zc.main(["--dir", str(d), "sign", "--bot", "atlas", "active", "atlas"]) == 0
+    act = json.loads(capsys.readouterr().out)
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(act)]) == 0
+    assert zc._verify_entry(d, json.loads((d / "active.json").read_text())) == "signed-ok"
+    capsys.readouterr()
+    assert zc.main(["--dir", str(d), "sign", "--bot", "sentinel", "active", "sentinel"]) == 0
+    sact = json.loads(capsys.readouterr().out)
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(sact)]) == 3
+
+    # force claims cannot be pre-signed
+    assert zc.main(["--dir", str(d), "sign", "--bot", "atlas",
+                    "claim", "--force", "remote-item", "again"]) == 2
