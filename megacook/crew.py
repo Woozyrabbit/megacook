@@ -402,15 +402,18 @@ def run_crew(goal: str, client, *, cfg: dict, out_root=None, coord_dir=None,
             checks = [
                 ("wraith", "03", "You are Wraith, the challenger. Attack the plan and build: "
                  "unstated assumptions, contradicting evidence, cheaper/safer alternatives, "
-                 "risks. End with exactly one line VERDICT: PASS or VERDICT: BLOCK."),
+                 "risks. Keep the whole reply under 350 words. End with exactly one line "
+                 "VERDICT: PASS or VERDICT: BLOCK."),
                 ("breaker", "04", "You are Breaker, the falsifier. Try to break this build: "
                  "failure modes, missing tests, regressions, boundary and quota cases, unsafe "
-                 "assumptions. End with exactly one line VERDICT: PASS or VERDICT: BLOCK."),
+                 "assumptions. Keep the whole reply under 350 words. End with exactly one line "
+                 "VERDICT: PASS or VERDICT: BLOCK."),
                 ("receipt", "05", "You are Receipt, the reality check. Compare the build's "
                  "claims with the available evidence (goal and run artifacts only). PASS only "
                  "if every claim is either verified in the artifact text or explicitly marked "
                  "as a planned, testable step; BLOCK any claim of done work without proof. "
-                 "End with exactly one line VERDICT: PASS or VERDICT: BLOCK."),
+                 "Keep the whole reply under 350 words. End with exactly one line "
+                 "VERDICT: PASS or VERDICT: BLOCK."),
             ]
             feedback_parts = []
             for role, num, instruction in checks:
