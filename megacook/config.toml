@@ -21,6 +21,12 @@ latency_penalty = 0.30
 max_attempts_per_task = 6
 max_identical_requests_per_task = 3
 
+# One-time tool-result normalisation (deterministic, idempotent; default off).
+[tool_results]
+enabled = false
+compact_over_chars = 4000
+keep_fields = []
+
 # OpenRouter limits are shared by ALL its free models.
 [providers.openrouter]
 enabled = true

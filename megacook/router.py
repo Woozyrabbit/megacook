@@ -160,6 +160,56 @@ def task_hash(body):
     return hashlib.sha256(encoded).hexdigest()[:24]
 
 
+NORMALISED_MARKER = "[megacook: tool result compacted"
+
+
+def normalise_tool_result(content, opts):
+    """Deterministic, idempotent tool-result compaction with optional field projection.
+
+    Only JSON strings over compact_over_chars are touched: they are re-serialised
+    compactly, optionally projected to keep_fields, and a note is appended. A result
+    already normalised on an earlier turn is returned unchanged (byte-identical prefix).
+    """
+    if not isinstance(content, str) or NORMALISED_MARKER in content:
+        return content
+    limit = opts.get("compact_over_chars", 4000)
+    if len(content) <= limit:
+        return content
+    try:
+        obj = json.loads(content.strip())
+    except ValueError:
+        return content
+    if not isinstance(obj, (dict, list)):
+        return content
+    fields = opts.get("keep_fields") or []
+    if fields:
+        if isinstance(obj, dict):
+            projected = {k: obj[k] for k in fields if k in obj}
+            if projected:
+                obj = projected
+        elif obj and all(isinstance(x, dict) for x in obj):
+            obj = [{k: x[k] for k in fields if k in x} for x in obj]
+    compact = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+    if len(compact) >= len(content):
+        return content
+    return f"{compact}\n{NORMALISED_MARKER} JSON {len(content)}->{len(compact)} chars]"
+
+
+def normalise_messages(messages, opts):
+    """Apply normalise_tool_result to role=tool messages; returns a new list only if changed."""
+    out = None
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict) or m.get("role") != "tool":
+            continue
+        content = m.get("content")
+        new = normalise_tool_result(content, opts)
+        if new != content:
+            if out is None:
+                out = list(messages)
+            out[i] = {**m, "content": new}
+    return messages if out is None else out
+
+
 def raise_embedded(obj):
     if obj.get("error"):
         err = obj["error"]
@@ -285,6 +335,9 @@ class Router:
         output = min([cap] + requested)
         payload.pop("max_completion_tokens", None)
         payload["max_tokens"] = output
+        opts = self.cfg.get("tool_results") or {}
+        if opts.get("enabled") and isinstance(payload.get("messages"), list):
+            payload["messages"] = normalise_messages(payload["messages"], opts)
         encoded = json.dumps(payload, ensure_ascii=False).encode()
         if m.get("max_request_bytes") and len(encoded) > m["max_request_bytes"]:
             return None
