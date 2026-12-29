@@ -500,3 +500,32 @@ def test_sign_and_append_signed_roundtrip_with_guards(zcenv, monkeypatch, capsys
     # force claims cannot be pre-signed
     assert zc.main(["--dir", str(d), "sign", "--bot", "atlas",
                     "claim", "--force", "remote-item", "again"]) == 2
+
+
+def test_force_own_done_takes_over_only_own_done(zcenv, monkeypatch):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "done", "own-goal", "finished once"]) == 0
+    # a plain claim is still refused: a done stays sticky for everyone, its author included
+    assert zc.main(["--dir", str(d), "claim", "own-goal", "again"]) == 10
+    # --force-own-done reopens the caller's own done and records the takeover
+    assert zc.main(["--dir", str(d), "claim", "--force-own-done", "own-goal", "rerun"]) == 0
+    last = jl(d / "claims.jsonl")[-1]
+    assert last["status"] == "claimed" and last["note"].startswith("takeover: ")
+    assert jl(d / "timeline.jsonl")[-1]["kind"] == "takeover"
+    # another bot's done is not reopened by the same flag
+    monkeypatch.setenv("ZC_BOT", "sentinel")
+    assert zc.main(["--dir", str(d), "done", "other-goal", "sentinel finished"]) == 0
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "claim", "--force-own-done", "other-goal", "try"]) == 10
+    # an own done beside another bot's live claim is not "own done only": refused, nothing written
+    monkeypatch.setenv("ZC_BOT", "sentinel")
+    assert zc.main(["--dir", str(d), "claim", "mixed-goal", "sentinel is on it"]) == 0
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "done", "mixed-goal", "bigz finished"]) == 0
+    n = len(jl(d / "claims.jsonl"))
+    assert zc.main(["--dir", str(d), "claim", "--force-own-done", "mixed-goal", "try"]) == 10
+    assert len(jl(d / "claims.jsonl")) == n
+    # the flag cannot be pre-signed either (the server rewrites the takeover note)
+    assert zc.main(["--dir", str(d), "sign", "--bot", "bigz",
+                    "claim", "--force-own-done", "own-goal", "x"]) == 2
