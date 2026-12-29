@@ -417,7 +417,8 @@ def run_crew(goal: str, client, *, cfg: dict, out_root=None, coord_dir=None,
                           "seconds": round(time.monotonic() - t0, 2),
                           "chars": len(text)})
             return text, used
-        raise CrewError(f"no free model answered for {role}: {type(last).__name__}")
+        detail = f"{type(last).__name__}: {last}" if last is not None else "no candidates"
+        raise CrewError(f"no free model answered for {role}: {detail}")
 
     try:
         write("00-goal.md", "# Goal\n\n" + goal)
