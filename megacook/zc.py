@@ -560,6 +560,174 @@ def cmd_rotate_key(d, bot_arg=None):
     return 0
 
 
+def cmd_sign(d, rest, bot_arg=None):
+    """Print a signed entry for a write command without touching the ledger.
+
+    Runs on the bot's own machine (where its private key is).  The printed JSON line is
+    fed to `zc append-signed`.  Guard/token rules are enforced when appending.
+    """
+    sp = _build_parser().parse_args(list(rest))
+    if sp.cmd in (None, "sign", "append-signed", "verify", "keygen", "register-key",
+                  "rotate-key", "brief", "guard", "token-check", "status"):
+        raise Usage("sign supports claim, done, release, event, handoff, review, active", 2)
+    bot = _bot_from(sp.bot or bot_arg)
+    now = _as_ts(getattr(sp, "ts", None))
+    ts = _iso(now)
+    if sp.cmd in ("claim", "done", "release"):
+        if getattr(sp, "force", False):
+            raise Usage("claim --force cannot be pre-signed; the server rewrites its note", 2)
+        note = _clean_text("note", " ".join(sp.note), allow_empty=True)
+        status = {"claim": "claimed", "done": "done", "release": "released"}[sp.cmd]
+        entry = {"ts": ts, "bot": bot, "item": sp.item, "status": status, "note": note}
+    elif sp.cmd == "event":
+        entry = {"ts": ts, "bot": bot, "kind": "event",
+                 "text": _clean_text("event", " ".join(sp.text))}
+    elif sp.cmd == "handoff":
+        entry = {"ts": ts, "bot": bot, "kind": "handoff",
+                 "text": _clean_handoff(" ".join(sp.text))}
+    elif sp.cmd == "review":
+        entry = {"ts": ts, "bot": bot, "date": ts[:10],
+                 "did": _clean_text("did", sp.did),
+                 "failed": _clean_text("failed", sp.failed),
+                 "improvement": _clean_text("improvement", sp.improvement)}
+    else:  # active
+        since = sp.since if getattr(sp, "since", None) else ts
+        if _parse(since) is None:
+            raise Usage("bad --since (want YYYY-MM-DDTHH:MM:SSZ)", 2)
+        if sp.bot and sp.bot != bot:
+            raise Usage("active bot mismatch", 2)
+        entry = {"holder": bot, "since": since,
+                 "expires": _iso(now + timedelta(seconds=TOKEN_TTL_SECONDS)),
+                 "channel": sp.channel or "shell"}
+    seed = _load_private(bot)
+    if seed is None:
+        raise Usage(f"no private key for {bot} at {_priv_path(bot)}; run zc keygen {bot}", 2)
+    entry["key"] = _fingerprint(ed_public(seed))
+    entry["sig"] = base64.b64encode(ed_sign(seed, canonical(entry))).decode("ascii")
+    print(json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+def cmd_append_signed(d, payload="", on_behalf=False, bot_arg=None):
+    """Verify a signed entry from `zc sign` and append it under the lock.
+
+    Unlike ordinary writes (where verification is advisory), this path requires a valid
+    signature for a key registered to the entry's bot; anything else is refused rc 12
+    and nothing is written.  Guard and token rules still apply (rc 10 / rc 11 / rc 3).
+    """
+    text = payload
+    if text in ("", "-"):
+        text = sys.stdin.read()
+    try:
+        entry = json.loads(text.strip())
+    except ValueError:
+        print("refused: not a JSON entry", file=sys.stderr)
+        return 12
+    if not isinstance(entry, dict):
+        print("refused: entry must be a JSON object", file=sys.stderr)
+        return 12
+    bot = entry.get("bot") or entry.get("holder")
+    if bot not in BOTS:
+        print("refused: unknown bot", file=sys.stderr)
+        return 12
+    if _verify_entry(d, entry) != "signed-ok":
+        print("refused: signature is not valid for a key registered to "
+              f"{bot} (appended nothing)", file=sys.stderr)
+        return 12
+    if bot_arg and _bot_from(bot_arg) != bot:
+        print("refused: entry bot does not match --bot", file=sys.stderr)
+        return 12
+    if "item" in entry and entry.get("status") in ("claimed", "done", "released"):
+        kind = "claims"
+        need = {"ts", "bot", "item", "status", "note", "key", "sig"}
+        if set(entry) != need or not isinstance(entry.get("note"), str):
+            print("refused: malformed claim entry", file=sys.stderr)
+            return 12
+    elif entry.get("kind") in ("event", "handoff"):
+        kind = "timeline"
+        need = {"ts", "bot", "kind", "text", "key", "sig"}
+        if set(entry) != need or not isinstance(entry.get("text"), str):
+            print("refused: malformed timeline entry", file=sys.stderr)
+            return 12
+    elif "did" in entry:
+        kind = "reviews"
+        need = {"ts", "bot", "date", "did", "failed", "improvement", "key", "sig"}
+        if set(entry) != need:
+            print("refused: malformed review entry", file=sys.stderr)
+            return 12
+    elif "holder" in entry:
+        kind = "active"
+        need = {"holder", "since", "expires", "channel", "key", "sig"}
+        if set(entry) != need:
+            print("refused: malformed active entry", file=sys.stderr)
+            return 12
+    else:
+        print("refused: unrecognised entry shape", file=sys.stderr)
+        return 12
+    if kind == "active":
+        now = _now()
+    else:
+        now = _parse(entry.get("ts"))
+        if now is None:
+            print("refused: missing or bad ts", file=sys.stderr)
+            return 12
+
+    with _lock(d):
+        if kind == "claims" and entry["status"] == "claimed":
+            if on_behalf:
+                holder, exp, live = _token_state(d, now)
+                if live and holder != bot:
+                    print(f"refused: token held by {holder} until {_iso(exp)}", file=sys.stderr)
+                    return 11
+            c, why = _guard_block(_read_jsonl(_path(d, "claims.jsonl")), entry["item"], bot, now)
+            if c:
+                print(f"refused: {entry['item']} is {why} ({c.get('bot')} {c.get('status')} at "
+                      f"{c.get('ts')}): {str(c.get('note', ''))[:160]}", file=sys.stderr)
+                return 10
+        if kind == "active":
+            act = _read_json(_path(d, "active.json"), {}) or {}
+            holder = act.get("holder")
+            exp = _parse(act.get("expires"))
+            live = bool(holder in BOTS and exp and exp > now)
+            if live and holder != bot:
+                print(f"refused: token held by {holder} until {_iso(exp)}", file=sys.stderr)
+                return 3
+            e_since = _parse(entry.get("since"))
+            e_exp = _parse(entry.get("expires"))
+            if e_since is None or e_exp is None or not (e_since <= e_exp and e_exp > now
+                    and e_exp <= now + timedelta(seconds=TOKEN_TTL_SECONDS + 120)):
+                print("refused: active since/expires out of range", file=sys.stderr)
+                return 12
+            if holder == bot and live:
+                if entry["since"] != act.get("since"):
+                    print("refused: token renewal must keep the existing since; re-sign with "
+                          f"--since {act.get('since')}", file=sys.stderr)
+                    return 12
+            elif abs((e_since - now).total_seconds()) > 300:
+                print("refused: a new token's since must be within 5 min of now", file=sys.stderr)
+                return 12
+            _write_json(_path(d, "active.json"), entry)
+            board = _board(d)
+            _touch(board, bot, now)
+            _write_json(_path(d, "board.json"), board)
+            print(f"appended signed active {bot}")
+            return 0
+        if kind == "claims":
+            _append_jsonl(_path(d, "claims.jsonl"), entry)
+            msg = f"appended signed {entry['status']} {entry['item']}"
+        elif kind == "timeline":
+            _append_jsonl(_path(d, "timeline.jsonl"), entry)
+            msg = f"appended signed {entry['kind']}"
+        else:
+            _append_jsonl(_path(d, "reviews.jsonl"), entry)
+            msg = "appended signed review"
+        board = _board(d)
+        _touch(board, bot, now)
+        _write_json(_path(d, "board.json"), board)
+    print(msg)
+    return 0
+
+
 def cmd_verify(d, as_json=False):
     if os.path.isdir(d):
         results, counts = _verify_counts(d)
@@ -1053,6 +1221,14 @@ def _build_parser():
     v = sub.add_parser("verify", help="verify signatures on the ledger (advisory)")
     v.add_argument("--json", action="store_true", dest="as_json")
 
+    sg = sub.add_parser("sign", help="print a signed entry for a write command; does not write")
+    sg.add_argument("entry_args", nargs=argparse.REMAINDER)
+
+    ap = sub.add_parser("append-signed", help="verify a signed entry and append it under the lock")
+    ap.add_argument("entry", nargs="?", default="-", help="signed JSON string, or - for stdin")
+    ap.add_argument("--on-behalf", action="store_true",
+                    help="also require the token when appending a claim")
+
     sub.add_parser("brief", help="print the 15-line summary")
     return p
 
@@ -1064,8 +1240,25 @@ def _add_sign_opts(sp):
 
 
 def main(argv=None):
+    raw = list(sys.argv[1:] if argv is None else argv)
+    # `zc [--dir D] [--bot B] sign <write args...>` is handled before argparse so the
+    # write args (and a --bot after sign) are passed through verbatim to a second parse.
+    i = 0
+    gdir = gbot = None
+    while i < len(raw) and raw[i] in ("--dir", "--bot") and i + 1 < len(raw):
+        if raw[i] == "--dir":
+            gdir = raw[i + 1]
+        else:
+            gbot = raw[i + 1]
+        i += 2
+    if i < len(raw) and raw[i] == "sign":
+        try:
+            return cmd_sign(gdir or default_dir(), raw[i + 1:], bot_arg=gbot)
+        except Usage as e:
+            print(f"zc: {e}", file=sys.stderr)
+            return e.code
     p = _build_parser()
-    args = p.parse_args(argv)
+    args = p.parse_args(raw)
     d = args.dir or default_dir()
     try:
         if args.cmd == "active":
@@ -1100,6 +1293,11 @@ def main(argv=None):
             return cmd_rotate_key(d, args.bot)
         if args.cmd == "verify":
             return cmd_verify(d, as_json=args.as_json)
+        if args.cmd == "sign":
+            return cmd_sign(d, args.entry_args, bot_arg=args.bot)
+        if args.cmd == "append-signed":
+            return cmd_append_signed(d, args.entry, on_behalf=args.on_behalf,
+                                     bot_arg=args.bot)
         if args.cmd == "brief":
             return cmd_brief(d, bot_arg=args.bot)
     except Usage as e:
