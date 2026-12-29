@@ -5,7 +5,7 @@ from .privacy import header_map, message_texts
 TASK_CLASSES = (
     "code", "long_context", "reasoning", "chat",
     "drafting", "summarising", "extraction", "second_opinion", "review",
-    "routing", "approval", "review_gate", "security",
+    "routing", "approval", "review_gate", "security", "feedback", "rating",
 )
 
 DECISION_CLASSES = frozenset({"routing", "approval", "review_gate", "security"})

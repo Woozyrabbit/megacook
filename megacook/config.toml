@@ -148,7 +148,8 @@ api_key_env = "COHERE_API_KEY"
 rpm = 10
 daily = 500
 monthly = 500
-allowed_classes = ["second_opinion", "review"]
+allowed_classes = ["code", "review", "second_opinion"]
+no_personal_context = true
 reset_timezone = "UTC"
 reset_time = "00:00"
 
@@ -180,6 +181,7 @@ rpm = 5
 daily = 200
 max_concurrency = 1
 allowed_classes = ["drafting", "summarising", "extraction"]
+no_personal_context = true
 reset_timezone = "UTC"
 reset_time = "00:00"
 

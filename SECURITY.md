@@ -25,6 +25,7 @@ enforced by the router.
   one deduplicated log alert. The kill switch blocks these send-type tool calls as part of
   refusing external model calls. `security.send_tool_strict` (default off) also refuses a
   request whose tool definitions include a send tool.
+- **No-personal-context gate.** Cohere and Z.ai have `no_personal_context = true`. Those providers receive a request only when the caller labels the content source as `code`, `technical` or `public_doc`, sets no email/messages/memory/person/contact marker, the request passes the denylist, and it is not private-tagged. Missing or unknown labels fail closed. There is no fallback onto these providers. The gate relies on honest caller labels.
 - **Private request routing.** A request tagged private (`X-Megacook-Trust: private`,
   `X-Megacook-Private`, metadata, or a content match against the redaction denylist or
   `private_markers`) is sent only to `security.private_providers`. If that list is empty

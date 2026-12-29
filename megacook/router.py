@@ -15,7 +15,8 @@ import urllib.request
 from .cache import Inflight, ResponseCache, cache_key, cache_opt_out
 from .config import ConfigError, check_free
 from .privacy import (
-    agent_identity, classify_trust, kill_switch_on, load_denylist, redact_messages,
+    agent_identity, classify_trust, kill_switch_on, load_denylist, no_personal_context_ok,
+    redact_messages,
 )
 from .routing import classify_task, order_for_task, provider_allows
 from .sendtools import (
@@ -645,6 +646,19 @@ class Router:
                 raise RequestError(
                     403, "private request refused: no allowlisted provider is available",
                     "private_provider_required")
+        gated = []
+        for provider, mid in candidates:
+            spec = self.cfg["providers"].get(provider) or {}
+            if spec.get("no_personal_context") and not no_personal_context_ok(body, headers, self.cfg, trust):
+                continue
+            if provider == "zai" and task in ("feedback", "rating"):
+                continue
+            gated.append((provider, mid))
+        candidates = gated
+        if not candidates:
+            raise RequestError(
+                403, "request refused: provider requires a non-personal content label",
+                "personal_context_refused")
 
         streaming = work.get("stream", False)
         cache_cfg = self.cfg.get("cache") or {}

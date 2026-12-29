@@ -85,6 +85,60 @@ def content_private(body, cfg) -> bool:
     return False
 
 
+ALLOWED_CONTENT_SOURCES = frozenset({"code", "technical", "public_doc"})
+PERSONAL_SOURCE_MARKERS = frozenset({
+    "email", "messages", "message", "memory", "memory_derived", "person",
+    "contact", "contacts", "personal",
+})
+
+
+def content_source_label(body, headers) -> str:
+    h = header_map(headers)
+    value = h.get("x-megacook-content-source")
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower().replace("-", "_")
+    meta = body.get("metadata") if isinstance(body, dict) else None
+    if isinstance(meta, dict):
+        source = meta.get("content_source") or meta.get("source_label")
+        if isinstance(source, str) and source.strip():
+            return source.strip().lower().replace("-", "_")
+    return ""
+
+
+def personal_source_markers(body, headers) -> set[str]:
+    found = set()
+    h = header_map(headers)
+    raw = h.get("x-megacook-source-markers") or h.get("x-megacook-sources") or ""
+    if isinstance(raw, str) and raw.strip():
+        found.update(part.strip().lower().replace("-", "_") for part in raw.split(",") if part.strip())
+    meta = body.get("metadata") if isinstance(body, dict) else None
+    if isinstance(meta, dict):
+        for key in ("source_markers", "sources", "content_markers"):
+            value = meta.get(key)
+            if isinstance(value, str) and value.strip():
+                found.update(part.strip().lower().replace("-", "_") for part in value.split(",") if part.strip())
+            elif isinstance(value, list):
+                found.update(str(item).strip().lower().replace("-", "_") for item in value if str(item).strip())
+        if meta.get("memory") or meta.get("memory_derived"):
+            found.add("memory")
+    return found
+
+
+def no_personal_context_ok(body, headers, cfg, trust) -> bool:
+    if trust == "private" or tagged_private(body, headers) or content_private(body, cfg):
+        return False
+    label = content_source_label(body, headers)
+    if label not in ALLOWED_CONTENT_SOURCES:
+        return False
+    markers = personal_source_markers(body, headers)
+    if markers & PERSONAL_SOURCE_MARKERS:
+        return False
+    if markers - ALLOWED_CONTENT_SOURCES:
+        # Unknown markers fail closed.
+        return False
+    return True
+
+
 def classify_trust(body, headers, cfg) -> str:
     if tagged_private(body, headers) or content_private(body, cfg):
         return "private"
