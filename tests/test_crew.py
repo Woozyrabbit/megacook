@@ -265,10 +265,10 @@ def test_independence_checks_the_model_that_actually_answered(cfg, tmp_path, key
 def test_final_coord_rc_is_folded_into_report(cfg, tmp_path, keys, monkeypatch):
     real = crew._coord_action
 
-    def flaky(action, item, note, coord_dir=None):
+    def flaky(action, item, note, coord_dir=None, **kw):
         if action == "done":
             return 11
-        return real(action, item, note, coord_dir)
+        return real(action, item, note, coord_dir, **kw)
 
     monkeypatch.setattr(crew, "_coord_action", flaky)
     res = crew.run_crew("rc goal", FakeClient(), cfg=cfg, out_root=tmp_path / "runs",
@@ -299,3 +299,32 @@ def test_role_prompts_are_packaged_resources():
         assert res.is_file(), slug
     pyproject = Path(crew.__file__).resolve().parents[1] / "pyproject.toml"
     assert "crew_roles/*.md" in pyproject.read_text()
+
+
+def test_completed_goal_rerun_by_same_bot_is_allowed(cfg, tmp_path, keys):
+    coord = tmp_path / "coord"
+    out = tmp_path / "runs"
+    first = crew.run_crew("dim lighting", FakeClient(), cfg=cfg, out_root=out,
+                          coord_dir=coord, run_id="crew-rerun-1", now=T0)
+    assert first["status"] == "complete" and first["coordinator"] == "claimed, done"
+    second = crew.run_crew("dim lighting", FakeClient(), cfg=cfg, out_root=out,
+                           coord_dir=coord, run_id="crew-rerun-2", now=T0)
+    assert second["status"] == "complete" and second["coordinator"] == "claimed, done"
+    claims = [json.loads(x) for x in (coord / "claims.jsonl").read_text().splitlines()]
+    assert [(c["status"], c["bot"]) for c in claims] == [
+        ("claimed", "bigz"), ("done", "bigz"), ("claimed", "bigz"), ("done", "bigz")]
+    assert claims[2]["note"].startswith("takeover: ")
+    timeline = [json.loads(x) for x in (coord / "timeline.jsonl").read_text().splitlines()]
+    assert any(t.get("kind") == "takeover" for t in timeline)
+
+
+def test_another_bots_done_still_blocks_the_rerun(cfg, tmp_path, keys):
+    coord = tmp_path / "coord"
+    item = crew.coord_item("dim lighting")
+    assert zc.main(["--bot", "sentinel", "--dir", str(coord), "done", item,
+                    "sentinel finished"]) == 0
+    with pytest.raises(crew.CrewError, match="claimed or recently done"):
+        crew.run_crew("dim lighting", FakeClient(), cfg=cfg, out_root=tmp_path / "runs",
+                      coord_dir=coord, run_id="crew-other-done", now=T0)
+    claims = [json.loads(x) for x in (coord / "claims.jsonl").read_text().splitlines()]
+    assert len(claims) == 1 and claims[0]["bot"] == "sentinel"
