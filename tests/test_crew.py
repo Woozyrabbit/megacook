@@ -106,6 +106,9 @@ def test_flow_order_artifacts_and_complete_claim(cfg, tmp_path, keys):
     roles = [c["role"] for c in client.calls]
     assert roles == ["helm", "forge", "wraith", "breaker", "receipt", "helm"]
     assert all(c["task_id"] == "crew-flow" for c in client.calls)
+    for c in client.calls:
+        if c["role"] in ("wraith", "breaker", "receipt"):
+            assert "under 350 words" in c["user"], c["role"]
     out = tmp_path / "runs" / "crew-flow"
     for name in ("00-goal.md", "01-helm-plan.md", "02-forge-build-r1.md", "03-wraith-r1.md",
                  "04-breaker-r1.md", "05-receipt-r1.md", "06-helm-decision.md",
