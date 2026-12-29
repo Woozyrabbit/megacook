@@ -112,14 +112,14 @@ def main(argv=None):
             return 0
         if args.command == "restore":
             from .backup import BackupError, assert_owner_restore, list_backups, restore
-            assert_owner_restore(cfg, args.i_am_owner)
+            assert_owner_restore(cfg, args.i_am_owner, require_tty=True)
             snap = args.restore_from
             if args.latest or not snap:
                 snaps = list_backups(cfg)
                 if not snaps:
                     raise BackupError("no backups available to restore")
                 snap = snaps[-1]
-            restore(cfg, snap, config_path(args.config))
+            restore(cfg, snap, config_path(args.config), owner=True)
             print(f"restored {snap}")
             return 0
         if args.command == "verify":

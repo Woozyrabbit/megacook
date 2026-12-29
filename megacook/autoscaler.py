@@ -136,6 +136,10 @@ def make_adapter(cfg) -> WorkerAdapter:
     hidden = set()
     for p in cfg.get("providers", {}).values():
         hidden.update(p[k] for k in ("api_key_env", "account_id_env") if k in p)
+    heartbeat = cfg.get("heartbeat") or {}
+    if heartbeat.get("secret_env"):
+        hidden.add(heartbeat["secret_env"])
+    hidden.add("MEGACOOK_HEARTBEAT_SECRET")
     adapter = GenericAdapter({**a, "_secret_names": sorted(hidden)})
     adapter.validate()
     return adapter

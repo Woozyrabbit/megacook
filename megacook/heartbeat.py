@@ -47,8 +47,14 @@ def decode_message(message, secret, now, max_skew, expected_node) -> dict:
     mac = message.get("mac")
     if not isinstance(mac, str) or not mac:
         raise HeartbeatError("heartbeat mac missing")
+    if not mac.isascii() or not expected_node.isascii():
+        raise HeartbeatError("heartbeat mac mismatch")
     expected = sign_payload(message, secret)
-    if not hmac.compare_digest(mac, expected):
+    try:
+        matched = hmac.compare_digest(mac, expected)
+    except (TypeError, ValueError):
+        raise HeartbeatError("heartbeat mac mismatch") from None
+    if not matched:
         raise HeartbeatError("heartbeat mac mismatch")
     node_id = message.get("node_id")
     if node_id != expected_node:
@@ -100,7 +106,7 @@ class FileTransport:
 
     def fetch_peer(self):
         path = self.dir / f"{self.peer_id}.json"
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             return None
         try:
             return json.loads(path.read_text())
@@ -114,7 +120,7 @@ class Heartbeat:
         self.h = cfg["heartbeat"]
         self.env = os.environ if env is None else env
         self.clock = clock
-        self.health = health or (lambda: {})
+        self.health = health
         self.seq = 0
         self.peer_status = "disabled" if not self.h.get("enabled") else "unknown"
         self.last_peer_ts = None
@@ -135,6 +141,52 @@ class Heartbeat:
         else:
             self.secret = ""
         self.transport = FileTransport(self.h["shared_dir"], self.h["node_id"], self.h["peer_id"])
+        self.last_peer_status = {}
+        self.fresh_peer = False
+        self.down_ticks = 0
+        self._load_state()
+
+    def _state_path(self):
+        directory = Path(self.cfg["server"]["state_dir"]).expanduser()
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return directory / f"heartbeat-state-{self.h['node_id']}.json"
+
+    def _load_state(self):
+        path = self._state_path()
+        if path.is_symlink() or not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        try:
+            self.seq = max(self.seq, int(data.get("seq", 0)))
+            self.last_peer_seq = int(data.get("peer_seq", 0))
+            ts = data.get("peer_ts")
+            self.last_peer_ts = None if ts is None else float(ts)
+        except (TypeError, ValueError):
+            return
+
+    def _save_state(self):
+        path = self._state_path()
+        payload = {"seq": self.seq, "peer_seq": self.last_peer_seq, "peer_ts": self.last_peer_ts}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, sort_keys=True) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+
+    def _probe_health(self):
+        if self.health is not None:
+            try:
+                return self.health() or {}
+            except Exception:
+                return {"router": "down"}
+        from .health import check_router
+        result = check_router(self.cfg)
+        return {"router": result["status"]}
 
     @property
     def server_port(self):
@@ -188,7 +240,7 @@ class Heartbeat:
                     decoded = decode_message(
                         body, node.secret, now=node.clock(),
                         max_skew=node.h["max_skew_seconds"], expected_node=node.h["peer_id"])
-                except HeartbeatError:
+                except (HeartbeatError, TypeError, ValueError):
                     self._send(401, {"error": "unauthenticated heartbeat"})
                     return
                 node._accept_peer(decoded)
@@ -210,14 +262,20 @@ class Heartbeat:
 
     def _accept_peer(self, decoded):
         with self._lock:
-            if self.last_peer_ts is not None:
-                if decoded["ts"] < self.last_peer_ts:
-                    return
-                if decoded["ts"] == self.last_peer_ts and decoded["seq"] <= self.last_peer_seq:
-                    return
+            if decoded["seq"] <= self.last_peer_seq and (
+                self.last_peer_ts is None or decoded["ts"] <= self.last_peer_ts
+            ):
+                # Replay or duplicate: keep the persisted high-water mark.
+                self.last_peer_status = decoded.get("status") or self.last_peer_status
+                return
+            if self.last_peer_ts is not None and decoded["ts"] < self.last_peer_ts:
+                return
             self.last_peer_seq = decoded["seq"]
             self.last_peer_ts = decoded["ts"]
             self.last_peer_seen = self.clock()
+            self.last_peer_status = decoded.get("status") or {}
+            self.fresh_peer = True
+            self._save_state()
 
     def _fetch_http_peer(self):
         url = self.peer_url.rstrip("/") + "/heartbeat"
@@ -255,9 +313,12 @@ class Heartbeat:
             self._accept_peer(decoded)
 
     def _peer_age_status(self, now):
-        if self.last_peer_seen is not None:
-            return classify_peer(self.last_peer_seen, now, self.h["interval_seconds"],
-                                 self.h["miss_threshold"], self.h["down_threshold"])
+        if self.last_peer_ts is not None:
+            status = classify_peer(self.last_peer_ts, now, self.h["interval_seconds"],
+                                   self.h["miss_threshold"], self.h["down_threshold"])
+            if status == "healthy" and not self.fresh_peer:
+                return "unknown"
+            return status
         if self.watch_started is None:
             return "unknown"
         status = classify_peer(self.watch_started, now, self.h["interval_seconds"],
@@ -271,14 +332,28 @@ class Heartbeat:
         extra = {"MEGACOOK_PEER_ID": peer, "MEGACOOK_PEER_STATUS": "down"}
         hide = secret_names(self.cfg)
         timeout = self.h["hook_timeout_seconds"]
-        for key in ("on_peer_down", "takeover_command"):
-            command = self.h.get(key) or ""
-            if not command:
-                continue
+        command = self.h.get("on_peer_down") or ""
+        if command:
             try:
                 run_command(command, timeout, env=self.env, extra=extra, hide=hide)
             except Exception as e:
-                log.error("heartbeat %s hook failed (%s)", key, type(e).__name__)
+                log.error("heartbeat on_peer_down hook failed (%s)", type(e).__name__)
+        self._maybe_takeover()
+
+    def _maybe_takeover(self):
+        # Takeover is an owner opt-in and stays off unless configured. A partition
+        # can make both nodes believe the peer is down, so require consecutive
+        # confirmed misses before running it.
+        needed = max(1, int(self.h.get("down_threshold", 6)))
+        takeover = self.h.get("takeover_command") or ""
+        if not takeover or self.down_ticks < needed or self.down_ticks != needed:
+            return
+        extra = {"MEGACOOK_PEER_ID": self.h["peer_id"], "MEGACOOK_PEER_STATUS": "down"}
+        try:
+            run_command(takeover, self.h["hook_timeout_seconds"], env=self.env,
+                        extra=extra, hide=secret_names(self.cfg))
+        except Exception as e:
+            log.error("heartbeat takeover_command hook failed (%s)", type(e).__name__)
 
     def tick(self):
         if not self.h.get("enabled"):
@@ -289,10 +364,11 @@ class Heartbeat:
         if self.watch_started is None:
             self.watch_started = now
         self.seq += 1
-        status = self.health() or {}
+        status = self._probe_health()
         message = encode_message(self.h["node_id"], now, self.seq, status, self.secret)
         with self._lock:
             self.last_message = message
+        self._save_state()
         if self.h["transport"] == "file":
             self.transport.publish(message)
         elif self.server is None:
@@ -300,12 +376,25 @@ class Heartbeat:
         self._observe_peer()
         previous = self.peer_status
         self.peer_status = self._peer_age_status(now)
+        if self.peer_status == "down":
+            self.down_ticks += 1
+        else:
+            self.down_ticks = 0
         if self.peer_status != previous:
             log.warning("peer %s is %s", self.h["peer_id"], self.peer_status)
+        peer_router = (self.last_peer_status or {}).get("router")
+        if peer_router and peer_router != "ok":
+            raise_alert(self.cfg, f"peer-router-down:{self.h['peer_id']}",
+                        f"peer {self.h['peer_id']} router is {peer_router}",
+                        env=self.env, clock=self.clock)
+        elif peer_router == "ok":
+            clear_alert(self.cfg, f"peer-router-down:{self.h['peer_id']}")
         if self.peer_status == "down" and previous != "down":
             # Local response only: mark down, alert once, optional local takeover.
             # Never kill, restart, or otherwise act on the peer.
             self._on_down()
+        elif self.peer_status == "down":
+            self._maybe_takeover()
         if self.peer_status == "healthy" and previous in ("degraded", "down", "unknown"):
             clear_alert(self.cfg, f"peer-down:{self.h['peer_id']}")
         self.last_tick = now

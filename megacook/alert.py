@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -19,6 +21,20 @@ def _path(cfg) -> Path:
     return directory / "alerts.json"
 
 
+def _lock(cfg):
+    path = _path(cfg).with_suffix(".lock")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def _unlock(fd) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def read_alerts(cfg) -> dict:
     path = _path(cfg)
     if not path.exists():
@@ -32,22 +48,36 @@ def read_alerts(cfg) -> dict:
 
 def _write(cfg, data) -> None:
     path = _path(cfg)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    fd, tmp_name = tempfile.mkstemp(prefix=".alerts.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def raise_alert(cfg, key, message, env=None, clock=time.time) -> bool:
     """Raise one alert per open incident. Returns True when this call is the first."""
-    alerts = read_alerts(cfg)
-    current = alerts.get(key)
-    if isinstance(current, dict) and current.get("open"):
-        log.info("alert suppressed duplicate %s", key)
-        return False
-    alerts[key] = {"open": True, "at": clock(), "message": message}
-    _write(cfg, alerts)
+    lock = _lock(cfg)
+    try:
+        alerts = read_alerts(cfg)
+        current = alerts.get(key)
+        if isinstance(current, dict) and current.get("open"):
+            log.info("alert suppressed duplicate %s", key)
+            return False
+        alerts[key] = {"open": True, "at": clock(), "message": message}
+        _write(cfg, alerts)
+    finally:
+        _unlock(lock)
     log.error("ALERT %s %s", key, message)
     hook = (cfg.get("alert") or {}).get("hook", "")
     if hook:
@@ -63,9 +93,13 @@ def raise_alert(cfg, key, message, env=None, clock=time.time) -> bool:
 
 
 def clear_alert(cfg, key) -> None:
-    alerts = read_alerts(cfg)
-    current = alerts.get(key)
-    if isinstance(current, dict) and current.get("open"):
-        current["open"] = False
-        alerts[key] = current
-        _write(cfg, alerts)
+    lock = _lock(cfg)
+    try:
+        alerts = read_alerts(cfg)
+        current = alerts.get(key)
+        if isinstance(current, dict) and current.get("open"):
+            current["open"] = False
+            alerts[key] = current
+            _write(cfg, alerts)
+    finally:
+        _unlock(lock)

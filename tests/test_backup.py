@@ -93,7 +93,7 @@ def test_restore_recovers_quota_and_config(cfg, store, tmp_path):
     snap = backup(validate(cfg), config_path, clock=store.clock)
     os.remove(store.path)
     config_path.write_text("# overwritten\n")
-    restore(validate(cfg), snap, config_path)
+    restore(validate(cfg), snap, config_path, owner=True)
     recovered = Store(cfg, store.clock)
     assert used(recovered) == 5
     assert "overwritten" not in config_path.read_text()
@@ -113,8 +113,9 @@ def test_restore_rejects_missing_or_invalid_backup(cfg, tmp_path):
         restore(validate(cfg), bad, config_path)
 
 
-def test_cli_backup_and_restore(cfg, store, tmp_path, capsys):
+def test_cli_backup_and_restore(cfg, store, tmp_path, capsys, monkeypatch):
     from megacook.cli import main
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     for _ in range(3):
         assert store.consume("openrouter", OR)
     config_path = write_config(cfg, tmp_path)
@@ -199,6 +200,7 @@ def test_cli_restore_refuses_agent_and_systemd_context(cfg, store, tmp_path, mon
     assert main(["backup", "--config", str(config_path)]) == 0
     store.consume("openrouter", OR)
     capsys.readouterr()
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setenv("MEGACOOK_AGENT", "1")
     assert main(["restore", "--latest", "--i-am-owner", "--config", str(config_path)]) == 2
     assert "agent" in capsys.readouterr().err.lower()

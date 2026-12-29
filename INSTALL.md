@@ -147,6 +147,11 @@ Missed-heartbeat response, in order: mark the peer degraded, then down; write on
 deduplicated local alert. Keep `on_peer_down` and `takeover_command` empty (the default).
 A node never kills, restarts, or otherwise acts on its peer.
 
+If the owner opts in to `takeover_command`, a network partition can make **both**
+nodes believe the peer is down and both run the local takeover. That split-brain is
+why takeover stays off by default. When it is configured, the command runs only after
+`down_threshold` consecutive confirmed misses.
+
 Only one node should run a router that holds any given provider key. Put each key on
 one machine and leave that provider disabled (`enabled = false`) on the other node.
 This matters especially for Cohere and Z.ai: two routers sharing one key would each
@@ -167,10 +172,13 @@ store or replay client completions.
 and checks SQLite integrity plus row equality. It does not change the live database.
 
 `restore` rolls quota counters back to an earlier snapshot, so it can hide usage that
-already happened today. Only the owner may run it, interactively, with `--i-am-owner`.
-The backups directory and quota database must be owned by the running user. Restore
-refuses when `MEGACOOK_AGENT` is set or when systemd markers such as `INVOCATION_ID`
-are present. Stop the services first. Backups never include `~/.config/megacook/env`.
+already happened today. Only the owner may run it, from an interactive TTY, with
+`--i-am-owner`. The library restore path enforces the same owner gate. The backups
+directory and quota database must be owned by the running user. Restore refuses when
+stdin is not a TTY, when `MEGACOOK_AGENT` is set, or when systemd markers such as
+`INVOCATION_ID` are present. Stop the services and move the live database aside first.
+Backups never include `~/.config/megacook/env`, refuse config symlinks, and retention
+never deletes the last verified-good snapshot.
 Crash reasons are appended to `~/.local/state/megacook/crash.log`. A unit that hits
 the start limit enters the failed state and raises one local alert (`[alert] hook`,
 default log only).
