@@ -691,8 +691,11 @@ def test_read_memory(tmp_path):
     assert read_memory(p) == {"available_mb": 2.0, "swap_total_mb": 1.0, "swap_free_mb": 0.0}
 
 
-def test_cli_rank(cfg, tmp_path, capsys):
+def test_cli_rank(cfg, tmp_path, capsys, monkeypatch, env):
     from megacook.cli import main
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("MEGACOOK_ENV_FILE", str(tmp_path / "no-env-file"))
     conf = tmp_path / "conf"
     conf.mkdir()
     p = conf / "config.toml"

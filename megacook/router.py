@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 
 from .cache import Inflight, ResponseCache, cache_key, cache_opt_out
-from .config import ConfigError, check_free
+from .config import ConfigError, check_free, env_with_file
 from .privacy import (
     agent_identity, classify_trust, content_source_label, kill_switch_on, load_denylist,
     no_personal_context_ok, personal_source_markers, redact_messages, redact_tools,
@@ -445,7 +445,9 @@ class Router:
         self.cfg = cfg
         self.store = store
         self.transport = transport or http_transport
-        self.env = os.environ if env is None else env
+        # Explicit env is used as-is; otherwise the environment is filled from
+        # ~/.config/megacook/env for keys that are missing or empty.
+        self.env = env_with_file(env) if env is None else env
         self.rand = rand
         self._local = threading.local()
         c = cfg.get("cache") or {}
@@ -481,6 +483,8 @@ class Router:
                 continue
             if not provider_allowed(name, self.cfg["providers"]):
                 continue  # hard free allowlist — never list or route anything else
+            if not self.credentials(name)[0]:
+                continue  # key not present in the environment/key file: skip this provider
             for m in p.get("models", []):
                 if m.get("enabled", True):
                     check_free(name, m, extra=self.cfg["providers"])
