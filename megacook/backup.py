@@ -16,6 +16,39 @@ class BackupError(RuntimeError):
     pass
 
 
+SYSTEMD_MARKERS = ("INVOCATION_ID", "JOURNAL_STREAM", "NOTIFY_SOCKET")
+
+
+def _owned_by(path: Path, uid: int) -> bool:
+    return path.exists() and path.stat().st_uid == uid
+
+
+def assert_owner_restore(cfg, i_am_owner, env=None, uid=None) -> None:
+    """Refuse live restore unless the owner asked for it interactively.
+
+    Restore rolls quota counters back to an earlier snapshot. An agent, a
+    systemd unit, or a process that does not own the backups and database
+    must not be able to rewind today's free-tier usage.
+    """
+    env = os.environ if env is None else env
+    uid = os.getuid() if uid is None else uid
+    if not i_am_owner:
+        raise BackupError(
+            "restore rolls back quota counters; re-run interactively as the owner with --i-am-owner")
+    if env.get("MEGACOOK_AGENT"):
+        raise BackupError("restore refused: MEGACOOK_AGENT is set")
+    if any(env.get(name) for name in SYSTEMD_MARKERS):
+        raise BackupError("restore refused: systemd or agent context")
+    root = backup_dir(cfg)
+    if not _owned_by(root, uid):
+        raise BackupError("restore refused: backups directory is missing or not owned by the running user")
+    state = state_dir(cfg)
+    db = state / "megacook.sqlite3"
+    target = db if db.exists() else state
+    if target.exists() and not _owned_by(target, uid):
+        raise BackupError("restore refused: quota database is not owned by the running user")
+
+
 TABLES = ("buckets", "minute_events", "cooldowns", "events", "state")
 
 

@@ -131,7 +131,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 4. Remove megacook:
    `bash ~/.local/share/megacook/uninstall.sh`
 
-Uninstall preserves `~/.config/megacook/` and `~/.local/state/megacook/`, including daily quota counters. Do not delete the state database to reset limits. If `megacook.sqlite3` is deleted or emptied after first start, the services refuse to start (exit 2) rather than reset today's counters; restore the database, or delete `~/.local/state/megacook/quota.initialized` only if you intentionally want fresh counters. Linger remains enabled for any other user services; disable it with `loginctl disable-linger "$USER"` if unused.
+Uninstall preserves `~/.config/megacook/` and `~/.local/state/megacook/`, including daily quota counters. Do not delete the state database to reset limits. If `megacook.sqlite3` is deleted or emptied after first start, the services refuse to start (exit 2) rather than reset today's counters; restore the database with `megacook restore --latest --i-am-owner`, or delete `~/.local/state/megacook/quota.initialized` only if you intentionally want fresh counters. Linger remains enabled for any other user services; disable it with `loginctl disable-linger "$USER"` if unused.
 
 ## Two machines, watchdog, backups
 
@@ -144,8 +144,13 @@ to the local LAN address and `peer_url` set to the peer (placeholders: `http://s
 `http://bigz.local:8788`). Restart `megacook-heartbeat` after editing.
 
 Missed-heartbeat response, in order: mark the peer degraded, then down; write one
-deduplicated local alert; optionally run `on_peer_down` or `takeover_command` **on this
-machine only**. A node never kills, restarts, or otherwise acts on its peer.
+deduplicated local alert. Keep `on_peer_down` and `takeover_command` empty (the default).
+A node never kills, restarts, or otherwise acts on its peer.
+
+Only one node should run a router that holds any given provider key. Put each key on
+one machine and leave that provider disabled (`enabled = false`) on the other node.
+This matters especially for Cohere and Z.ai: two routers sharing one key would each
+enforce a separate local quota and could exceed the free tier.
 
 On the gaming rig, set `autoscaler.max_workers = 6` and keep `worker_mb = 512`. After any
 autoscaler restart the pool starts at `min_workers` and ramps up. The router does not
@@ -155,12 +160,17 @@ store or replay client completions.
 ~/.local/bin/megacook health
 ~/.local/bin/megacook backup
 ~/.local/bin/megacook verify
-~/.local/bin/megacook restore --latest
+~/.local/bin/megacook restore --latest --i-am-owner
 ```
 
-`verify` restores the latest backup into a temporary directory and checks SQLite
-integrity plus row equality. `restore --latest` replaces the live quota database and
-config; stop the services first. Backups never include `~/.config/megacook/env`.
+`verify` is safe for anyone: it restores the latest backup into a temporary directory
+and checks SQLite integrity plus row equality. It does not change the live database.
+
+`restore` rolls quota counters back to an earlier snapshot, so it can hide usage that
+already happened today. Only the owner may run it, interactively, with `--i-am-owner`.
+The backups directory and quota database must be owned by the running user. Restore
+refuses when `MEGACOOK_AGENT` is set or when systemd markers such as `INVOCATION_ID`
+are present. Stop the services first. Backups never include `~/.config/megacook/env`.
 Crash reasons are appended to `~/.local/state/megacook/crash.log`. A unit that hits
 the start limit enters the failed state and raises one local alert (`[alert] hook`,
 default log only).

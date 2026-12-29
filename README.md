@@ -17,6 +17,7 @@ provider tiers and decides how many local agent workers the machine can afford t
 - **Two-machine reliability.** Optional mutual heartbeats (shared directory or LAN HTTP,
   HMAC from the env file), local health checks, systemd watchdogs, crash logs, deduplicated
   failure alerts, and rotated SQLite/config backups. A node never kills or restarts its peer.
+  Keep `takeover_command` off. Only one node should hold any given provider key.
 - **No runtime dependencies.** Python 3.11+ standard library only; installation downloads
   no packages.
 
