@@ -44,6 +44,8 @@ def main(argv=None):
     rank = sub.add_parser("rank", help="show measured model rankings")
     rank.add_argument("--json", action="store_true")
     sub.add_parser("stats", help="show ranking, quotas and last autoscaler decision")
+    use = sub.add_parser("usage", help="show token usage per model")
+    use.add_argument("--json", action="store_true")
     sub.add_parser("check-config", help="validate configuration without calling providers")
     # Accept --config before or after the subcommand.
     args_in = list(sys.argv[1:] if argv is None else argv)
@@ -103,6 +105,27 @@ def main(argv=None):
                     print(f"{r['model']:55} {fmt(r['score']):>6} {fmt(r['success_rate']):>7} "
                           f"{fmt(r['p50_latency_seconds']):>7} {fmt(r['p95_latency_seconds']):>7} "
                           f"{r['requests']:4d}  {('?' if r['available'] is None else str(r['available'])):9s}  {err}")
+        elif args.command == "usage":
+            data = live_or_local(cfg, router).get("usage") or {}
+            if args.json:
+                print(json.dumps(data, indent=2))
+            else:
+                empty = {**{k: 0 for k in ("requests", "successful", "total_tokens", "prompt_tokens",
+                                           "completion_tokens", "reasoning_tokens", "cached_tokens")},
+                         "tokens_per_success": None}
+
+                def line(name, row):
+                    r = {**empty, **(row or {})}
+                    tps = "-" if r["tokens_per_success"] is None else f"{float(r['tokens_per_success']):.1f}"
+                    print(f"{name:55} {r['requests']:7d} {r['successful']:7d} {r['total_tokens']:11d} "
+                          f"{tps:>8} {r['prompt_tokens']:10d} {r['completion_tokens']:8d} "
+                          f"{r['reasoning_tokens']:8d} {r['cached_tokens']:8d}")
+
+                print(f"{'MODEL':55} {'REQUESTS':>7} {'OK':>7} {'TOKENS':>11} {'TOK/OK':>8} "
+                      f"{'PROMPT':>10} {'COMPLETION':>8} {'REASON':>8} {'CACHED':>8}")
+                line("TOTAL", data)
+                for name, row in sorted((data.get("by_model") or {}).items()):
+                    line(name, row)
         return 0
     except (ConfigError, OSError, ValueError) as e:
         print(f"megacook: {e}", file=sys.stderr)
