@@ -535,6 +535,50 @@ def config_path(path=None) -> Path:
     return Path(path or os.environ.get("MEGACOOK_CONFIG") or "/etc/megacook/config.toml").expanduser()
 
 
+def env_file_path(path=None) -> Path:
+    return Path(path or os.environ.get("MEGACOOK_ENV_FILE") or "~/.config/megacook/env").expanduser()
+
+
+def load_env_file(path=None) -> dict:
+    """Read simple KEY=VALUE lines from the key file (default ~/.config/megacook/env).
+
+    Blank lines and # comments are ignored; an optional leading 'export ' and matching
+    single/double quotes are accepted. Missing or unreadable files yield {}. Values are
+    never logged.
+    """
+    out = {}
+    try:
+        text = env_file_path(path).read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        out[key] = val
+    return out
+
+
+def env_with_file(env=None, path=None) -> dict:
+    """Mapping with empty/missing keys filled from the env file; explicit values win."""
+    base = dict(os.environ if env is None else env)
+    for key, val in load_env_file(path).items():
+        if not str(base.get(key, "")).strip():
+            base[key] = val
+    return base
+
+
 def load(path=None) -> dict:
     p = config_path(path)
     check_not_writable(p, f"config file {p}")
