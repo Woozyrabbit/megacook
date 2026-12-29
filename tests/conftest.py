@@ -108,6 +108,8 @@ def cfg(tmp_path, monkeypatch):
     c = copy.deepcopy(load(DEFAULT_TEMPLATE))
     c["server"]["state_dir"] = str(tmp_path / "state")
     c["autoscaler"]["pacing_minutes"] = 0
+    # Existing quota and failover tests repeat identical bodies; cache tests re-enable this.
+    c.setdefault("cache", {})["enabled"] = False
     return c
 
 

@@ -113,6 +113,12 @@ daily = 20
 # Adapter commands in this file run via /bin/sh -c. The config file and its
 # directory must be owned by the operator and not group- or world-writable.
 # Keep this file out of agent-writable paths.
+[cache]
+enabled = true
+ttl_seconds = 300
+max_entries = 256
+max_bytes = 8388608
+
 [security]
 # Create this file to refuse all external model calls (and, when integrated, sends).
 # Place it where agents cannot remove it. Existence of the file activates the switch.
