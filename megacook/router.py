@@ -15,8 +15,8 @@ import urllib.request
 from .cache import Inflight, ResponseCache, cache_key, cache_opt_out
 from .config import ConfigError, check_free
 from .privacy import (
-    agent_identity, classify_trust, kill_switch_on, load_denylist, no_personal_context_ok,
-    redact_messages,
+    agent_identity, classify_trust, content_source_label, kill_switch_on, load_denylist,
+    no_personal_context_ok, personal_source_markers, redact_messages,
 )
 from .routing import classify_task, order_for_task, provider_allows
 from .sendtools import (
@@ -635,10 +635,17 @@ class Router:
         candidates = [(p, m) for p, m in candidates if provider_allows(self.cfg, p, task)]
         if not candidates:
             raise RequestError(403, "no free model is allowed for this task class", "task_class_refused")
-        terms = load_denylist(self.cfg)
-        if terms:
-            work["messages"] = redact_messages(
-                work["messages"], terms, (self.cfg.get("security") or {}).get("private_patterns"))
+        try:
+            terms = load_denylist(self.cfg)
+        except (FileNotFoundError, OSError):
+            terms = []
+            trust = "private"
+        from .privacy import DEFAULT_PRIVATE_PATTERNS
+        patterns = list(DEFAULT_PRIVATE_PATTERNS)
+        for pattern in (self.cfg.get("security") or {}).get("private_patterns") or []:
+            if isinstance(pattern, str) and pattern and pattern not in patterns:
+                patterns.append(pattern)
+        work["messages"] = redact_messages(work["messages"], terms, patterns)
         if trust == "private":
             allowed = set(self.cfg.get("security", {}).get("private_providers") or [])
             candidates = [(p, m) for p, m in candidates if p in allowed]
@@ -662,11 +669,22 @@ class Router:
 
         streaming = work.get("stream", False)
         cache_cfg = self.cfg.get("cache") or {}
-        use_cache = bool(cache_cfg.get("enabled", True)) and not streaming and not cache_opt_out(body, headers)
+        has_agent = bool(agent) and agent != "anonymous"
+        use_cache = (
+            bool(cache_cfg.get("enabled", True)) and not streaming
+            and not cache_opt_out(body, headers) and has_agent
+        )
         slot = None
         ckey = None
+        gate = "|".join([
+            trust,
+            str(self.last_flags.get("task") or ""),
+            content_source_label(body, headers),
+            ",".join(sorted(personal_source_markers(body, headers))),
+            "1" if no_personal_context_ok(body, headers, self.cfg, trust) else "0",
+        ])
         if use_cache:
-            ckey = cache_key(work, agent, trust)
+            ckey = cache_key(work, agent, trust, gate)
             hit = self.cache.get(ckey)
             if hit is not None:
                 self.last_flags["cache"] = "hit"
@@ -701,12 +719,19 @@ class Router:
     def _complete_upstream(self, work, candidates, streaming, task_id=None, role=None,
                            max_attempts=6, pinned_cohere=False):
         errors = []
+        left_other_provider = False
         for provider, mid in candidates:
             if task_id and self.store.task_attempts(task_id) >= max_attempts:
                 last = ("; last error: " + errors[-1]) if errors else ""
                 raise RequestError(429, f"task {task_id}: attempt budget exhausted "
                                         f"({max_attempts} failed upstream attempts){last}",
                                    "task_attempt_limit")
+            spec = self.cfg["providers"].get(provider) or {}
+            if left_other_provider and spec.get("no_personal_context"):
+                errors.append(f"{provider}: outside-gated provider is not a fallback target")
+                continue
+            if not spec.get("no_personal_context"):
+                left_other_provider = True
             if self.store.get_state(f"hard_disabled:{provider}"):
                 errors.append(f"{provider}: hard-disabled until the owner re-enables it")
                 continue
