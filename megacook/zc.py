@@ -9,7 +9,7 @@ State lives in a coordination directory (default ``~/zenith-coord``, override
   timeline.jsonl  {"ts","bot","kind","text"}             kind: event | token | handoff
   reviews.jsonl   {"ts","bot","date","did","failed","improvement"}
 
-Every mutation takes an exclusive flock on ``.zc.lock`` and JSON files are replaced
+Every mutation takes an exclusive flock on ``.claims.lock`` (shared with the other bots' helpers) and JSON files are replaced
 atomically.  Nothing here stores secrets: callers must keep keys, codes and personal
 identifiers (NI, NHS numbers) out of note/text arguments.
 
@@ -64,7 +64,7 @@ def _path(d, name):
 def _lock(d, exclusive=True, create=True):
     if create:
         os.makedirs(d, exist_ok=True)
-    fd = os.open(_path(d, ".zc.lock"), os.O_CREAT | os.O_RDWR, 0o664)
+    fd = os.open(_path(d, ".claims.lock"), os.O_CREAT | os.O_RDWR, 0o664)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         yield
