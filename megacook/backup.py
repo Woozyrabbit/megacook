@@ -222,25 +222,23 @@ def table_rows(path: Path) -> dict:
         db.close()
 
 
-def restore(cfg, snap, config_dest=None, state_dest=None, env=None) -> Path:
+def _resolve(path) -> Path:
+    return Path(path).expanduser().resolve()
+
+
+def _restore_files(cfg, snap, config_dest=None, state_dest=None) -> Path:
     snap = Path(snap)
-    live_restore = state_dest is None
-    if live_restore:
-        assert_owner_restore(cfg, True, env=env)
-        live_db = state_dir(cfg) / "megacook.sqlite3"
-        if live_db.exists():
-            raise BackupError("restore refused: stop services and move the live quota database first")
     src_db = snap / "megacook.sqlite3"
     src_cfg = snap / "config.toml"
     if src_db.is_symlink() or src_cfg.is_symlink():
         raise BackupError("restore refused: backup member is a symlink")
-    if (snap / "SHA256SUMS").exists() or live_restore:
+    if (snap / "SHA256SUMS").exists() or state_dest is None:
         _check_manifest(snap)
     db = _open_checked(src_db)
     db.close()
     if not _regular_file(src_cfg):
         raise BackupError(f"backup config {src_cfg} is missing or a symlink")
-    state = Path(state_dest) if state_dest else state_dir(cfg)
+    state = _resolve(state_dest) if state_dest else _resolve(state_dir(cfg))
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(state, 0o700)
     live = state / "megacook.sqlite3"
@@ -261,6 +259,16 @@ def restore(cfg, snap, config_dest=None, state_dest=None, env=None) -> Path:
     return live
 
 
+def restore(cfg, snap, config_dest=None, state_dest=None, env=None) -> Path:
+    assert_owner_restore(cfg, True, env=env)
+    live_state = _resolve(state_dir(cfg))
+    dest_state = _resolve(state_dest) if state_dest is not None else live_state
+    live_db = live_state / "megacook.sqlite3"
+    if dest_state == live_state and live_db.exists():
+        raise BackupError("restore refused: stop services and move the live quota database first")
+    return _restore_files(cfg, snap, config_dest=config_dest, state_dest=dest_state)
+
+
 def verify(cfg, snap=None, dest_dir=None) -> dict:
     snaps = list_backups(cfg)
     if snap is None:
@@ -275,7 +283,11 @@ def verify(cfg, snap=None, dest_dir=None) -> dict:
     cleanup = dest_dir is None
     dest = Path(dest_dir) if dest_dir else Path(tempfile.mkdtemp(prefix="megacook-verify-"))
     try:
-        restore(cfg, snap, config_dest=dest / "config.toml", state_dest=dest)
+        dest_real = _resolve(dest)
+        live_real = _resolve(state_dir(cfg))
+        if dest_real == live_real:
+            raise BackupError("verify refused: temporary restore path resolved to the live state directory")
+        _restore_files(cfg, snap, config_dest=dest_real / "config.toml", state_dest=dest_real)
         restored = dest / "megacook.sqlite3"
         check = sqlite3.connect(restored)
         try:

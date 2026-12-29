@@ -612,7 +612,6 @@ def _pair(cfg, tmp_path, clock, priority_a="primary", priority_b="primary", shar
     return a, b, a_cfg, b_cfg, take_a, take_b
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: both primaries partitioned from startup both run takeover")
 def test_both_primary_partition_from_startup_does_not_double_takeover(cfg, tmp_path):
     clock = Clock()
     a, b, a_cfg, b_cfg, take_a, take_b = _pair(cfg, tmp_path, clock)
@@ -627,7 +626,6 @@ def test_both_primary_partition_from_startup_does_not_double_takeover(cfg, tmp_p
         "both primaries ran takeover after a partition from startup")
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: takeover conflict is not persisted, so a restart mid-partition double-runs")
 def test_dual_primary_conflict_survives_restart_mid_partition(cfg, tmp_path):
     clock = Clock()
     a, b, a_cfg, b_cfg, take_a, take_b = _pair(cfg, tmp_path, clock, shared=True)
@@ -657,7 +655,6 @@ def test_dual_primary_conflict_survives_restart_mid_partition(cfg, tmp_path):
         "restart mid-partition forgot the takeover conflict and both nodes took over")
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKER: restore(state_dest=live state dir) bypasses the euid 0 owner gate")
 def test_library_restore_state_dest_cannot_bypass_euid_gate(cfg, store, tmp_path):
     for _ in range(4):
         assert store.consume("openrouter", OR)

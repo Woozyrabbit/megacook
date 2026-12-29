@@ -152,6 +152,8 @@ class Heartbeat:
         self.fresh_peer = False
         self.down_ticks = 0
         self.takeover_disabled = False
+        self.peer_role_verified = False
+        self.takeover_done = False
         self._load_state()
         if self.h.get("enabled") and (self.h.get("takeover_command") or ""):
             log.warning("%s", SPLIT_BRAIN_WARNING)
@@ -176,17 +178,41 @@ class Heartbeat:
             self.last_peer_seq = int(data.get("peer_seq", 0))
             ts = data.get("peer_ts")
             self.last_peer_ts = None if ts is None else float(ts)
+            self.takeover_disabled = bool(data.get("takeover_disabled"))
+            self.peer_role_verified = bool(data.get("peer_role_verified"))
+            self.takeover_done = bool(data.get("takeover_done"))
+            role = data.get("peer_role")
+            if isinstance(role, dict):
+                self.last_peer_status = role
         except (TypeError, ValueError):
             return
 
     def _save_state(self):
         path = self._state_path()
-        payload = {"seq": self.seq, "peer_seq": self.last_peer_seq, "peer_ts": self.last_peer_ts}
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, sort_keys=True) + "\n")
-        os.chmod(tmp, 0o600)
+        payload = {
+            "seq": self.seq,
+            "peer_seq": self.last_peer_seq,
+            "peer_ts": self.last_peer_ts,
+            "takeover_disabled": self.takeover_disabled,
+            "peer_role_verified": self.peer_role_verified,
+            "takeover_done": self.takeover_done,
+            "peer_role": self.last_peer_status,
+        }
+        tmp = path.with_name(path.name + ".tmp")
+        data = (json.dumps(payload, sort_keys=True) + "\n").encode()
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         os.replace(tmp, path)
         os.chmod(path, 0o600)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
     def _probe_health(self):
         if self.health is not None:
@@ -285,8 +311,9 @@ class Heartbeat:
             self.last_peer_seen = self.clock()
             self.last_peer_status = decoded.get("status") or {}
             self.fresh_peer = True
-            self._save_state()
+            self.peer_role_verified = True
             self._arbitrate_takeover(self.last_peer_status)
+            self._save_state()
 
     def _fetch_http_peer(self):
         url = self.peer_url.rstrip("/") + "/heartbeat"
@@ -368,6 +395,7 @@ class Heartbeat:
             conflict = True
         if conflict and not self.takeover_disabled:
             self.takeover_disabled = True
+            self._save_state()
             raise_alert(self.cfg, f"takeover-conflict:{self.h['peer_id']}",
                         "peer also claims takeover; disabling local takeover",
                         env=self.env, clock=self.clock)
@@ -376,13 +404,19 @@ class Heartbeat:
         # Only the static primary may run takeover, and only after consecutive misses.
         needed = max(3, int(self.h.get("down_threshold", 6)))
         takeover = self.h.get("takeover_command") or ""
-        if (self.takeover_disabled or self.h.get("takeover_priority") != "primary"
+        if (self.takeover_disabled or self.takeover_done or not self.peer_role_verified
+                or self.h.get("takeover_priority") != "primary"
                 or not takeover or self.down_ticks < needed or self.down_ticks != needed):
+            return
+        peer_role = self.last_peer_status or {}
+        if peer_role.get("takeover_priority") == "primary" or peer_role.get("takeover_enabled"):
             return
         extra = {"MEGACOOK_PEER_ID": self.h["peer_id"], "MEGACOOK_PEER_STATUS": "down"}
         try:
             run_command(takeover, self.h["hook_timeout_seconds"], env=self.env,
                         extra=extra, hide=secret_names(self.cfg))
+            self.takeover_done = True
+            self._save_state()
         except Exception as e:
             log.error("heartbeat takeover_command hook failed (%s)", type(e).__name__)
 
