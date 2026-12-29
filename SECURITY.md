@@ -14,9 +14,17 @@ enforced by the router.
   before it is forwarded. Delimiter sequences in that content are stripped so the wrapper
   cannot be closed from inside. Call `megacook.untrusted.wrap_untrusted` for any other
   fetched, tool or web content that is injected into a prompt.
-- **Send-type tool detection.** Model output is inspected for configured send-type tool
-  names (email, message, post). Policy is `flag` (default), `block`, or `off`. Flagging
-  does not stop a client from executing the tool.
+- **Send-type tool enforcement.** On every upstream response, including streams, the
+  router parses model `tool_calls`. Streamed tool-call deltas are buffered until the call
+  is complete and are not released before that check. A call whose name matches
+  `security.send_tool_patterns` is checked with the sendguard address normaliser against
+  the single owner address from `MEGACOOK_OWNER_EMAIL` or `sendguard.owner_email`.
+  Recipient fields are read from `security.send_recipient_paths`. If any recipient is not
+  the owner, arguments cannot be parsed, or no recognisable recipient field is present,
+  the router fails closed: it replaces that tool call with an assistant refusal and writes
+  one deduplicated log alert. The kill switch blocks these send-type tool calls as part of
+  refusing external model calls. `security.send_tool_strict` (default off) also refuses a
+  request whose tool definitions include a send tool.
 - **Private request routing.** A request tagged private (`X-Megacook-Trust: private`,
   `X-Megacook-Private`, metadata, or a content match against the redaction denylist or
   `private_markers`) is sent only to `security.private_providers`. If that list is empty
@@ -34,8 +42,11 @@ enforced by the router.
 
 ## What megacook does not enforce
 
-- **The router does not send mail** and does not enforce "mail only to the owner".
-  Clients receive model output, including tool calls, and may ignore a flag.
+- **The router does not send mail.** It only inspects send-type tool calls that a model
+  proposes through this chat-completions endpoint. Fixed-target deliveries such as cron
+  jobs and notification daemons, and browser form submits, are outside this check. A
+  client that ignores the rewritten response can still attempt a send; the sending
+  process must also call `megacook.sendguard`.
 - **`megacook.sendguard` is a library.** A sending process must call `vet()` (or
   `SendGuard.vet`) inside its single send function and then send the returned
   `VettedMessage` directly. Enforcement exists only where that integration is done.

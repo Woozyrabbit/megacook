@@ -305,14 +305,31 @@ def validate(cfg: dict) -> dict:
         sec.setdefault("kill_switch_path", "~/.config/megacook/kill-switch")
         if not isinstance(sec["kill_switch_path"], str) or not sec["kill_switch_path"].strip():
             raise ConfigError("security.kill_switch_path must be a non-empty path")
-        sec.setdefault("send_tool_policy", "flag")
-        if sec["send_tool_policy"] not in ("off", "flag", "block"):
-            raise ConfigError("security.send_tool_policy must be off, flag or block")
-        sec.setdefault("send_tool_names", [
+        sec.setdefault("send_tool_policy", "enforce")
+        if sec["send_tool_policy"] not in ("off", "flag", "block", "enforce"):
+            raise ConfigError("security.send_tool_policy must be off, flag, block or enforce")
+        sec.setdefault("send_tool_patterns", [
+            "GMAIL_SEND_EMAIL", "GMAIL_REPLY*", "GMAIL_CREATE_DRAFT",
+            "gmail_send", "gmail_reply", "*send_email*", "*share*",
             "send_email", "send_mail", "email_send", "smtp_send", "mail_send",
             "send_message", "post_message", "send_sms", "publish_post",
         ])
+        _string_list(sec["send_tool_patterns"], "security.send_tool_patterns")
+        sec.setdefault("send_tool_names", list(sec["send_tool_patterns"]))
         _string_list(sec["send_tool_names"], "security.send_tool_names")
+        sec.setdefault("send_tool_strict", False)
+        if not isinstance(sec["send_tool_strict"], bool):
+            raise ConfigError("security.send_tool_strict must be boolean")
+        paths = sec.setdefault("send_recipient_paths", {
+            "*": ["to", "cc", "bcc", "reply_to", "replyTo", "recipient_email",
+                  "email", "recipient", "recipients", "to_email", "share_with"],
+        })
+        if not isinstance(paths, dict):
+            raise ConfigError("security.send_recipient_paths must be a table")
+        for key, value in paths.items():
+            if not isinstance(key, str) or not key:
+                raise ConfigError("security.send_recipient_paths keys must be tool patterns")
+            _string_list(value, f"security.send_recipient_paths.{key}")
         sec.setdefault("private_providers", [])
         _string_list(sec["private_providers"], "security.private_providers")
         for name in sec["private_providers"]:

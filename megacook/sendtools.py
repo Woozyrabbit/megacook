@@ -1,25 +1,44 @@
 from __future__ import annotations
 
-# Tool names that look like outbound send actions. Matching is case-insensitive
-# and treats hyphens as underscores.
-DEFAULT_SEND_TOOL_NAMES = (
+import fnmatch
+import json
+import logging
+import re
+
+from .privacy import kill_switch_on
+from .sendguard import SendGuardError, normalize_address
+
+log = logging.getLogger("megacook")
+
+# Patterns match case-insensitively. * is a wildcard.
+DEFAULT_SEND_TOOL_PATTERNS = (
+    "GMAIL_SEND_EMAIL", "GMAIL_REPLY*", "GMAIL_CREATE_DRAFT",
+    "gmail_send", "gmail_reply", "*send_email*", "*share*",
     "send_email", "send_mail", "email_send", "smtp_send", "mail_send",
     "send_message", "post_message", "send_sms", "publish_post",
 )
+
+DEFAULT_RECIPIENT_PATHS = (
+    "to", "cc", "bcc", "reply_to", "replyTo", "recipient_email", "email",
+    "recipient", "recipients", "to_email", "share_with",
+)
+
+REFUSAL = "Send refused: this tool call is not allowed to leave the owner allowlist."
 
 
 def _norm(name: str) -> str:
     return name.strip().lower().replace("-", "_")
 
 
+def pattern_match(name: str, pattern: str) -> bool:
+    return fnmatch.fnmatchcase(_norm(name), _norm(pattern))
+
+
 def is_send_tool(name, configured=None) -> bool:
     if not isinstance(name, str) or not name.strip():
         return False
-    allowed = {_norm(x) for x in (configured or DEFAULT_SEND_TOOL_NAMES) if isinstance(x, str)}
-    n = _norm(name)
-    if n in allowed:
-        return True
-    return any(token in n for token in ("send_email", "send_mail", "send_message"))
+    patterns = configured or DEFAULT_SEND_TOOL_PATTERNS
+    return any(isinstance(p, str) and pattern_match(name, p) for p in patterns)
 
 
 def tool_names_from_message(message) -> list[str]:
@@ -29,15 +48,21 @@ def tool_names_from_message(message) -> list[str]:
     calls = message.get("tool_calls")
     if isinstance(calls, list):
         for call in calls:
-            if isinstance(call, dict):
-                fn = call.get("function") if isinstance(call.get("function"), dict) else call
-                name = fn.get("name") if isinstance(fn, dict) else None
-                if isinstance(name, str):
-                    names.append(name)
+            name = tool_name(call)
+            if name:
+                names.append(name)
     fn = message.get("function_call")
     if isinstance(fn, dict) and isinstance(fn.get("name"), str):
         names.append(fn["name"])
     return names
+
+
+def tool_name(call) -> str:
+    if not isinstance(call, dict):
+        return ""
+    fn = call.get("function") if isinstance(call.get("function"), dict) else call
+    name = fn.get("name") if isinstance(fn, dict) else None
+    return name if isinstance(name, str) else ""
 
 
 def find_send_tools(obj, configured=None) -> list[str]:
@@ -54,3 +79,231 @@ def find_send_tools(obj, configured=None) -> list[str]:
                     if is_send_tool(name, configured):
                         found.append(name)
     return found
+
+
+def request_has_send_tools(body, patterns) -> bool:
+    tools = body.get("tools") if isinstance(body, dict) else None
+    if not isinstance(tools, list):
+        return False
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if is_send_tool(name, patterns):
+            return True
+    return False
+
+
+def _walk(obj, path):
+    cur = obj
+    for part in path.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def _values(raw):
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, (list, tuple)):
+        out = []
+        for item in raw:
+            out.extend(_values(item))
+        return out
+    raise SendGuardError("recipient field must be a string or list")
+
+
+def recipient_paths_for(name, cfg) -> list[str]:
+    table = (cfg.get("security") or {}).get("send_recipient_paths") or {}
+    if isinstance(table, dict):
+        for key, paths in table.items():
+            if key != "*" and isinstance(key, str) and pattern_match(name, key) and isinstance(paths, list):
+                return [p for p in paths if isinstance(p, str) and p]
+        star = table.get("*")
+        if isinstance(star, list) and star:
+            return [p for p in star if isinstance(p, str) and p]
+    return list(DEFAULT_RECIPIENT_PATHS)
+
+
+def extract_recipients(name, arguments, cfg) -> list[str]:
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments) if arguments.strip() else None
+        except json.JSONDecodeError as e:
+            raise SendGuardError("tool arguments are not valid JSON") from e
+    if not isinstance(arguments, dict):
+        raise SendGuardError("tool arguments must be a JSON object")
+    found = []
+    saw_field = False
+    for path in recipient_paths_for(name, cfg):
+        value = _walk(arguments, path)
+        if value is None:
+            continue
+        saw_field = True
+        found.extend(_values(value))
+    if not saw_field or not found:
+        raise SendGuardError("send tool has no recognisable recipient field")
+    return found
+
+
+def owner_address(cfg, env) -> str:
+    sg = cfg.get("sendguard") or {}
+    env_name = sg.get("owner_email_env") or "MEGACOOK_OWNER_EMAIL"
+    raw = ""
+    if env is not None:
+        raw = str(env.get(env_name) or "").strip()
+    if not raw:
+        raw = str(sg.get("owner_email") or "").strip()
+    return raw
+
+
+def check_send_call(name, arguments, cfg, env) -> str | None:
+    """Return a refusal reason, or None if the call may pass."""
+    if kill_switch_on(cfg):
+        return "kill switch blocks send-type tool calls"
+    owner = owner_address(cfg, env)
+    if not owner:
+        return "owner address is not configured"
+    policy = (cfg.get("sendguard") or {}).get("plus_addressing", "exact")
+    try:
+        owner_norm = normalize_address(owner, policy)
+        recipients = extract_recipients(name, arguments, cfg)
+        for raw in recipients:
+            if normalize_address(raw, policy) != owner_norm:
+                return "recipient is not the configured owner"
+    except SendGuardError as e:
+        return str(e)
+    return None
+
+
+def enforce_completion(obj, cfg, env, alerts: set) -> dict:
+    if not isinstance(obj, dict):
+        return obj
+    patterns = (cfg.get("security") or {}).get("send_tool_patterns") or (
+        (cfg.get("security") or {}).get("send_tool_names")
+    )
+    policy = (cfg.get("security") or {}).get("send_tool_policy", "enforce")
+    if policy == "off":
+        return obj
+    choices = obj.get("choices")
+    if not isinstance(choices, list):
+        return obj
+    changed = False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            continue
+        calls = message.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        kept = []
+        refused = False
+        for call in calls:
+            name = tool_name(call)
+            if not is_send_tool(name, patterns):
+                kept.append(call)
+                continue
+            fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+            reason = check_send_call(name, fn.get("arguments"), cfg, env)
+            if reason is None:
+                kept.append(call)
+                continue
+            refused = True
+            changed = True
+            alert(alerts, name, reason)
+        if refused:
+            message["tool_calls"] = kept
+            if not kept:
+                message.pop("tool_calls", None)
+                message["content"] = REFUSAL
+                choice["finish_reason"] = "stop"
+            elif not message.get("content"):
+                message["content"] = REFUSAL
+    if changed:
+        obj = dict(obj)
+    return obj
+
+
+def alert(alerts: set, name: str, reason: str) -> None:
+    key = f"{_norm(name)}|{reason}"
+    if key in alerts:
+        return
+    alerts.add(key)
+    log.warning("send-tool refused (%s): %s", name, reason)
+
+
+def assemble_tool_calls(chunks) -> list[dict]:
+    slots = {}
+    for obj in chunks:
+        if not isinstance(obj, dict):
+            continue
+        for choice in obj.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else choice.get("message")
+            if not isinstance(delta, dict):
+                continue
+            for i, call in enumerate(delta.get("tool_calls") or []):
+                if not isinstance(call, dict):
+                    continue
+                idx = call.get("index", i)
+                slot = slots.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                if call.get("id"):
+                    slot["id"] = call["id"]
+                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                if fn.get("name"):
+                    slot["name"] = fn["name"]
+                if isinstance(fn.get("arguments"), str):
+                    slot["arguments"] += fn["arguments"]
+    return [slots[k] for k in sorted(slots)]
+
+
+def event_has_tool_calls(event: bytes) -> bool:
+    try:
+        text = event.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return "tool_calls" in text or "function_call" in text
+
+
+def parse_sse_obj(event: bytes):
+    data = []
+    try:
+        lines = event.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return None, False
+    done = False
+    for line in lines:
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip())
+    if not data:
+        return None, False
+    text = "\n".join(data)
+    if text.strip() == "[DONE]":
+        return None, True
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        return None, False
+    return obj if isinstance(obj, dict) else None, False
+
+
+def refusal_events() -> list[bytes]:
+    payload = {
+        "choices": [{
+            "index": 0,
+            "delta": {"role": "assistant", "content": REFUSAL},
+            "finish_reason": "stop",
+        }]
+    }
+    return [
+        b"data: " + json.dumps(payload).encode() + b"\n\n",
+        b"data: [DONE]\n\n",
+    ]

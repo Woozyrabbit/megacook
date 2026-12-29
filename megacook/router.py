@@ -17,7 +17,10 @@ from .privacy import (
     agent_identity, classify_trust, kill_switch_on, load_denylist, redact_messages,
 )
 from .routing import classify_task, order_for_task, provider_allows
-from .sendtools import find_send_tools
+from .sendtools import (
+    assemble_tool_calls, check_send_call, enforce_completion, event_has_tool_calls,
+    is_send_tool, parse_sse_obj, refusal_events, request_has_send_tools,
+)
 from .store import model_key
 from .untrusted import wrap_tool_messages
 
@@ -161,31 +164,55 @@ class SlotStream:
 
 
 class SendToolStream:
-    """Inspect streamed chunks for send-type tool calls without buffering the stream."""
+    """Buffer streamed tool_call deltas until complete, then enforce send rules."""
 
     def __init__(self, inner, router):
         self.inner = inner
         self.router = router
 
     def __iter__(self):
+        policy = self.router.cfg.get("security", {}).get("send_tool_policy", "enforce")
+        held = []
+        chunks = []
+        saw_done = False
         for event in self.inner:
-            policy = self.router.cfg.get("security", {}).get("send_tool_policy", "flag")
-            if policy != "off":
-                try:
-                    data = []
-                    for line in event.decode("utf-8").splitlines():
-                        if line.startswith("data:"):
-                            data.append(line[5:].lstrip())
-                    text = chr(10).join(data)
-                    if text and text.strip() != "[DONE]":
-                        obj = json.loads(text)
-                        self.router._inspect_send_tools(obj)
-                except RequestError:
-                    self.inner.close()
-                    raise
-                except (ValueError, UnicodeDecodeError):
-                    pass
+            if policy == "off":
+                yield event
+                continue
+            obj, done = parse_sse_obj(event)
+            if done:
+                saw_done = True
+                break
+            if event_has_tool_calls(event):
+                held.append(event)
+                if obj is not None:
+                    chunks.append(obj)
+                continue
             yield event
+        if policy == "off":
+            return
+        if held:
+            calls = assemble_tool_calls(chunks)
+            patterns = self.router.cfg.get("security", {}).get("send_tool_patterns")
+            blocked = False
+            for call in calls:
+                name = call.get("name") or ""
+                if not is_send_tool(name, patterns):
+                    continue
+                reason = check_send_call(name, call.get("arguments"), self.router.cfg, self.router.env)
+                if reason is not None:
+                    blocked = True
+                    from .sendtools import alert
+                    alert(self.router.send_alerts, name, reason)
+            if blocked:
+                self.router.last_flags["send_tools"] = ["refused"]
+                for event in refusal_events():
+                    yield event
+                return
+            for event in held:
+                yield event
+        if saw_done:
+            yield b"data: [DONE]\n\n"
 
     def close(self):
         self.inner.close()
@@ -257,6 +284,7 @@ class Router:
             clock=store.clock,
         )
         self.inflight = Inflight()
+        self.send_alerts = set()
         self._slots = {}
         for name, p in cfg["providers"].items():
             n = p.get("max_concurrency")
@@ -389,6 +417,10 @@ class Router:
                 not isinstance(t, dict) or t.get("type") != "function" for t in tools
             ):
                 raise RequestError(400, "only client-side function tools are allowed")
+        if (self.cfg.get("security") or {}).get("send_tool_strict") and request_has_send_tools(
+            body, (self.cfg.get("security") or {}).get("send_tool_patterns")
+        ):
+            raise RequestError(403, "request refused: send-type tools are not allowed", "send_tool_refused")
 
         work = dict(body)
         trust = classify_trust(work, headers, self.cfg)
@@ -510,7 +542,7 @@ class Router:
                     raise_embedded(obj)
                     if not isinstance(obj.get("choices"), list) or not obj["choices"]:
                         raise UpstreamError(502, message="upstream response has no choices")
-                    self._inspect_send_tools(obj)
+                    obj = self._enforce_send_tools(obj)
                     finish(True, None)
                     resp.close()
                     if slot is not None:
@@ -567,17 +599,12 @@ class Router:
             message += "; " + "; ".join(errors)
         raise RequestError(status, message, "no_free_model_available")
 
-    def _inspect_send_tools(self, obj):
-        policy = self.cfg.get("security", {}).get("send_tool_policy", "flag")
-        if policy == "off":
-            return
-        names = find_send_tools(obj, self.cfg.get("security", {}).get("send_tool_names"))
-        if not names:
-            return
-        self.last_flags["send_tools"] = names
-        log.warning("send-type tool call in model output: %s", ", ".join(names))
-        if policy == "block":
-            raise RequestError(403, "send-type tool call blocked by policy", "send_tool_blocked")
+    def _enforce_send_tools(self, obj):
+        before = json.dumps(obj, sort_keys=True, default=str)
+        obj = enforce_completion(obj, self.cfg, self.env, self.send_alerts)
+        if json.dumps(obj, sort_keys=True, default=str) != before:
+            self.last_flags["send_tools"] = ["refused"]
+        return obj
 
     def _failure(self, provider, mid, latency, error):
         if isinstance(error, UpstreamError):
