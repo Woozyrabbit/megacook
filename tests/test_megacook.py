@@ -269,13 +269,15 @@ def test_extra_provider_accepted_with_matching_base_url(cfg):
 
 def test_extra_provider_trailing_slash_normalised(cfg):
     extra_cfg(cfg)
-    cfg["extra_providers"]["zai"] = "https://api.z.ai/api/paas/v4/"
     cfg["providers"]["zai"]["base_url"] = "https://api.z.ai/api/paas/v4/"
+    assert validate(cfg)["providers"]["zai"]["base_url"] == "https://api.z.ai/api/paas/v4"
+    cfg["extra_providers"]["zai"] = "https://api.z.ai/api/paas/v4/"
+    cfg["providers"]["zai"]["base_url"] = "https://api.z.ai/api/paas/v4"
     assert validate(cfg)["providers"]["zai"]["base_url"] == "https://api.z.ai/api/paas/v4"
 
 
 @pytest.mark.parametrize("change", ["wrong_base", "http_base", "unknown", "shadow", "not_table",
-                                    "bad_name", "bad_url", "userinfo", "fragment", "whitespace",
+                                    "bad_name", "bad_url", "empty_url", "userinfo", "fragment", "whitespace",
                                     "backslash", "non_string", "non_string_base", "unmarked"])
 def test_extra_provider_rejects_unsafe_settings(cfg, change):
     if change == "not_table":
@@ -286,6 +288,8 @@ def test_extra_provider_rejects_unsafe_settings(cfg, change):
         cfg["extra_providers"] = {"Z.ai": "https://api.z.ai/api/paas/v4"}
     elif change == "bad_url":
         cfg["extra_providers"] = {"zai": "https://api.z.ai/api/paas/v4?key=x"}
+    elif change == "empty_url":
+        cfg["extra_providers"] = {"zai": "https://"}
     elif change == "userinfo":
         cfg["extra_providers"] = {"zai": "https://user:pass@api.z.ai/api/paas/v4"}
     elif change == "fragment":
