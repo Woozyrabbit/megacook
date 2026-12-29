@@ -241,3 +241,53 @@ def test_sudo_restore_accepts_invoking_user_owned_backups(cfg, store, tmp_path):
     assert_owner_restore(loaded, True, env={"SUDO_UID": str(owner)}, uid=0, euid=0)
     with pytest.raises(BackupError):
         assert_owner_restore(loaded, True, env={}, uid=0, euid=0)
+
+
+def test_invoking_owner_requires_euid_zero_and_numeric_sudo_ids(monkeypatch):
+    from megacook import backup as backup_mod
+
+    monkeypatch.setattr(backup_mod.os, "geteuid", lambda: 0)
+    assert backup_mod._invoking_owner({"SUDO_UID": "1000", "SUDO_GID": "1001"}) == (1000, 1001)
+    assert backup_mod._invoking_owner({"SUDO_UID": "1000"}) is None
+    assert backup_mod._invoking_owner({"SUDO_UID": "1000", "SUDO_GID": "abc"}) is None
+    assert backup_mod._invoking_owner({"SUDO_UID": "", "SUDO_GID": "1001"}) is None
+    monkeypatch.setattr(backup_mod.os, "geteuid", lambda: 1000)
+    assert backup_mod._invoking_owner({"SUDO_UID": "1000", "SUDO_GID": "1001"}) is None
+
+
+def test_sudo_restore_chowns_restored_files_to_invoking_user(cfg, store, tmp_path, monkeypatch):
+    owner_uid = os.getuid()
+    owner_gid = os.getgid()
+    _sudo_identity(monkeypatch)
+    monkeypatch.setenv("SUDO_GID", str(owner_gid))
+    for _ in range(4):
+        assert store.consume("openrouter", OR)
+    config_path = write_config(cfg, tmp_path)
+    snap = backup(validate(cfg), config_path, clock=store.clock)
+    os.remove(store.path)
+    config_path.write_text("# overwritten\n")
+    calls = []
+    monkeypatch.setattr(
+        "megacook.backup.os.chown", lambda p, u, g: calls.append((Path(p), u, g)))
+    restore(validate(cfg), snap, config_path)
+    state = Path(cfg["server"]["state_dir"])
+    chowned = {p for p, _, _ in calls}
+    assert state / "megacook.sqlite3" in chowned
+    assert state / "quota.initialized" in chowned
+    assert config_path in chowned
+    assert state in chowned
+    assert {(u, g) for _, u, g in calls} == {(owner_uid, owner_gid)}
+    assert used(Store(cfg, store.clock)) == 4
+
+
+def test_restore_without_sudo_gid_does_not_chown(cfg, store, tmp_path, monkeypatch):
+    _sudo_identity(monkeypatch)
+    assert store.consume("openrouter", OR)
+    config_path = write_config(cfg, tmp_path)
+    snap = backup(validate(cfg), config_path, clock=store.clock)
+    os.remove(store.path)
+    calls = []
+    monkeypatch.setattr(
+        "megacook.backup.os.chown", lambda p, u, g: calls.append((p, u, g)))
+    restore(validate(cfg), snap, config_path)
+    assert calls == []

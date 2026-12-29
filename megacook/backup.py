@@ -275,6 +275,35 @@ def _restore_files(cfg, snap, config_dest=None, state_dest=None) -> Path:
     return live
 
 
+def _invoking_owner(env):
+    """(uid, gid) of the sudo caller, or None outside a real sudo restore.
+
+    sudo runs with euid 0; without this the files a restore writes are created
+    root-owned and the user units can no longer open them.
+    """
+    if os.geteuid() != 0:
+        return None
+    ids = []
+    for name in ("SUDO_UID", "SUDO_GID"):
+        raw = str(env.get(name, ""))
+        if not raw.isascii() or not raw.isdigit():
+            return None
+        ids.append(int(raw))
+    return ids[0], ids[1]
+
+
+def _chown_restored(paths, env) -> None:
+    owner = _invoking_owner(env)
+    if owner is None:
+        return
+    for path in paths:
+        if path is None:
+            continue
+        p = Path(path)
+        if p.exists() and not p.is_symlink():
+            os.chown(p, owner[0], owner[1])
+
+
 def restore(cfg, snap, config_dest=None, state_dest=None, env=None) -> Path:
     assert_owner_restore(cfg, True, env=env)
     live_state = _resolve(state_dir(cfg))
@@ -282,7 +311,10 @@ def restore(cfg, snap, config_dest=None, state_dest=None, env=None) -> Path:
     live_db = live_state / "megacook.sqlite3"
     if dest_state == live_state and live_db.exists():
         raise BackupError("restore refused: stop services and move the live quota database first")
-    return _restore_files(cfg, snap, config_dest=config_dest, state_dest=dest_state)
+    live = _restore_files(cfg, snap, config_dest=config_dest, state_dest=dest_state)
+    env = os.environ if env is None else env
+    _chown_restored([dest_state, live, dest_state / MARKER, config_dest], env)
+    return live
 
 
 def verify(cfg, snap=None, dest_dir=None) -> dict:

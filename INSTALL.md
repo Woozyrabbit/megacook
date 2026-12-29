@@ -182,7 +182,13 @@ and checks SQLite integrity plus row equality. It does not change the live datab
 `restore` rolls quota counters back to an earlier snapshot, so it can hide usage that
 already happened today. Live restore, in the library and the CLI, requires euid 0
 (`sudo` by the owner). Under sudo the process uid is 0, so restore accepts a
-backups directory owned by `SUDO_UID` or by root. Agents have no sudo. A TTY check is not a security boundary
+backups directory owned by `SUDO_UID` or by root. After a live restore under sudo the
+database, marker, state directory and config are chowned back to `SUDO_UID:SUDO_GID`,
+so the user units keep write access. `SUDO_UID` and `SUDO_GID` are read from the
+environment sudo sets; they prove nothing on their own, but nothing that is not
+already root can act on them, and sudo's default `env_reset` also drops
+`MEGACOOK_AGENT` and `INVOCATION_ID`, so euid 0 is the boundary on that path. Agents
+have no sudo. A TTY check is not a security boundary
 because an agent running as the same Unix user can fake a TTY. Restore still refuses
 when `MEGACOOK_AGENT` is set or when systemd markers such as `INVOCATION_ID` are
 present; those checks run first. This matches a root-owned config model. `verify`
