@@ -35,10 +35,11 @@ def normalize_request(body) -> dict:
     return out
 
 
-def cache_key(body, agent: str, trust: str) -> str:
+def cache_key(body, agent: str, trust: str, gate: str = "") -> str:
     payload = {
-        "agent": agent or "anonymous",
+        "agent": agent or "",
         "trust": trust or "public",
+        "gate": gate or "",
         "request": normalize_request(body),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)

@@ -40,11 +40,14 @@ enforced by the router.
   `[REDACTED]` in outbound prompts. Do not put real personal data in the repository.
 - **Kill switch.** Default path `/etc/megacook/kill-switch`. If that file exists, or
   `MEGACOOK_KILL_SWITCH` is set, the router refuses every external model call.
-  `megacook.sendguard` refuses every send while the same path exists.
+  `megacook.sendguard` uses the same `privacy.kill_switch_on` check, including the
+  environment flag and the default `/etc/megacook/kill-switch` path.
 - **Config permissions.** Default config path `/etc/megacook/config.toml`. The loader
-  refuses to start if the running user can write the config file, its directory, or the
-  kill-switch directory. Paths are overridable for tests and development. Adapter
-  `command` values run via `/bin/sh -c`.
+  refuses to start unless the config file, its directory, and the kill-switch directory
+  are owned by root and have no write bits set. A missing kill-switch directory also
+  refuses to start. `MEGACOOK_DEV_CONFIG=1` is the explicit development override for
+  those ownership and missing-directory checks. Adapter `command` values run via
+  `/bin/sh -c`.
 
 ## What megacook does not enforce
 
@@ -69,8 +72,9 @@ enforced by the router.
   metadata labels. A client that mislabels a request can avoid a class restriction.
 - **One node per provider key.** Only one node should hold any given provider key.
   Quota is local to that node's SQLite ledger.
-- **Writable config.** If the service user can write the config or kill-switch directory,
-  the loader refuses to start. Root-owned `/etc/megacook` is the intended layout.
+- **Config ownership.** The loader checks owner uid and mode bits. A config that is not
+  root-owned, or that has any write bit set, is refused. Root-owned `/etc/megacook` is
+  the intended layout.
 - **Provider data handling.** Free providers receive prompt text that is not classified
   private. Read each provider's terms before sending anything sensitive.
 

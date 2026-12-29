@@ -115,6 +115,20 @@ def no_external_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", guarded)
 
 
+_STRICT_CONFIG_TESTS = {
+    "test_non_root_owned_config_is_refused",
+    "test_missing_kill_switch_directory_fails_closed",
+}
+
+
+@pytest.fixture(autouse=True)
+def dev_config_for_unlocked_tests(request, monkeypatch):
+    # Production load() requires root-owned files and an installed kill-switch directory.
+    # Tests that assert those refusals run without the override.
+    if request.node.name not in _STRICT_CONFIG_TESTS:
+        monkeypatch.setenv("MEGACOOK_DEV_CONFIG", "1")
+
+
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
     with DEFAULT_TEMPLATE.open("rb") as fh:

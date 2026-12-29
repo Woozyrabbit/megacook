@@ -95,14 +95,22 @@ def request_has_send_tools(body, patterns) -> bool:
     return False
 
 
-def _walk(obj, path):
-    cur = obj
-    for part in path.split("."):
-        if isinstance(cur, dict) and part in cur:
-            cur = cur[part]
-        else:
-            return None
-    return cur
+def _walk_all(obj, path):
+    """Return every case-insensitive match for a dotted path."""
+    parts = path.split(".")
+    current = [obj]
+    for part in parts:
+        nxt = []
+        want = part.lower()
+        for cur in current:
+            if isinstance(cur, dict):
+                for key, value in cur.items():
+                    if isinstance(key, str) and key.lower() == want:
+                        nxt.append(value)
+        current = nxt
+        if not current:
+            return []
+    return current
 
 
 def _values(raw):
@@ -141,11 +149,12 @@ def extract_recipients(name, arguments, cfg) -> list[str]:
     found = []
     saw_field = False
     for path in recipient_paths_for(name, cfg):
-        value = _walk(arguments, path)
-        if value is None:
+        values = _walk_all(arguments, path)
+        if not values:
             continue
         saw_field = True
-        found.extend(_values(value))
+        for value in values:
+            found.extend(_values(value))
     if not saw_field or not found:
         raise SendGuardError("send tool has no recognisable recipient field")
     return found
@@ -201,27 +210,36 @@ def enforce_completion(obj, cfg, env, alerts: set) -> dict:
         if not isinstance(message, dict):
             continue
         calls = message.get("tool_calls")
-        if not isinstance(calls, list):
-            continue
-        kept = []
         refused = False
-        for call in calls:
-            name = tool_name(call)
-            if not is_send_tool(name, patterns):
-                kept.append(call)
-                continue
-            fn = call.get("function") if isinstance(call.get("function"), dict) else {}
-            reason = check_send_call(name, fn.get("arguments"), cfg, env)
-            if reason is None:
-                kept.append(call)
-                continue
-            refused = True
-            changed = True
-            alert(alerts, name, reason)
+        if isinstance(calls, list):
+            kept = []
+            for call in calls:
+                name = tool_name(call)
+                if not is_send_tool(name, patterns):
+                    kept.append(call)
+                    continue
+                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                reason = check_send_call(name, fn.get("arguments"), cfg, env)
+                if reason is None:
+                    kept.append(call)
+                    continue
+                refused = True
+                changed = True
+                alert(alerts, name, reason)
+            if refused:
+                message["tool_calls"] = kept
+                if not kept:
+                    message.pop("tool_calls", None)
+        fn = message.get("function_call")
+        if isinstance(fn, dict) and is_send_tool(fn.get("name"), patterns):
+            reason = check_send_call(fn.get("name"), fn.get("arguments"), cfg, env)
+            if reason is not None:
+                refused = True
+                changed = True
+                alert(alerts, fn.get("name"), reason)
+                message.pop("function_call", None)
         if refused:
-            message["tool_calls"] = kept
-            if not kept:
-                message.pop("tool_calls", None)
+            if not message.get("tool_calls") and not message.get("function_call"):
                 message["content"] = REFUSAL
                 choice["finish_reason"] = "stop"
             elif not message.get("content"):
@@ -262,7 +280,14 @@ def assemble_tool_calls(chunks) -> list[dict]:
                     slot["name"] = fn["name"]
                 if isinstance(fn.get("arguments"), str):
                     slot["arguments"] += fn["arguments"]
-    return [slots[k] for k in sorted(slots)]
+            fn = delta.get("function_call")
+            if isinstance(fn, dict):
+                slot = slots.setdefault("function_call", {"id": "", "name": "", "arguments": ""})
+                if fn.get("name"):
+                    slot["name"] = fn["name"]
+                if isinstance(fn.get("arguments"), str):
+                    slot["arguments"] += fn["arguments"]
+    return [slots[k] for k in sorted(slots, key=lambda x: str(x))]
 
 
 def event_has_tool_calls(event: bytes) -> bool:
