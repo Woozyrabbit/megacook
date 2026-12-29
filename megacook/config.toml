@@ -41,6 +41,49 @@ enabled = true
 # reasoning_effort = "low"
 # model = "provider/model-id"   # tried first when the caller sends model=auto
 
+# Built-in crew role pack (megacook/crew.py): first free model per role. The crew
+# orchestrator enforces that Wraith and Receipt never share a model family with
+# Helm/Forge, and fails over across free models when a bucket is exhausted.
+[roles.helm]
+model = "groq/openai/gpt-oss-120b"
+max_output_tokens = 2048
+[roles.ledger]
+model = "cloudflare/@cf/openai/gpt-oss-20b"
+max_output_tokens = 2048
+[roles.cartographer]
+model = "groq/openai/gpt-oss-20b"
+max_output_tokens = 2048
+[roles.raven]
+model = "openrouter/recursive/flint-v1.1:free"
+max_output_tokens = 2048
+[roles.wraith]
+model = "gemini/gemini-3.5-flash-lite"
+max_output_tokens = 2048
+[roles.hand]
+model = "groq/openai/gpt-oss-20b"
+max_output_tokens = 2048
+[roles.forge]
+model = "groq/openai/gpt-oss-120b"
+max_output_tokens = 2048
+[roles.circuit]
+model = "cloudflare/@cf/openai/gpt-oss-20b"
+max_output_tokens = 2048
+[roles.kernel]
+model = "groq/openai/gpt-oss-20b"
+max_output_tokens = 2048
+[roles.breaker]
+model = "cloudflare/@cf/openai/gpt-oss-20b"
+max_output_tokens = 2048
+[roles.ship]
+model = "cloudflare/@cf/openai/gpt-oss-20b"
+max_output_tokens = 2048
+[roles.receipt]
+model = "openrouter/recursive/flint-v1.1:free"
+max_output_tokens = 2048
+[roles.parallax]
+model = "openrouter/recursive/flint-v1.1:free"
+max_output_tokens = 2048
+
 # OpenRouter limits are shared by ALL its free models.
 [providers.openrouter]
 enabled = true

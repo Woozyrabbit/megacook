@@ -142,6 +142,38 @@ directory holds; callers keep them out of notes and event text. As a backstop, f
 chars, and refused (exit 2) when it looks like a password, API key, bearer token or card
 number.
 
+## Crew role pack
+
+`megacook crew run "<goal>"` runs a small free-only crew of thirteen specialist roles.
+Each role is a prompt/profile in `megacook/crew_roles/`: Helm (chief/decide), Ledger
+(state), Cartographer (orient), Raven (outside-world sense), Wraith (challenge), Hand
+(authorised acts only), Forge (chief engineer), Circuit (app), Kernel (Linux/runtime),
+Breaker (falsify/debug), Ship (release), Receipt (reality check) and Parallax (second
+opinions). `megacook crew roles` lists them with their current free routes.
+
+The orchestrator runs Helm's plan, Forge's smallest useful build, then Wraith, Breaker and
+Receipt. All three must emit `VERDICT: PASS`; any `BLOCK` sends the findings back to Forge
+for one more round (default 2 rounds), and a blocked run is never called done. When all
+pass, Helm gives `DECISION: GO` or `DECISION: STOP`. Every reply is saved under the run
+directory (`00-goal.md`, `01-helm-plan.md`, `02-forge-build-rN.md`, checker files,
+`06-helm-decision.md`, `crew-report.md`, `state.json`) - crew outputs are files, never
+chat or messages.
+
+Models are free-only: each role's first configured free model comes from `[roles.<role>]`
+in `config.toml`; on failure the crew fails over across other configured free models.
+Wraith and Receipt are required to run on a different model family (from the model id,
+e.g. `openai-gpt-oss`, `google-gemini`, `recursive-flint`) than Helm/Forge, and the run
+refuses to proceed rather than pretend they are independent. Before starting, the crew
+takes a claim on the shared `zc` board under the `bigz` identity (`--coord-dir DIR`, or
+the `bigz-zc` wrapper when present) so it cannot collide with Sentinel or Atlas; the item
+is marked `done` only on a complete run and `release`d otherwise.
+
+Every role's system prompt carries the same hard limits: no sending to anyone (crew runs
+send nothing; outputs stay in local files), no spending or paid tiers, no GP/DWP/council
+or third-party contact, no secrets in logs/board/outputs, no captcha/stealth/cookie
+scraping, nothing deleted, and Hand acts only where Helm explicitly approved a concrete
+non-engineering step.
+
 ## Development
 
     uv venv .venv
