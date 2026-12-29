@@ -78,7 +78,7 @@ override with `ZC_DIR` or `--dir`. Identity comes from `--bot` or `ZC_BOT`; `act
 - `zc brief` — at most 15 lines: token state, each bot's board row (2h unseen = STALE),
   open claims, and the last 10 timeline events.
 
-Every mutation takes an exclusive `flock` on `.zc.lock`; JSON files are replaced
+Every mutation takes an exclusive `flock` on `.claims.lock` (the lock file already used by the other bot helpers); JSON files are replaced
 atomically. Every call updates the caller's `last_seen` when an identity is known.
 
 `GET /stats` includes a read-only `jarvis` block (`token`, `board`, `stale`,
