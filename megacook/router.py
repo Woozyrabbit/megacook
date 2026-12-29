@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .config import ConfigError, check_free
+from .config import ConfigError, check_free, env_with_file
 from .config import check_paid, provider_allowed
 from .config import PAID_PROVIDER
 from .store import day_window, model_key
@@ -335,7 +335,9 @@ class Router:
         self.cfg = cfg
         self.store = store
         self.transport = transport or http_transport
-        self.env = os.environ if env is None else env
+        # Explicit env is used as-is; otherwise the environment is filled from
+        # ~/.config/megacook/env for keys that are missing or empty.
+        self.env = env_with_file(env) if env is None else env
         self.rand = rand
 
     def credentials(self, provider):
@@ -348,6 +350,8 @@ class Router:
                 continue
             if not provider_allowed(name):
                 continue  # hard free allowlist — never list or route anything else
+            if not self.credentials(name)[0]:
+                continue  # key not present in the environment/key file: skip this provider
             for m in p.get("models") or []:
                 if m.get("enabled", True) and m.get("paid") is not True:
                     check_free(name, m)

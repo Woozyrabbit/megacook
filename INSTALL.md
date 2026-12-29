@@ -37,7 +37,7 @@ CLOUDFLARE_ACCOUNT_ID=
 GEMINI_API_KEY=
 ```
 
-Never commit or upload this file. Keys are read only from environment variables supplied by systemd.
+Never commit or upload this file. systemd loads it for the services, and megacook reads it at startup for values not already in the environment. A provider whose key is absent is skipped — never listed, never routed.
 
 ## 3. Install
 
