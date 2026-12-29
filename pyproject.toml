@@ -17,7 +17,7 @@ zc = "megacook.zc:main"
 packages = ["megacook"]
 
 [tool.setuptools.package-data]
-megacook = ["config.toml"]
+megacook = ["config.toml", "crew_roles/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

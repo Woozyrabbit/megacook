@@ -190,14 +190,16 @@ directory (`00-goal.md`, `01-helm-plan.md`, `02-forge-build-rN.md`, checker file
 `06-helm-decision.md`, `crew-report.md`, `state.json`) - crew outputs are files, never
 chat or messages.
 
-Models are free-only: each role's first configured free model comes from `[roles.<role>]`
-in `config.toml`; on failure the crew fails over across other configured free models.
-Wraith and Receipt are required to run on a different model family (from the model id,
-e.g. `openai-gpt-oss`, `google-gemini`, `recursive-flint`) than Helm/Forge, and the run
-refuses to proceed rather than pretend they are independent. Before starting, the crew
-takes a claim on the shared `zc` board under the `bigz` identity (`--coord-dir DIR`, or
-the `bigz-zc` wrapper when present) so it cannot collide with Sentinel or Atlas; the item
-is marked `done` only on a complete run and `release`d otherwise.
+Models are free-only: a role's `[roles.<role>].model` route in `config.toml` is tried first
+when it is a configured free model, then the role's built-in preferences, then other
+configured free models on failure. Wraith, Breaker and Receipt are required to run on a
+different model family (from the model id, e.g. `openai-gpt-oss`, `google-gemini`,
+`recursive-flint`) than Helm/Forge; both candidate selection and the model actually
+reported by the router are checked, and the run refuses rather than pretend independent
+gates agree. Before starting, the crew takes a claim on the shared `zc` board under the
+`bigz` identity (`--coord-dir DIR`, or the `bigz-zc` wrapper when present) so it cannot
+collide with Sentinel or Atlas; the item is marked `done` only on a complete run and
+`release`d otherwise, and a failed final update is printed in the report.
 
 Every role's system prompt carries the same hard limits: no sending to anyone (crew runs
 send nothing; outputs stay in local files), no spending or paid tiers, no GP/DWP/council
