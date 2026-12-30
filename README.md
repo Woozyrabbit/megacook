@@ -8,6 +8,9 @@ provider tiers and decides how many local agent workers the machine can afford t
   OpenRouter and Nous model IDs must end in `:free`. There is no paid-model fallback.
 - **Quota aware.** Per-provider requests-per-minute and daily limits, persistent token
   buckets, reset timezones and a local SQLite ledger. Failed upstream attempts count.
+- **Rate-limit aware.** A 429 puts only that model on a jittered exponential cooldown
+  (honouring `Retry-After`) and the request rotates to the next free model on the same
+  provider; counts and last-hit times appear in `/stats` under `rate_limits`.
 - **Measured routing.** `auto` picks the best-ranked model from observed success rate and
   latency, and fails over before a stream starts. You can also pin one explicit model.
 - **Autoscaler.** Sizes a worker pool from queue depth, available RAM, swap pressure and
