@@ -294,6 +294,12 @@ class Store:
                         str(retry_after) if retry_after is not None else None))
             db.execute("DELETE FROM rate_limits WHERE id <= (SELECT MAX(id) FROM rate_limits) - 10000")
 
+    def recent_rate_limits(self, seconds):
+        """Number of 429s recorded in the last `seconds` (for the autoscaler brake)."""
+        since = self.clock() - seconds
+        with self.tx() as db:
+            return db.execute("SELECT COUNT(*) FROM rate_limits WHERE ts>=?", (since,)).fetchone()[0]
+
     def rate_limit_summary(self):
         now = self.clock()
         day_start, _ = day_window(now, "UTC", "00:00")

@@ -49,6 +49,9 @@ class GenericAdapter:
         self.kind = self.cfg["type"]
         self.timeout = cfg.get("adapter_timeout_seconds", 15)
         self.secret_names = cfg.get("_secret_names", [])
+        # The adapter never sets more workers than the configured ceiling: a
+        # hardcoded 8 here silently capped configs that legitimately ask for more.
+        self.max_workers = cfg.get("_max_workers", 8)
 
     def validate(self):
         field = "command" if self.kind == "command" else "url"
@@ -121,8 +124,8 @@ class GenericAdapter:
         return parse_count(self._call("current_workers"), self.cfg["current_workers"].get("json_path", ""))
 
     def set_workers(self, n):
-        if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= 8:
-            raise ValueError("worker count must be an integer between 0 and 8")
+        if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= self.max_workers:
+            raise ValueError(f"worker count must be an integer between 0 and {self.max_workers}")
         self._call("set_workers", n)
 
 
@@ -140,7 +143,8 @@ def make_adapter(cfg) -> WorkerAdapter:
     if heartbeat.get("secret_env"):
         hidden.add(heartbeat["secret_env"])
     hidden.add("MEGACOOK_HEARTBEAT_SECRET")
-    adapter = GenericAdapter({**a, "_secret_names": sorted(hidden)})
+    adapter = GenericAdapter({**a, "_secret_names": sorted(hidden),
+                              "_max_workers": a["max_workers"]})
     adapter.validate()
     return adapter
 
@@ -156,19 +160,30 @@ def read_memory(path="/proc/meminfo"):
         raise RuntimeError("MemAvailable missing from /proc/meminfo")
     return {
         "available_mb": values["MemAvailable"],
+        "total_mb": values.get("MemTotal", 0.0),
         "swap_total_mb": values.get("SwapTotal", 0.0),
         "swap_free_mb": values.get("SwapFree", 0.0),
     }
 
 
+def read_loadavg(path="/proc/loadavg"):
+    """One-minute load average, or None when the host does not expose it."""
+    try:
+        return float(Path(path).read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 class Autoscaler:
-    def __init__(self, cfg, store, adapter=None, memory=read_memory, env=None, ramp_on_start=False):
+    def __init__(self, cfg, store, adapter=None, memory=read_memory, env=None, ramp_on_start=False,
+                 loadavg=read_loadavg):
         self.cfg = cfg
         self.a = cfg["autoscaler"]
         self.store = store
         self.adapter = adapter
         self.memory = memory
         self.env = env
+        self.loadavg = loadavg
         self.pending_direction = 0
         self.pending_count = 0
         self.ramp_pending = bool(ramp_on_start)
@@ -214,6 +229,30 @@ class Autoscaler:
         desired = max(a["min_workers"], min(a["max_workers"], demand))
         target = min(desired, safety)
 
+        # Optional automatic back-off brakes. Each key is opt-in: absent means
+        # the brake is disabled, so older configs keep their exact behaviour.
+        brakes = []
+        ram_used_fraction = None
+        if mem.get("total_mb"):
+            ram_used_fraction = 1.0 - mem["available_mb"] / mem["total_mb"]
+            if a.get("ram_brake_fraction") is not None and ram_used_fraction >= a["ram_brake_fraction"]:
+                brakes.append("ram")
+        load1 = None
+        if a.get("max_load") is not None:
+            load1 = self.loadavg()
+            if load1 is not None and load1 > a["max_load"]:
+                brakes.append("load")
+        recent_rate_limits = None
+        if a.get("rate_limit_brake") is not None:
+            recent_rate_limits = self.store.recent_rate_limits(
+                a.get("rate_limit_window_seconds", 600))
+            if recent_rate_limits >= a["rate_limit_brake"]:
+                brakes.append("rate_limits")
+        if brakes:
+            # At most halve the pool, never below one worker, and cut now
+            # instead of waiting out the scale-down hysteresis.
+            target = min(target, max(1, current // 2))
+
         apply = False
         reason = "unchanged"
         restart_ramp = False
@@ -230,8 +269,9 @@ class Autoscaler:
             self.reset()
         elif target == current:
             self.reset()
-        elif target < current and current > safety:
-            apply, reason = True, "immediate safety or ceiling reduction"
+        elif target < current and (current > safety or brakes):
+            apply, reason = True, ("immediate brake: " + ",".join(brakes)) if brakes else (
+                "immediate safety or ceiling reduction")
             self.reset()
         else:
             direction = 1 if target > current else -1
@@ -253,6 +293,10 @@ class Autoscaler:
             "remaining_daily_requests": remaining, "swap_pressure": swap_pressure,
             "reserve_mb": reserve, "apply": apply, "applied": False, "reason": reason,
             "restart_ramp": restart_ramp,
+            "brakes": brakes, "ram_used_fraction": (
+                round(ram_used_fraction, 4) if ram_used_fraction is not None else None),
+            "load1": round(load1, 2) if load1 is not None else None,
+            "recent_rate_limits": recent_rate_limits,
         }
         if apply and not dry:
             self.adapter.set_workers(target)
