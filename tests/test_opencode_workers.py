@@ -127,11 +127,12 @@ def test_run_worker_refuses_non_free_model():
 
 
 class FakeRunner:
-    def __init__(self, tokens=30, fail_models=(), rate_limited=False, sleep=0.0):
+    def __init__(self, tokens=30, fail_models=(), rate_limited=False, sleep=0.0, gate=None):
         self.tokens = tokens
         self.fail_models = set(fail_models)
         self.rate_limited = rate_limited
         self.sleep = sleep
+        self.gate = gate
         self.calls = []
         self.active = 0
         self.peak = 0
@@ -142,6 +143,10 @@ class FakeRunner:
             self.calls.append((model, prompt, workdir))
             self.active += 1
             self.peak = max(self.peak, self.active)
+        if self.gate is not None:
+            # rendezvous: every worker in the wave must be active before any
+            # finishes, so peak concurrency is deterministic under CPU load
+            self.gate.wait(timeout=5)
         if self.sleep:
             time.sleep(self.sleep)
         with self.lock:
@@ -266,7 +271,7 @@ def test_pool_records_invalid_queue_line_as_failed_job(cfg, store):
 def test_pool_parallel_claims_and_state_writes_do_not_race(cfg, store):
     # regression: concurrent jobs used to collide on the shared snapshot tmp file
     # and one worker crashed before it ever ran (live smoke: 8 launched, 7 records)
-    runner = FakeRunner(tokens=5, sleep=0.02)
+    runner = FakeRunner(tokens=5, gate=threading.Barrier(8))
     pool = make_pool(cfg, store, runner)
     for i in range(24):
         pool.enqueue({"id": f"p-{i}", "prompt": f"task {i}"})
