@@ -205,6 +205,57 @@ def test_run_worker_completed_while_logging_429_stays_success(tmp_path, cfg, sto
     assert cooled == 0
 
 
+def test_run_worker_delayed_completion_after_429_retry_line_stays_success(tmp_path):
+    # The reviewer's probe: opencode logs "429 rate limit; retrying", waits out
+    # its own backoff (here 1s, well past any fixed grace), then emits valid
+    # text + step_finish and exits 0.  That must stay success, never rate-limited.
+    body = ("echo 'ERROR 429 rate limit; retrying' >&2\n"
+            "sleep 1\n" + EVENTS_OUT)
+    b = fake_bin(tmp_path, body)
+    started = time.monotonic()
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=30)
+    elapsed = time.monotonic() - started
+    assert elapsed >= 0.9, f"worker finished in {elapsed:.2f}s, probe did not sleep"
+    assert result.success and result.rc == 0, result
+    assert result.text == "ZEN_OK"
+    assert not result.rate_limited
+    assert not result.timed_out
+
+
+def test_run_worker_transient_429_then_silence_is_aborted(tmp_path, monkeypatch):
+    # A worker that logs a transient 429 and then hangs forever (its retry loop
+    # never returns) must still be killed, and counted as rate-limited -- after
+    # the hang grace, not after any fixed short grace.
+    import megacook.opencode_workers as opencode_workers_mod
+    monkeypatch.setattr(opencode_workers_mod, "RATE_LIMIT_HANG_GRACE", 0.4)
+    body = ("echo 'ERROR 429 rate limit; retrying' >&2\n"
+            "exec sleep 60\n")
+    b = fake_bin(tmp_path, body)
+    started = time.monotonic()
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=60)
+    elapsed = time.monotonic() - started
+    assert elapsed < 5, f"waited {elapsed:.1f}s for a hung worker after 429"
+    assert not result.success and result.rate_limited and not result.timed_out
+    assert "429" in (result.error or "")
+
+
+def test_run_worker_quota_exhausted_text_still_aborts_immediately(tmp_path):
+    # Control: terminal quota text is still fatal at once, with no grace wait.
+    body = ("echo 'message=\"stream error\" error.error=\"AI_APICallError: "
+            "Free usage limit reached; retry-after: 45\"' >&2\n"
+            "exec sleep 60\n")
+    b = fake_bin(tmp_path, body)
+    started = time.monotonic()
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=60)
+    elapsed = time.monotonic() - started
+    assert elapsed < 2, f"waited {elapsed:.1f}s on terminal quota text"
+    assert result.rate_limited and result.retry_after == 45.0
+    assert not result.success and not result.timed_out
+
+
 def test_run_worker_answer_text_mentioning_usage_limit_is_not_rate_limited(tmp_path):
     body = (
         "printf '%s\\n' "

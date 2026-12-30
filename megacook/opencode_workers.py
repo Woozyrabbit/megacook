@@ -101,6 +101,21 @@ RATE_LIMIT_RE = re.compile(
 RETRY_AFTER_RE = re.compile(r"(?i)retry[\s_-]?after[:\s=]+(\d+)")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
+# Only text that says the shared free bucket is SPENT aborts the worker at
+# once.  A bare "429 ... retrying" line is what opencode logs while it backs
+# off and retries on its own; killing the child there discards the answer it
+# was about to produce.  Transient lines are remembered (see
+# RATE_LIMIT_HANG_GRACE) but are never fatal on their own.
+QUOTA_EXHAUSTED_RE = re.compile(
+    r"(?i)(quota exceeded|quota_exceeded|usage limit|usage_limit|limit reached|"
+    r"limit_reached|free tier|free_tier|insufficient quota|insufficient_quota|"
+    r"exceeded your)"
+)
+# Seconds of total silence after a transient 429 line before the child counts
+# as hung (its own retry loop is not coming back) and is killed.  Far longer
+# than opencode's normal retry backoff, far shorter than the job timeout.
+RATE_LIMIT_HANG_GRACE = 60.0
+
 ANSWER_FILE = "opencode-answer.md"
 JOBS_FILE = "opencode_jobs.jsonl"
 STATE_FILE = "opencode_workers.json"
@@ -481,7 +496,7 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
                             error=f"cannot start opencode: {e}", started=started)
     timed_out = False
     rate_limit_abort = False
-    abort_state: dict[str, str | None] = {"error": None}
+    abort_state: dict[str, object] = {"error": None, "transient": None, "last": time.monotonic()}
     out_chunks: list[str] = []
     err_chunks: list[str] = []
     watch = threading.Event()
@@ -490,11 +505,19 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
         try:
             for line in iter(stream.readline, ""):
                 chunks.append(line)
-                if not watch.is_set():
-                    hit = _rate_limit_line(line)
-                    if hit is not None and abort_state["error"] is None:
+                abort_state["last"] = time.monotonic()
+                hit = _rate_limit_line(line)
+                if hit is None:
+                    continue
+                if QUOTA_EXHAUSTED_RE.search(hit):
+                    # The free bucket is spent: abort now, as before.
+                    if not watch.is_set() and abort_state["error"] is None:
                         abort_state["error"] = hit
                         watch.set()
+                elif abort_state["transient"] is None:
+                    # "429 ... retrying" is a transient backoff line: remember
+                    # it, do not kill the worker that is about to answer.
+                    abort_state["transient"] = hit
         except (OSError, ValueError):  # stream closed during shutdown
             pass
         finally:
@@ -524,9 +547,8 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
             if rc is not None:
                 break
             if watch.is_set():
-                # A worker that logged a transient rate limit may still be
-                # emitting its answer after a retry; give it a brief moment to
-                # finish and exit cleanly before treating it as hung.
+                # Terminal quota text: the bucket is spent, so the worker is
+                # gone -- give it a poll's grace to exit cleanly, then kill.
                 grace_until = min(deadline, time.monotonic() + 0.25)
                 while rc is None and time.monotonic() < grace_until:
                     time.sleep(0.01)
@@ -540,6 +562,22 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
                     rc = -9
                 # Only a child that did not finish successfully is aborted;
                 # one that exited 0 in the race window keeps its success.
+                if rc != 0:
+                    rate_limit_abort = True
+                    rc = -9
+                break
+            if abort_state["transient"] is not None and (
+                    time.monotonic() - float(abort_state["last"]) > RATE_LIMIT_HANG_GRACE):
+                # It logged a transient "429 ... retrying" and then went
+                # silent for longer than the grace: its retry loop is not
+                # coming back, so abort and cool the provider.
+                if abort_state["error"] is None:
+                    abort_state["error"] = abort_state["transient"]
+                _kill_group(proc)
+                try:
+                    rc = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                    rc = -9
                 if rc != 0:
                     rate_limit_abort = True
                     rc = -9
