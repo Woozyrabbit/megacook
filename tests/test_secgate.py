@@ -6,7 +6,7 @@ from megacook import secgate
 
 
 def _reply(obj):
-    return json.dumps({"choices": [{"message": {"content": json.dumps(obj)}}]})
+    return json.dumps(obj)
 
 
 def test_route_order_prefers_groq_then_nvidia_then_cloudflare():
