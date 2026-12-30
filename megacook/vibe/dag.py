@@ -357,6 +357,9 @@ def validate_waves(tasks: list[dict], waves: list[list[str]]) -> list[str]:
             errs.append(f"wave {wi + 1} is empty or not a list")
             continue
         for tid in wave:
+            if not isinstance(tid, str):
+                errs.append(f"wave {wi + 1} has a non-string task id: {tid!r}")
+                continue
             if tid not in by_id:
                 errs.append(f"wave {wi + 1} names unknown task {tid}")
                 continue
@@ -367,7 +370,9 @@ def validate_waves(tasks: list[dict], waves: list[list[str]]) -> list[str]:
             seen.append(tid)
         for i, a in enumerate(wave):
             for b in wave[i + 1:]:
-                if a in by_id and b in by_id and tasks_conflict(by_id[a], by_id[b]):
+                if (isinstance(a, str) and isinstance(b, str)
+                        and a in by_id and b in by_id
+                        and tasks_conflict(by_id[a], by_id[b])):
                     errs.append(f"tasks {a} and {b} share a file but are in the same wave {wi + 1}")
     missing = sorted(set(by_id) - set(where))
     if missing:
@@ -394,7 +399,8 @@ def render_dag_md(tasks: list[dict], waves: list[list[str]]) -> str:
         files = ", ".join(f"`{f}`" for f in t["files"])
         deps = ", ".join(t["depends_on"]) or "—"
         acc = ", ".join(t["acceptance"])
-        title = t["title"].replace("|", "/")
+        title = re.sub(r"[\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029]+", " ",
+                       t["title"].replace("|", "\\|")).strip()
         lines.append(f"| {t['id']} | {title} | {files} | {deps} | `{t['test']}` | {acc} | "
                      f"{'yes' if t.get('hard') else 'no'} |")
     return "\n".join(lines) + "\n"

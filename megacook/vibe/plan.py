@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -42,6 +43,19 @@ def run_dag(spec: dict, client, cfg: dict, *, calls: list, task_id: str,
     return tasks, waves, used
 
 
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_run_id(run_id) -> str:
+    """A run id is a single safe path component: no separators or traversal."""
+    if not isinstance(run_id, str) or not run_id:
+        raise VibeError("run_id must be a non-empty string")
+    if not RUN_ID_RE.match(run_id) or ".." in run_id:
+        raise VibeError("run_id must be 1-128 chars of letters, digits, '.', '_' or '-' "
+                        "and must not contain path separators or '..'")
+    return run_id
+
+
 def _write(out: Path, artifacts: list, name: str, text: str) -> None:
     (out / name).write_text(text.rstrip() + "\n", encoding="utf-8")
     artifacts.append(name)
@@ -63,7 +77,15 @@ def plan_request(request: str, client, *, cfg: dict, out_root=None, run_id=None,
     if run_id is None:
         run_id = ("vibe-" + now.strftime("%Y%m%dT%H%M%SZ") + "-"
                   + hashlib.sha1(request.encode("utf-8")).hexdigest()[:6])
-    out = Path(out_root) if out_root else Path(state_dir(cfg)) / "vibe" / run_id
+    run_id = validate_run_id(run_id)
+    if out_root:
+        root = Path(out_root).resolve()
+        out = Path(out_root)
+    else:
+        root = (Path(state_dir(cfg)) / "vibe").resolve()
+        out = root / run_id
+    if out.resolve() != root and root not in out.resolve().parents:
+        raise VibeError("run directory escapes the vibe output root")
     out.mkdir(parents=True, exist_ok=True)
 
     calls: list[dict] = []

@@ -271,6 +271,13 @@ def is_test_ref(value) -> bool:
     s = value.strip()
     if s != value or not (4 <= len(s) <= 200) or not TEST_REF_RE.match(s):
         return False
+    # A test id is a repo-relative path (optionally followed by a ::node id);
+    # refuse traversal and absolute paths instead of accepting "../../x::test".
+    if ".." in s or "\\" in s:
+        return False
+    path = s.split("::", 1)[0]
+    if path.startswith("/") or any(part in ("", ".", "..") for part in path.split("/")):
+        return False
     low = s.lower()
     return "::" in s or "test" in low or ".spec." in low
 

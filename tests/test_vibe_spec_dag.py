@@ -15,6 +15,7 @@ from megacook.vibe import (
     parse_spec_md,
     paths_conflict,
     plan_request,
+    render_dag_md,
     stage_candidates,
     validate_dag,
     validate_intake,
@@ -22,6 +23,7 @@ from megacook.vibe import (
     validate_tasks,
     validate_waves,
 )
+from megacook.vibe.client import is_test_ref
 from megacook.vibe.dag import normalise_tasks
 from megacook.vibe.spec import KNOWN_SECTIONS, normalise_spec
 
@@ -529,3 +531,92 @@ def test_model_level_enabled_false_is_not_a_candidate(cfg):
     avail = available_free_models(c)
     assert f"{first_m['id']}" not in " ".join(avail)
     assert all(first_m["id"] not in key for key in avail)
+
+
+def test_provider_level_enabled_false_is_not_a_candidate(cfg):
+    c = copy.deepcopy(cfg)
+    c["providers"]["opencode-go"] = {"enabled": True, "models": [
+        {"id": "muse-ember-1.1", "free": True, "enabled": True}]}
+    assert "opencode-go/muse-ember-1.1" in available_free_models(c)
+    c["providers"]["opencode-go"]["enabled"] = False
+    avail = available_free_models(c)
+    assert "opencode-go/muse-ember-1.1" not in avail
+    assert all(not m.startswith("opencode-go/") for m in stage_candidates("spec", c))
+
+
+def test_validate_waves_rejects_non_string_entries_without_typeerror():
+    tasks = normalise_tasks(copy.deepcopy(DAG_OK))
+    errs = validate_waves(tasks, [[{"id": "T-1"}]])
+    assert any("non-string task id" in e for e in errs), errs
+    errs2 = validate_waves(tasks, [["T-1"], [["T-2"]]])
+    assert any("wave 2" in e and "non-string" in e for e in errs2), errs2
+    assert all(isinstance(e, str) for e in errs + errs2)
+
+
+def test_tampered_wave_dict_is_reported_not_typeerror(cfg, tmp_path):
+    _plan(cfg, tmp_path, FakeVibeClient())
+    run = tmp_path / "run"
+    dag = json.loads((run / "dag.json").read_text())
+    dag["waves"] = [[{"id": "T-1"}]]
+    (run / "dag.json").write_text(json.dumps(dag))
+    errs = check_run_dir(run)
+    assert any("non-string task id" in e for e in errs), errs
+
+
+@pytest.mark.parametrize("sep", ["\r", "\r\n", "\u2028", "\u2029"])
+def test_acceptance_statement_line_separators_round_trip(cfg, tmp_path, sep):
+    spec = copy.deepcopy(SPEC_OK)
+    spec["acceptance"][0]["statement"] = f"Adding a habit stores it{sep}and shows it in the list."
+    res = _plan(cfg, tmp_path, FakeVibeClient(replies={"spec": spec}))
+    assert res["status"] == "planned"
+    text = (tmp_path / "run" / "spec.md").read_text()
+    parsed = parse_spec_md(text)
+    assert parsed["acceptance"][0]["statement"] == "Adding a habit stores it and shows it in the list."
+    assert parsed["acceptance"][0]["tests"] == spec["acceptance"][0]["tests"]
+
+
+@pytest.mark.parametrize("bad", ["../escaped", "..", "a/b", "a\\b", "/abs", "",
+                                 "run id", "x" * 129])
+def test_run_id_validation_rejects_unsafe_ids(cfg, tmp_path, bad):
+    client = FakeVibeClient()
+    with pytest.raises(VibeError, match="run_id"):
+        plan_request("Build a habit tracker", client, cfg=cfg, now=T0, run_id=bad)
+    assert client.calls == []
+    assert not (tmp_path / "state").exists()
+    assert not (tmp_path / "escaped").exists()
+
+
+def test_run_id_with_out_root_rejects_path_traversal(cfg, tmp_path):
+    client = FakeVibeClient()
+    with pytest.raises(VibeError, match="run_id"):
+        plan_request("Build a habit tracker", client, cfg=cfg,
+                     out_root=tmp_path / "out", run_id="../escaped", now=T0)
+    assert client.calls == []
+    assert not (tmp_path / "out").exists() and not (tmp_path / "escaped").exists()
+
+
+def test_cli_rejects_unsafe_run_id(capsys):
+    assert cli.main(["vibe", "plan", "--run-id", "../escaped", "build x"]) == 2
+    assert "run_id" in capsys.readouterr().err
+
+
+def test_is_test_ref_rejects_traversal_and_absolute_paths():
+    assert not is_test_ref("../../etc/passwd::test")
+    assert not is_test_ref("/etc/passwd::test")
+    assert not is_test_ref("tests/../test_app.py::test_x")
+    assert not is_test_ref("tests\\test_app.py::test_x")
+    assert not is_test_ref("tests//test_app.py::test_x")
+    assert is_test_ref("tests/test_app.py::test_x")
+    assert is_test_ref("e2e/app.spec.ts")
+
+
+def test_dag_md_title_pipe_is_escaped_not_lost(cfg, tmp_path):
+    dag = copy.deepcopy(DAG_OK)
+    dag["tasks"][0]["title"] = "Storage | cache module"
+    res = _plan(cfg, tmp_path, FakeVibeClient(replies={"dag": dag}))
+    assert res["status"] == "planned"
+    text = (tmp_path / "run" / "dag.md").read_text()
+    assert "| T-1 | Storage \\| cache module |" in text
+    assert "Storage / cache module" not in text
+    assert "| T-1 | Storage \\| cache module |" in render_dag_md(
+        normalise_tasks(dag), parallel_waves(normalise_tasks(dag)))

@@ -5,7 +5,7 @@ import json
 import sys
 
 from .client import RouterClient, VibeError
-from .plan import check_run_dir, plan_request
+from .plan import check_run_dir, plan_request, validate_run_id
 
 
 def vibe_command(args) -> int:
@@ -20,6 +20,12 @@ def vibe_command(args) -> int:
         return 0
 
     if args.vibe_command == "plan":
+        if getattr(args, "run_id", None) is not None:
+            try:
+                validate_run_id(args.run_id)
+            except VibeError as e:
+                print(f"megacook vibe: {e}", file=sys.stderr)
+                return 2
         from ..config import load
         try:
             cfg = load(args.config)

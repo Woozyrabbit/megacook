@@ -191,8 +191,14 @@ def run_spec(request: str, intake: dict, client, cfg: dict, *, calls: list, task
 # spec.md rendering, parsing and the acceptance-check proof
 # ---------------------------------------------------------------------------
 
+# Every character Python's str.splitlines() treats as a line boundary.  A cell
+# must stay on one physical markdown line, so these are normalised to a space
+# (not just "\n", which let \r, \r\n, U+2028 and U+2029 split an AC row).
+_LINE_BREAK_RE = re.compile(r"[\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029]+")
+
+
 def _cell(text) -> str:
-    return str(text).replace("|", "\\|").replace("\n", " ").strip()
+    return _LINE_BREAK_RE.sub(" ", str(text).replace("|", "\\|")).strip()
 
 
 def render_spec_md(spec: dict, tasks: list[dict] | None = None,
@@ -257,10 +263,13 @@ def render_spec_md(spec: dict, tasks: list[dict] | None = None,
 
 def parse_spec_md(text: str) -> dict:
     """Parse a spec.md: section headings in order plus the acceptance-check rows."""
-    sections = [m.group(1).strip() for m in re.finditer(r"^##\s+(.+?)\s*$", text or "", re.M)]
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    sections = [m.group(1).strip() for m in re.finditer(r"^##\s+(.+?)\s*$", text, re.M)]
     acceptance = []
     in_acc = False
-    for line in (text or "").splitlines():
+    # Split only on real newlines: str.splitlines() also breaks on U+2028/U+2029
+    # and would cut an acceptance row written with those characters in half.
+    for line in text.split("\n"):
         if re.match(r"^#{2,4}\s+Acceptance checks\s*$", line.strip(), re.I):
             in_acc = True
             continue
@@ -273,7 +282,7 @@ def parse_spec_md(text: str) -> dict:
             cid = m.group(1).strip()
             if not AC_ID_RE.match(cid):
                 continue  # header / separator rows
-            stmt = m.group(2).strip().replace("\\|", "|")
+            stmt = _LINE_BREAK_RE.sub(" ", m.group(2).replace("\\|", "|")).strip()
             tests_raw = m.group(3).strip()
             tests = re.findall(r"`([^`]+)`", tests_raw)
             if not tests and tests_raw:
