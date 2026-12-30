@@ -454,6 +454,36 @@ def test_cli_opencode_requeue(cfg, capsys, monkeypatch):
     assert "no parked opencode job" in capsys.readouterr().err
 
 
+def test_cli_opencode_status_corrupt_dead_letter_exits_2(cfg, capsys, monkeypatch):
+    from megacook import cli
+
+    path = dead_letter_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("not json\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "load", lambda p: cfg)
+    rc = cli.main(["--config", "/nonexistent", "opencode", "status"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "corrupt at line 1" in captured.err
+    assert "Traceback" not in captured.err and "Traceback" not in captured.out
+
+
+def test_requeue_does_not_duplicate_a_job_already_on_the_queue(cfg):
+    cfg["opencode_workers"]["max_retries"] = 0
+    pool = make_pool(cfg, None, ScriptedRunner(fail_first=None), Ticker())
+    pool.enqueue({"id": "dup", "prompt": "p"})
+    pool.run_once(desired=1)
+    assert pool.dead_letter_count() == 1
+    # crash between the queue append and the dead-letter replace: the job is in both
+    pool._append_jsonl(pool.queue_file, {"id": "dup", "prompt": "p"})
+    assert pool.queue_depth() == 1
+    job = pool.requeue_dead_letter("dup")
+    assert job == {"id": "dup", "prompt": "p"}
+    assert pool.dead_letter_count() == 0 and parked_entries(pool) == []
+    assert pool.queue_depth() == 1
+    assert [json.loads(line)["id"] for line in pool_lines(pool.queue_file)] == ["dup"]
+
+
 def test_invalid_workdir_parks_instead_of_dropping_the_job(cfg):
     pool = make_pool(cfg, None, ScriptedRunner(), Ticker())
     pool.enqueue({"id": "badwd", "prompt": "p", "workdir": "/"})

@@ -252,7 +252,12 @@ def main(argv=None):
             print("configuration OK")
             return 0
         if args.command == "opencode":
-            return _opencode(cfg, args)
+            from .opencode_workers import DeadLetterError
+            try:
+                return _opencode(cfg, args)
+            except DeadLetterError as e:
+                print(f"megacook: {e}", file=sys.stderr)
+                return 2
         if args.command == "record-crash":
             from .crashlog import record_crash
             path = record_crash(cfg, args.unit)

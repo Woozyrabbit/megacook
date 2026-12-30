@@ -727,13 +727,35 @@ class WorkerPool:
         """Number of parked jobs; raises DeadLetterError if the file is unreadable/corrupt."""
         return len(_read_dead_letter_entries(self.dead_letter_file))
 
+    @staticmethod
+    def _queued_ids(path: Path) -> set[str]:
+        """Job ids currently present in the queue file (best-effort, skips bad lines)."""
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return set()
+        ids: set[str] = set()
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                ids.add(item["id"])
+        return ids
+
     def requeue_dead_letter(self, job_id: str) -> dict | None:
         """Move one parked job back onto the queue with its retry state reset.
 
         Removes the matching dead-letter entry (under the dead-letter flock so
         two workers racing on the same job only one wins) and appends the job
         to the queue without ``_retries`` / ``_not_before`` / ``_last_error``.
-        Returns the requeued job, or ``None`` when no parked entry has that id.
+        If the id is already queued (e.g. a crash between the queue append and
+        the dead-letter replace, then a retry), the stale parked entry is dropped
+        without appending the job a second time.  Returns the requeued job, or
+        ``None`` when no parked entry has that id.
         """
         if not isinstance(job_id, str) or not job_id:
             raise OpenCodeWorkerError("job_id must be a non-empty string")
@@ -771,8 +793,11 @@ class WorkerPool:
                         fh.flush()
                         os.fsync(fh.fileno())
                     # Append to the queue before dropping the parked entry: a
-                    # crash leaves a duplicate, never a lost job.
-                    self._append_jsonl(self.queue_file, job)
+                    # crash leaves a duplicate, never a lost job.  Re-running
+                    # requeue is idempotent: an id already in the queue is not
+                    # appended again, the stale parked entry is just dropped.
+                    if job_id not in self._queued_ids(self.queue_file):
+                        self._append_jsonl(self.queue_file, job)
                     os.replace(tmp, path)
                 except Exception:
                     if fd >= 0:
