@@ -111,6 +111,29 @@ them. If `bwrap` is
 missing the job fails closed instead of running with the host home dir readable
 (`run_worker(..., sandbox=False)` is the explicit, test-only override).
 
+### Crash checkpoints and mid-task resume
+
+Long jobs survive a crash, a kill or a service restart instead of restarting from
+scratch. Every job keeps a checkpoint under `<state_dir>/opencode-checkpoints/`
+(`opencode_workers.checkpoint_dir` overrides): `<key>.json` is rewritten atomically
+as the worker streams JSON events (opencode `sessionID`, steps, tokens, child pid,
+owner pid plus its `/proc` start time), `<key>.events.jsonl` journals every stdout
+line, and `<key>.job.json` holds the job spec and prompt. The claim checkpoint is
+written *before* the queue line is removed, so a crash between claim and start
+loses nothing.
+
+At start (and on each `run_forever` tick) the pool scans for `claimed`/`running`
+checkpoints whose owner process is gone, puts those jobs back at the head of the
+queue flagged `_resume`, and runs them with `opencode run --session <session-id>`
+plus a short continuation prompt: the same opencode conversation continues from
+where it stopped rather than starting the task over. If the worker child is killed
+while the pool stays alive, the killed attempt has already captured the session and
+step count, so the retry also continues with `--session`. A job that crashed before
+any session id was captured still resumes (fresh attempt with the stored prompt);
+a job whose answer was already recorded is replayed from the checkpoint without
+running again. `megacook opencode status` reports `checkpoints` counts and the
+`recoverable` job ids; `pool.run_once()` includes `recovered` in its summary.
+
 To let the autoscaler size the opencode pool, use the plugin adapter:
 
 ```toml

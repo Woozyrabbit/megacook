@@ -1,0 +1,556 @@
+"""Crash-resume tests for long opencode worker jobs (mid-task checkpoints).
+
+The done-check runs a real worker subprocess against a fake ``opencode`` CLI,
+kills the pool process mid-task, starts a new pool on the same state directory,
+and proves from the fake's own call log and progress file that the resumed job
+continued the SAME opencode session at step 3 instead of restarting at step 1.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from megacook.opencode_workers import WorkerPool, WorkerResult, run_worker
+from megacook.worker_checkpoint import (
+    CheckpointStore, checkpoint_key, current_owner, owner_alive, proc_start_time,
+)
+
+REPO_ROOT = str(Path(__file__).resolve().parents[1])
+needs_bwrap = pytest.mark.skipif(shutil.which("bwrap") is None,
+                                 reason="bwrap not installed")
+
+
+FAKE_OPENCODE = r'''#!/usr/bin/python3 -S
+import json, os, sys, time
+
+args = sys.argv[1:]
+if args and args[0] == "models":
+    print("opencode/big-pickle")
+    sys.exit(0)
+if not args or args[0] != "run":
+    sys.stderr.write("unexpected argv: %r\n" % (args,))
+    sys.exit(2)
+
+def opt(name):
+    if name in args:
+        return args[args.index(name) + 1]
+    return None
+
+model = opt("--model")
+session = opt("--session")
+message = args[-1]
+
+with open("calls.jsonl", "a") as fh:
+    fh.write(json.dumps({"argv": args, "model": model, "session": session,
+                         "message": message, "pid": os.getpid()}) + "\n")
+
+ctrl = {}
+if os.path.exists(".fake-control.json"):
+    ctrl = json.load(open(".fake-control.json"))
+total = int(ctrl.get("total", 4))
+pause_after = ctrl.get("pause_after_step")
+pause_seconds = float(ctrl.get("pause_seconds", 30))
+step_sleep = float(ctrl.get("step_sleep", 0.0))
+
+state = {}
+if os.path.exists(".fake-state.json"):
+    state = json.load(open(".fake-state.json"))
+if session and state.get("session") == session:
+    resumed = True
+    step = int(state.get("step", 0))
+else:
+    resumed = False
+    state = {"session": "ses_fake_%d_%d" % (os.getpid(), int(time.time() * 1000)),
+             "step": 0}
+    open("progress.log", "w").close()
+    step = 0
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+emit({"type": "step_start", "sessionID": state["session"], "part": {"type": "step-start"}})
+while step < total:
+    step += 1
+    with open("progress.log", "a") as fh:
+        fh.write("step %d\n" % step)
+    state["step"] = step
+    with open(".fake-state.json", "w") as fh:
+        json.dump(state, fh)
+    emit({"type": "step_finish", "sessionID": state["session"],
+          "part": {"reason": "tool" if step < total else "stop",
+                   "tokens": {"total": 10, "input": 8, "output": 2, "reasoning": 0,
+                              "cache": {"read": 0, "write": 0}}, "cost": 0}})
+    if pause_after is not None and int(pause_after) == step:
+        time.sleep(pause_seconds)
+    if step_sleep:
+        time.sleep(step_sleep)
+emit({"type": "text", "sessionID": state["session"],
+      "part": {"type": "text", "text": "DONE after %d steps (resumed=%s)" % (step, resumed)}})
+'''
+
+
+def make_fake_opencode(tmp_path: Path) -> Path:
+    path = tmp_path / "fake-opencode"
+    path.write_text(FAKE_OPENCODE, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def pool_cfg(tmp_path: Path, fake_bin: Path, *, max_attempts: int = 2) -> dict:
+    return {
+        "server": {"state_dir": str(tmp_path / "state")},
+        "opencode_workers": {
+            "bin": str(fake_bin),
+            "models": ["opencode/big-pickle"],
+            "queue_file": str(tmp_path / "state" / "opencode_queue.jsonl"),
+            "max_concurrency": 2,
+            "job_timeout_seconds": 30,
+            "max_attempts": max_attempts,
+            "backoff_base_seconds": 0,
+            "backoff_max_seconds": 0,
+            "poll_seconds": 0.1,
+            "retry_delay_seconds": 0,
+        },
+    }
+
+
+def make_pool(cfg: dict, runner=None, store=None) -> WorkerPool:
+    return WorkerPool(cfg, store, runner=runner, discover=lambda b: ["big-pickle"],
+                      sleep=lambda s: None)
+
+
+def dead_owner() -> dict:
+    return {"pid": 999_998, "start": 12345, "instance": "dead-instance"}
+
+
+def wait_for(predicate, timeout: float = 20.0, interval: float = 0.05):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        last = predicate()
+        if last:
+            return last
+        time.sleep(interval)
+    raise AssertionError(f"condition not met in {timeout}s (last={last!r})")
+
+
+# --------------------------------------------------------------- checkpoint store
+
+def test_checkpoint_key_is_safe_and_collision_free(tmp_path):
+    keys = {checkpoint_key(j) for j in
+            ("job-1", "job/1", "job 1", "../escape", "ünïcode", "a" * 200, "job-1")}
+    assert len(keys) == 6  # the duplicate job-1 collapses, the rest are distinct
+    for job_id in ("job/1", "job 1", "../escape", "ünïcode"):
+        store = CheckpointStore(tmp_path)
+        cp = store.save({"job_id": job_id, "status": "running", "steps": 1})
+        assert store.load(job_id)["steps"] == 1
+        assert store.checkpoint_path(job_id).parent == tmp_path
+        assert "/" not in store.checkpoint_path(job_id).name
+        assert cp["version"] == 1
+
+
+def test_corrupt_checkpoint_is_skipped_not_fatal(tmp_path):
+    store = CheckpointStore(tmp_path)
+    store.save({"job_id": "good", "status": "running", "steps": 2})
+    bad = store.checkpoint_path("bad")
+    bad.write_text("{not json", encoding="utf-8")
+    listed = store.all_checkpoints()
+    assert [c["job_id"] for c in listed] == ["good"]
+    assert store.summary()["running"] == 1 and store.summary()["total"] == 1
+
+
+def test_owner_liveness_detects_dead_and_recycled_pids():
+    me = current_owner("inst")
+    assert owner_alive(me)
+    assert not owner_alive(dead_owner())
+    assert not owner_alive(None)
+    # Same pid, wrong starttime = a recycled pid, not the owner.
+    assert not owner_alive({"pid": os.getpid(), "start": 1, "instance": "inst"})
+    child = subprocess.Popen(["true"])
+    start = proc_start_time(child.pid)
+    child.wait(timeout=10)
+    assert not owner_alive({"pid": child.pid, "start": start, "instance": "inst"})
+
+
+def test_claim_keeps_active_checkpoint_and_resets_terminal_generation(tmp_path):
+    store = CheckpointStore(tmp_path)
+    job = {"id": "j1", "prompt": "do it"}
+    cp = store.claim(job, dead_owner())
+    assert cp["status"] == "claimed"
+    store.save({**cp, "status": "resumable", "session_id": "ses_1", "steps": 2,
+                "attempts": [{"model": "m", "success": False}]})
+    again = store.claim(job, dead_owner())
+    assert again["status"] == "claimed"
+    assert again["session_id"] == "ses_1" and again["steps"] == 2  # history kept
+    store.save({**again, "status": "done", "steps": 9, "session_id": "ses_old"})
+    fresh = store.claim(job, dead_owner())
+    assert fresh["status"] == "claimed"
+    assert fresh["session_id"] is None and fresh["steps"] == 0  # new generation
+    assert store.load_job("j1")["job"]["prompt"] == "do it"
+
+
+# ------------------------------------------------------------ run_worker resume
+
+def test_run_worker_streams_events_and_resumes_a_session(tmp_path):
+    fake = make_fake_opencode(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".fake-control.json").write_text(json.dumps({"total": 2, "step_sleep": 0.0}))
+    events: list[dict] = []
+    spawned: list[int] = []
+    log = tmp_path / "events.jsonl"
+
+    result = run_worker("opencode/big-pickle", "ORIGINAL PROMPT", work, opencode_bin=str(fake),
+                        sandbox=False, answer_file=str(tmp_path / "answer.md"),
+                        event_log=str(log), on_event=lambda ev, raw: events.append(ev),
+                        on_spawn=lambda pid: spawned.append(pid))
+    assert result.success and result.text.startswith("DONE after 2 steps")
+    assert result.steps == 2 and result.resumed is False
+    assert result.session_id.startswith("ses_fake_")
+    assert spawned and spawned[0] > 0
+    assert [e.get("type") for e in events].count("step_finish") == 2
+    assert any(e.get("sessionID") == result.session_id for e in events)
+    assert len(log.read_text().splitlines()) >= 4  # journaled while running
+    assert (tmp_path / "answer.md").read_text().startswith("DONE after 2 steps")
+
+    # Continue the SAME session: --session on argv, continuation message sent,
+    # and the fake resumes at step 3 rather than restarting.
+    resumed = run_worker("opencode/big-pickle", "ORIGINAL PROMPT", work,
+                         opencode_bin=str(fake), sandbox=False,
+                         session_id=result.session_id,
+                         continue_prompt="Continue where you stopped.")
+    assert resumed.success and resumed.resumed is True
+    assert resumed.session_id == result.session_id
+    assert resumed.text == "DONE after 2 steps (resumed=True)"
+    calls = [json.loads(l) for l in (work / "calls.jsonl").read_text().splitlines()]
+    assert calls[0]["session"] is None and calls[0]["message"] == "ORIGINAL PROMPT"
+    assert calls[1]["session"] == result.session_id
+    assert calls[1]["message"] == "Continue where you stopped."
+    assert "--session" in calls[1]["argv"]
+
+
+def test_run_worker_refuses_bad_session_id(tmp_path):
+    fake = make_fake_opencode(tmp_path)
+    for bad in ("--model", "has space", "x" * 200, "ses/../../etc"):
+        with pytest.raises(Exception, match="invalid opencode session id"):
+            run_worker("opencode/big-pickle", "hi", tmp_path / "w", opencode_bin=str(fake),
+                       sandbox=False, session_id=bad)
+
+
+# ------------------------------------------------------------ pool crash-resume
+
+@needs_bwrap
+def test_kill_pool_mid_task_then_resume_continues_from_checkpoint(tmp_path):
+    """DONE-CHECK: kill a worker mid-task, resume it, prove continuation."""
+    fake = make_fake_opencode(tmp_path)
+    cfg = pool_cfg(tmp_path, fake)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".fake-control.json").write_text(
+        json.dumps({"total": 4, "pause_after_step": 2, "pause_seconds": 60}))
+    pool = make_pool(cfg)
+    pool.enqueue({"id": "long-1", "prompt": "do the long task", "workdir": str(work)})
+
+    runner = tmp_path / "run_pool.py"
+    runner.write_text(
+        "import json, sys\n"
+        f"sys.path.insert(0, {REPO_ROOT!r})\n"
+        "from megacook.opencode_workers import WorkerPool\n"
+        f"cfg = json.loads({json.dumps(cfg)!r})\n"
+        "pool = WorkerPool(cfg, None, discover=lambda b: ['big-pickle'])\n"
+        "print(json.dumps(pool.run_once(desired=1)), flush=True)\n",
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.Popen([sys.executable, str(runner)], cwd=REPO_ROOT, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    store = CheckpointStore(cfg["server"]["state_dir"] + "/opencode-checkpoints")
+    try:
+        cp = wait_for(lambda: (lambda c: c if c and c.get("session_id")
+                               and int(c.get("steps") or 0) >= 2 and c.get("child_pid")
+                               else None)(store.load_or_none("long-1")))
+        assert cp["status"] == "running" and cp["session_id"].startswith("ses_fake_")
+        assert cp["steps"] == 2 and cp["owner"]["pid"] == proc.pid
+        session = cp["session_id"]
+        progress = (work / "progress.log").read_text().splitlines()
+        assert progress == ["step 1", "step 2"], progress
+
+        # Crash the pool process mid-task (and its sandboxed worker child).
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and owner_alive(cp.get("owner")):
+            time.sleep(0.05)
+        assert not owner_alive(cp.get("owner"))
+        try:
+            os.kill(int(cp["child_pid"]), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        time.sleep(0.4)
+        assert (work / "progress.log").read_text().splitlines() == ["step 1", "step 2"]
+
+        # The dead owner left a running checkpoint; nothing is in the queue.
+        after_crash = store.load("long-1")
+        assert after_crash["status"] == "running"
+        assert pool.queue_depth() == 0
+        assert pool.summary()["checkpoints"]["recoverable"] == ["long-1"]
+
+        # New pool process (this one) recovers and resumes the same session.
+        pool2 = make_pool(cfg)
+        summary = pool2.run_once(desired=1)
+        assert summary["recovered"] == 1
+        assert summary["ran"] == 1 and summary["succeeded"] == 1
+
+        records = [json.loads(l) for l in
+                   (Path(cfg["server"]["state_dir"]) / "opencode_jobs.jsonl")
+                   .read_text().splitlines()]
+        assert len(records) == 1
+        rec = records[0]
+        assert rec["success"] is True and rec["resumed"] is True
+        assert rec["recovered_from_checkpoint"] is True and rec["resume_count"] == 1
+        assert rec["session_id"] == session
+        assert len(rec["attempts"]) == 1 and rec["attempts"][0]["resumed"] is True
+
+        # Proof of continuation, not restart: 1,2 (before the kill) then 3,4.
+        progress = (work / "progress.log").read_text().splitlines()
+        assert progress == ["step 1", "step 2", "step 3", "step 4"], progress
+        calls = [json.loads(l) for l in (work / "calls.jsonl").read_text().splitlines()]
+        assert len(calls) == 2
+        assert calls[0]["session"] is None and calls[0]["message"] == "do the long task"
+        assert calls[1]["session"] == session
+        assert "interrupted" in calls[1]["message"]
+        assert "--session" in calls[1]["argv"]
+        assert (work / "opencode-answer.md").read_text() == "DONE after 4 steps (resumed=True)"
+        final = store.load("long-1")
+        assert final["status"] == "done" and final["steps"] == 4
+        assert final["resume_count"] == 1 and final["record"]["job_id"] == "long-1"
+        assert store.events_path("long-1").exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+
+@needs_bwrap
+def test_kill_worker_child_while_pool_lives_retries_same_session(tmp_path):
+    fake = make_fake_opencode(tmp_path)
+    cfg = pool_cfg(tmp_path, fake)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".fake-control.json").write_text(
+        json.dumps({"total": 3, "pause_after_step": 1, "pause_seconds": 60}))
+    pool = make_pool(cfg)
+    job = {"id": "child-kill", "prompt": "finish three steps", "workdir": str(work)}
+    results: list[dict] = []
+    thread = threading.Thread(target=lambda: results.append(pool.run_job(job)), daemon=True)
+    thread.start()
+    try:
+        store = pool.checkpoints
+        cp = wait_for(lambda: (lambda c: c if c and c.get("child_pid")
+                               and int(c.get("steps") or 0) >= 1 and c.get("session_id")
+                               else None)(store.load_or_none("child-kill")))
+        session = cp["session_id"]
+        os.kill(int(cp["child_pid"]), signal.SIGKILL)  # the worker dies, the pool does not
+        thread.join(timeout=30)
+        assert not thread.is_alive(), "pool did not finish after the worker was killed"
+    finally:
+        if thread.is_alive():  # pragma: no cover - defensive cleanup
+            pass
+    record = results[0]
+    assert record["success"] is True and record["resumed"] is True
+    assert len(record["attempts"]) == 2
+    assert record["attempts"][0]["resumed"] is False
+    assert record["attempts"][1]["resumed"] is True
+    assert record["attempts"][1]["session_id"] == session
+    progress = (work / "progress.log").read_text().splitlines()
+    assert progress == ["step 1", "step 2", "step 3"], progress
+    calls = [json.loads(l) for l in (work / "calls.jsonl").read_text().splitlines()]
+    assert calls[1]["session"] == session and "--session" in calls[1]["argv"]
+
+
+def test_recover_requeues_checkpoint_with_no_session_to_run_fresh(tmp_path):
+    """A crash before the first event still resumes the JOB (fresh attempt)."""
+    calls: list[dict] = []
+
+    def runner(model, prompt, workdir, **kw):
+        calls.append({"model": model, "prompt": prompt, **kw})
+        return WorkerResult(model=model, success=True, rc=0, seconds=0.01, text="OK",
+                            session_id="ses_new", steps=1)
+
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg, runner=runner)
+    pool.enqueue({"id": "fresh-1", "prompt": "original task", "workdir": str(tmp_path / "w")})
+    claimed = pool.claim_job()  # claimed checkpoint written, worker never ran
+    assert claimed["id"] == "fresh-1"
+    cp = pool.checkpoints.load("fresh-1")
+    assert cp["status"] == "claimed" and cp["session_id"] is None
+    pool.checkpoints.save({**cp, "owner": dead_owner()})
+
+    pool2 = make_pool(cfg, runner=runner)
+    summary = pool2.run_once(desired=1)
+    assert summary["recovered"] == 1 and summary["succeeded"] == 1
+    assert calls[0]["prompt"] == "original task" and calls[0]["session_id"] is None
+    rec = json.loads((Path(cfg["server"]["state_dir"]) / "opencode_jobs.jsonl")
+                     .read_text().splitlines()[0])
+    assert rec["success"] is True
+    assert rec["recovered_from_checkpoint"] is True and rec["resumed"] is False
+
+
+def test_recover_does_not_duplicate_a_queued_resume_and_is_idempotent(tmp_path):
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg, runner=lambda m, p, w, **k: WorkerResult(model=m, success=True, rc=0, seconds=0.0, text="OK"))
+    store = pool.checkpoints
+    job = {"id": "dup-1", "prompt": "hello"}
+    store.claim(job, dead_owner())
+    store.save_job("dup-1", job, prompt="hello")
+    queue_before = pool.queue_depth()
+    first = pool.recover()
+    assert len(first) == 1 and first[0]["status"] == "resumable"
+    assert pool.queue_depth() == queue_before + 1
+    queued = json.loads(pool.queue_file.read_text().splitlines()[0])
+    assert queued["id"] == "dup-1" and queued["_resume"] is True
+    assert pool.recover() == []  # second pass: nothing left in claimed/running
+    assert pool.queue_depth() == queue_before + 1
+
+
+def test_live_owner_checkpoint_is_not_recovered(tmp_path):
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg, runner=lambda m, p, w, **k: WorkerResult(model=m, success=True, rc=0, seconds=0.0, text="OK"))
+    job = {"id": "live-1", "prompt": "hello"}
+    pool.checkpoints.claim(job, pool._owner())
+    assert pool.recover() == []
+    assert pool.queue_depth() == 0
+
+
+def test_crashed_after_answer_record_replays_without_rerunning(tmp_path):
+    calls: list[str] = []
+
+    def runner(model, prompt, workdir, **kw):
+        calls.append(prompt)
+        return WorkerResult(model=model, success=True, rc=0, seconds=0.0, text="NEW RUN")
+
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg, runner=runner)
+    spec = {"id": "done-1", "prompt": "one task", "workdir": str(tmp_path / "w")}
+    prompt_sha = __import__("hashlib").sha256(b"one task").hexdigest()[:16]
+    saved_record = {"job_id": "done-1", "success": True, "model": "opencode/big-pickle",
+                    "seconds": 1.0, "error": None, "answer_file": "/tmp/x",
+                    "prompt_sha256": prompt_sha,
+                    "attempts": [{"model": "opencode/big-pickle", "success": True,
+                                  "tokens": {"total": 4}, "resumed": False}]}
+    cp = pool.checkpoints.claim(spec, dead_owner())
+    pool.checkpoints.save_job("done-1", spec, prompt="one task")
+    pool.checkpoints.save({**cp, "status": "running", "prompt_sha256": prompt_sha,
+                           "session_id": "ses_done", "steps": 4, "answer": "ANSWER",
+                           "record": saved_record})
+    summary = pool.run_once(desired=1)
+    assert summary["recovered"] == 1 and summary["succeeded"] == 1
+    assert calls == [], "the recorded result was re-run instead of replayed"
+    assert pool.checkpoints.load("done-1")["status"] == "done"
+    jobs = (Path(cfg["server"]["state_dir"]) / "opencode_jobs.jsonl").read_text().splitlines()
+    assert len(jobs) == 1 and json.loads(jobs[0])["job_id"] == "done-1"
+    assert summary["jobs"] == {"done": 1, "failed": 0}
+
+
+def test_failed_job_checkpoint_is_terminal_and_not_resumed(tmp_path):
+    calls: list[str] = []
+
+    def runner(model, prompt, workdir, **kw):
+        calls.append(prompt)
+        return WorkerResult(model=model, success=False, rc=1, seconds=0.0,
+                            error="HTTP 429 rate limit", rate_limited=True,
+                            retry_after=45.0)
+
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin", max_attempts=1)
+    pool = make_pool(cfg, runner=runner)
+    pool.enqueue({"id": "fail-1", "prompt": "x", "workdir": str(tmp_path / "w")})
+    summary = pool.run_once(desired=1)
+    assert summary["succeeded"] == 0 and summary["jobs"]["failed"] == 1
+    cp = pool.checkpoints.load("fail-1")
+    assert cp["status"] == "failed" and cp["owner"] is None
+    pool2 = make_pool(cfg, runner=runner)
+    assert pool2.recover() == []
+    assert pool2.queue_depth() == 0
+
+
+def test_status_summary_reports_checkpoints(tmp_path, cfg):
+    import argparse
+    import contextlib
+    import io
+
+    from megacook import cli
+
+    cfg["opencode_workers"]["bin"] = str(tmp_path / "unused-bin")
+    cfg["opencode_workers"]["models"] = ["opencode/big-pickle"]
+    cfg["opencode_workers"]["queue_file"] = str(tmp_path / "state" / "opencode_queue.jsonl")
+    pool = make_pool(cfg, runner=lambda m, p, w, **k: WorkerResult(model=m, success=True, rc=0, seconds=0.0, text="OK"))
+    pool.enqueue({"id": "s1", "prompt": "x", "workdir": str(tmp_path / "w")})
+    pool.run_once(desired=1)
+    summary = pool.summary()
+    assert summary["checkpoints"]["done"] == 1 and summary["checkpoints"]["total"] == 1
+    assert summary["checkpoints"]["recoverable"] == []
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = cli._opencode(cfg, argparse.Namespace(opencode_command="status"))
+    assert rc == 0
+    data = json.loads(out.getvalue())
+    assert data["checkpoints"]["done"] == 1 and "checkpoint_dir" in data
+    assert "recoverable" in data["checkpoints"]
+
+
+def test_recovered_queue_line_gets_resume_flag_and_continues_session(tmp_path):
+    seen: list[dict] = []
+
+    def runner(model, prompt, workdir, **kw):
+        seen.append({"model": model, "prompt": prompt, **kw})
+        return WorkerResult(model=model, success=True, rc=0, seconds=0.0, text="DONE",
+                            session_id=kw.get("session_id") or "ses_new", steps=3)
+
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    store = CheckpointStore(cfg["server"]["state_dir"] + "/opencode-checkpoints")
+    job = {"id": "q-1", "prompt": "continue me", "workdir": str(tmp_path / "w")}
+    cp = store.claim(job, dead_owner())
+    store.save_job("q-1", job, prompt="continue me")
+    store.save({**cp, "status": "resumable", "session_id": "ses_q", "steps": 2,
+                "model": "opencode/big-pickle"})
+    pool = make_pool(cfg, runner=runner)
+    pool.enqueue(job)  # the original queue line survived the crash
+    assert pool.summary()["checkpoints"]["recoverable"] == ["q-1"]
+    summary = pool.run_once(desired=1)
+    assert summary["succeeded"] == 1  # already resumable: claim picks it up
+    assert seen[0]["session_id"] == "ses_q"
+    assert "interrupted" in seen[0]["continue_prompt"]
+    rec = json.loads((Path(cfg["server"]["state_dir"]) / "opencode_jobs.jsonl")
+                     .read_text().splitlines()[0])
+    assert rec["resumed"] is True and rec["resume_count"] == 1
+
+
+def test_recover_kills_orphaned_worker_child_before_resuming(tmp_path):
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg, runner=lambda m, p, w, **k: WorkerResult(model=m, success=True, rc=0, seconds=0.0, text="OK"))
+    child = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    try:
+        start = proc_start_time(child.pid)
+        job = {"id": "orphan-1", "prompt": "x"}
+        cp = pool.checkpoints.claim(job, dead_owner())
+        pool.checkpoints.save_job("orphan-1", job, prompt="x")
+        pool.checkpoints.save({**cp, "child_pid": child.pid, "child_start": start})
+        recovered = pool.recover()
+        assert len(recovered) == 1
+        assert child.wait(timeout=10) == -signal.SIGKILL
+        assert pool.queue_depth() == 1
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=10)
