@@ -18,19 +18,35 @@ def request(model="auto", **kw):
 BASE_TEXT = DEFAULT_TEMPLATE.read_text()
 
 
+def lock(p):
+    """Make the config file and its directory read-only, as load() requires."""
+    p.chmod(0o444)
+    p.parent.chmod(0o555)
+
+
+def unlock(p):
+    p.parent.chmod(0o755)
+    if p.exists():
+        p.chmod(0o644)
+
+
 def write_config(path, state_dir, **overrides):
+    if path.exists():
+        unlock(path)
     text = BASE_TEXT.replace('state_dir = "~/.local/state/megacook"', f'state_dir = "{state_dir}"')
     for old, new in overrides.items():
         assert old in text
         text = text.replace(old, new, 1)
     path.write_text(text)
+    lock(path)
 
 
 def test_reload_config_swaps_router_and_store(tmp_path, router, cfg):
     p = tmp_path / "config.toml"
     write_config(p, cfg["server"]["state_dir"],
                  **{"max_attempts_per_task = 6": "max_attempts_per_task = 2"})
-    assert router.reload_config(str(p)) is True
+    ok = router.reload_config(str(p))
+    assert ok is True, router.cfg_error
     assert router.cfg["limits"]["max_attempts_per_task"] == 2
     assert router.store.cfg is router.cfg
     assert router.cfg_error is None
@@ -41,7 +57,10 @@ def test_reload_config_swaps_router_and_store(tmp_path, router, cfg):
 def test_bad_reload_refuses_requests_until_fixed(tmp_path, router, cfg):
     p = tmp_path / "config.toml"
     old_limits = router.cfg["limits"]["max_attempts_per_task"]
+    if p.exists():
+        unlock(p)
     p.write_text("not = [toml")
+    lock(p)
     assert router.reload_config(str(p)) is False
     assert router.cfg_error and "TOMLDecodeError" in router.cfg_error
     assert router.cfg["limits"]["max_attempts_per_task"] == old_limits  # old config kept, not served
@@ -72,7 +91,9 @@ def test_watcher_reloads_on_file_change(tmp_path, router, cfg):
     watcher.start()
     try:
         time.sleep(0.05)
+        unlock(p)
         p.write_text(p.read_text().replace("max_attempts_per_task = 6", "max_attempts_per_task = 3", 1))
+        lock(p)
         deadline = time.time() + 3
         while time.time() < deadline and router.cfg["limits"]["max_attempts_per_task"] != 3:
             time.sleep(0.02)

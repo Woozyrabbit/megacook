@@ -453,6 +453,9 @@ class Router:
             max_bytes=c.get("max_bytes", 8 * 1024 * 1024),
             clock=store.clock,
         )
+        self.config_path = None
+        self.cfg_error = None
+        self.config_reloads = 0
         self.inflight = Inflight()
         self.send_alerts = set()
         self._slots = {}
@@ -468,10 +471,6 @@ class Router:
     @last_flags.setter
     def last_flags(self, value):
         self._local.flags = value
-
-        self.config_path = None
-        self.cfg_error = None
-        self.config_reloads = 0
 
     def reload_config(self, path=None):
         """Re-read the config file and swap it in, but only if it is valid.
