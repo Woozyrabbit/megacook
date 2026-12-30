@@ -137,7 +137,7 @@ def test_zai_class_allowlist_and_paid_runtime_guard(cfg, router, upstream):
 
 
 def test_zai_1302_backs_off_and_1113_hard_disables(cfg, router, store, upstream, clock):
-    enable(cfg, "zai", "nous")
+    enable(cfg, "zai")
     upstream.responses["zai"] = [{"status": 429, "code": "1302", "headers": {"Retry-After": "12"}}]
     with pytest.raises(RequestError):
         router.complete(request(ZAI), headers={

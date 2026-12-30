@@ -104,18 +104,18 @@ def only_groq(cfg):
 
 
 def test_private_request_uses_only_allowlisted_providers(cfg, router, upstream):
-    cfg["security"]["private_providers"] = ["nous"]
+    cfg["security"]["private_providers"] = ["groq"]
     for name, p in cfg["providers"].items():
-        p["enabled"] = name in ("openrouter", "nous")
+        p["enabled"] = name in ("openrouter", "groq")
     selected, _ = router.complete(request(), headers={"X-Megacook-Trust": "private"})
-    assert selected.startswith("nous/")
-    assert [c["provider"] for c in upstream.calls] == ["nous"]
+    assert selected.startswith("groq/")
+    assert [c["provider"] for c in upstream.calls] == ["groq"]
 
-    upstream.responses["nous"] = [{"status": 500}]
+    upstream.responses["groq"] = [{"status": 500}]
     with pytest.raises(RequestError) as e:
         router.complete(request(), headers={"X-Megacook-Trust": "private"})
     assert e.value.status == 503
-    assert [c["provider"] for c in upstream.calls] == ["nous", "nous"]
+    assert [c["provider"] for c in upstream.calls] == ["groq", "groq"]
 
 
 def test_private_request_refused_without_allowlist(cfg, router, upstream):

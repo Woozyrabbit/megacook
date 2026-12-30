@@ -23,7 +23,7 @@ from .sendtools import (
     assemble_tool_calls, check_send_call, enforce_completion, event_has_tool_calls,
     is_send_tool, parse_sse_obj, refusal_events, request_has_send_tools,
 )
-from .config import load as load_config
+from .config import load as load_config, provider_allowed
 from .store import model_key
 from .untrusted import wrap_tool_messages
 
@@ -499,9 +499,11 @@ class Router:
         for name, p in self.cfg["providers"].items():
             if not p.get("enabled", True):
                 continue
+            if not provider_allowed(name, self.cfg["providers"]):
+                continue  # hard free allowlist — never list or route anything else
             for m in p.get("models", []):
                 if m.get("enabled", True):
-                    check_free(name, m)
+                    check_free(name, m, extra=self.cfg["providers"])
                     out.append((name, m["id"]))
         return out
 
@@ -556,7 +558,7 @@ class Router:
         m = next((m for m in p.get("models", []) if m["id"] == mid), None)
         if m is None or (provider, mid) not in self.models():
             raise RequestError(400, "model refused", "model_not_allowed")
-        check_free(provider, m)
+        check_free(provider, m, extra=self.cfg["providers"])
         payload = {k: v for k, v in body.items() if k in ALLOWED}
         if isinstance(payload.get("messages"), list):
             opts = self.cfg.get("tool_results") or {}
