@@ -549,6 +549,6 @@ def run_job(job: dict, store: JobStore, cfg: BuildConfig, worker, *,
         # workdir) must park the job with its reason: letting it escape crashes
         # the service, which systemd then restarts in a loop forever.
         park(job, store, f"worker error: {str(e)[:300]}")
-    except (GitError, CheckpointError) as e:
+    except (GitError, CheckpointError, OSError, subprocess.SubprocessError) as e:
         park(job, store, f"error: {str(e)[:300]}")
     return job

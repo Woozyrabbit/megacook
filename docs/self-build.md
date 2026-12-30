@@ -68,24 +68,36 @@ A job never loops forever. It is **parked** with a readable reason in
   test output fed back to the worker on each retry,
 - a gate refuses the change (`gitleaks` hit, security-gate `block`),
 - a gate binary is missing (`allow_missing_gates=False` fails closed),
+- the worker cannot start (missing worker binary, missing `bwrap`, bad
+  workdir — `WorkerError` is caught and parked, never escapes the loop),
+- an OS error or subprocess timeout occurs,
 - git or `gh` fails.
 
 ## The worker and the sandbox
 
 `OpencodeCodeWorker` runs `opencode run --format json --auto --model
 opencode/<id> <prompt>` on the Zen **free** models (`DEFAULT_MODELS` is the
-free priority list from `megacook.opencode_workers`; any id that does not
-start with `opencode/` is refused at construction, so a metered model can
-never be selected). It fails over along the list and stops rotating on a
-rate limit, because the free tier is one per-IP bucket.
+free priority list from `megacook.opencode_workers`; an id that does not
+start with `opencode/` or has a second slash is refused at construction, so a
+metered `opencode-go/*` route can never be selected — note this check is
+prefix-based, not membership in the live `opencode models` list). It fails
+over along the list and stops rotating on a rate limit, because the free tier
+is one per-IP bucket.
 
 Every worker run is wrapped in `bwrap` (`megacook/selfbuild/sandbox.py`):
 
 - `/` read-only, `$HOME` replaced by an empty tmpfs — `~/.ssh`,
   `~/.config/gh`, `~/.config/megacook/env` and the rest simply do not exist
   inside the sandbox,
+- `/run` replaced by an empty tmpfs — the user D-Bus socket
+  (`/run/user/<uid>/bus`), the system bus (`/run/dbus`) and systemd's runtime
+  control paths do not exist, so `busctl --user` and `systemd-run --user`
+  cannot be used to escape the sandbox.  The systemd-resolved directory is
+  re-bound read-only when `/etc/resolv.conf` points into `/run` so DNS still
+  works,
 - only the job worktree bound read-write, plus a private `/tmp`,
-- the `opencode` binary and its own `auth.json` re-bound read-only,
+- the `opencode` binary and its own `auth.json` re-bound read-only (that
+  credential file is readable by the worker by design; keep it minimal),
 - a clean environment (`PATH`, `HOME`, `TMPDIR`, `LANG` only),
 - `--unshare-pid --unshare-ipc --unshare-uts --die-with-parent --new-session`.
 

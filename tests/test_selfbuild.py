@@ -652,6 +652,24 @@ def test_worker_exception_parks_job_instead_of_escaping(repo, fake_bin, tmp_path
     assert not (tmp_path / "gh.log").exists() or "pr create" not in (tmp_path / "gh.log").read_text()
 
 
+@pytest.mark.parametrize("exc, needle", [
+    (OSError("spawn failed"), "spawn failed"),
+    (subprocess.TimeoutExpired(["git", "push"], 300), "timed out"),
+])
+def test_os_error_and_timeout_park_job(repo, fake_bin, tmp_path, exc, needle):
+    store = new_store(tmp_path)
+    cfg = make_cfg(repo, fake_bin, tmp_path)
+
+    def boom(wt, prompt):
+        raise exc
+
+    job = run_job(store.create(REQUEST, repo=repo, base="main", base_branch="main"),
+                  store, cfg, ScriptedWorker([boom]))
+    assert job["status"] == "parked"
+    assert needle in job["parked_reason"]
+    assert store.require(job["id"])["status"] == "parked"
+
+
 # --------------------------------------------------------------------------- gates
 
 def test_gitleaks_failure_parks_before_commit_and_push(repo, origin, fake_bin, tmp_path, monkeypatch):
