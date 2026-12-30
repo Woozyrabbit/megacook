@@ -31,14 +31,17 @@ at that worker count (the inverse of tasks/hour).
 
 ## Reading
 
-* **Sweet spot: 8 workers.** 12 and 16 workers produced the same or fewer
-  verified outcomes in the same minute (15, 15, 14); the 891 → 898 → 825
-  spread is one 60 s window of noise, not an improvement.
-* **The ceiling is the free-quota bucket, not worker count.** The 44
-  successful completions were 30 on `nvidia/nemotron-3-ultra-550b-a55b`
-  (router bucket 10/min) and 14 on `gemini-3.5-flash-lite` (bucket 5/min) —
-  exactly those buckets, totalling 15 verified per minute (≈ 900/hour). Every
-  one of the 44 successes passed its grader (graded failures = 0). Every other
+* **8 is the smallest count reaching the quota ceiling.** 12 and 16 workers
+  produced the same or fewer verified outcomes in the same minute (15, 15,
+  14); the 891 → 898 → 825 spread is one 60 s window of noise. 8 and 12 are
+  flat, not ordered, and neither is better than the other.
+* **The ceiling is the free-quota bucket, not worker count.** Across the
+  three 60 s windows the 44 successes were 30 on
+  `nvidia/nemotron-3-ultra-550b-a55b` (router bucket 10/min) and 14 on
+  `gemini-3.5-flash-lite` (bucket 5/min) — the buckets refill about 15 per
+  minute (≈ 900/hour), and the 8- and 12-worker windows got 15 while the
+  16-worker window got 14. Every one of the 44 successes passed its grader
+  (graded failures = 0). Every other
   attempt (213 / 345 / 465 in 60 s) was the router refusing with `503
   no_free_model_available` after the buckets drained: the free openrouter
   models answered HTTP 429 upstream throughout, and cloudflare/gemini daily
@@ -57,6 +60,9 @@ at that worker count (the inverse of tasks/hour).
 
 ## What this does NOT measure
 
+* **The graded tasks are synthetic.** `throughput-v1` is 16 short fixed
+  prompts with deterministic graders written for this benchmark. They are not
+  real user or repository work, and passing one is not a completed agent task.
 * **It is not the opencode Zen free worker pool.** That pool (the fleet the
   autoscaler currently scales, `[autoscaler.adapter]
   megacook.opencode_workers:OpenCodeWorkerAdapter`) could not be measured:

@@ -17,9 +17,15 @@ python3 throughput/run_throughput.py --workers 8,12,16 --reps 2 \
 ```
 
 The runner talks to the local megacook router (`http://127.0.0.1:8787/v1`,
-`model=auto`) and records the router's `free_only` flag from `/stats` in the
-result header. Free-only is the contract of this lane: cost is 0.0 USD by
-construction, and a non-free router would be visible in the result header.
+`model=auto`) and checks the router's `free_only` flag from `/stats` before
+starting. **The runner refuses to run (exit 2) unless `/stats` reports
+`free_only: true`.** Pass `--allow-non-free` to override that gate explicitly;
+cost is then read from the response's `cost` / `usage.cost` field, or reported
+as `null` when the response carries none. With a verified free-only router,
+cost is 0.0 USD by construction and is reported as 0.0.
+
+The graded tasks in `throughput/tasks.json` are **synthetic** short prompts
+with deterministic graders, not real user or repository work.
 
 Unit tests (no network): `pytest tests/test_throughput_bench.py`.
 
@@ -48,7 +54,8 @@ before comparing two runs.
 * **`--reps R` (closed loop):** `R * len(tasks)` dispatches through `workers`
   slots; wall time is whatever the lane needs. Bounded quota, but the last
   wave is quantised by `workers`, so it is the weaker of the two for comparing
-  worker counts.
+  worker counts. At most `workers` tasks are submitted at a time, so an
+  interrupt cannot leave a long queue of pending tasks behind the running ones.
 
 Everything is seeded per setting (same task mix at every worker count) and
 one untimed warm-up completion runs before each setting.

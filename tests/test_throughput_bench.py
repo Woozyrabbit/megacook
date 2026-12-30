@@ -27,9 +27,10 @@ rp = _load()
 class FakeClient:
     """Deterministic stand-in for RouterClient: answers the suite in-process."""
 
-    def __init__(self, correct=True, delay=0.0):
+    def __init__(self, correct=True, delay=0.0, cost=0.0):
         self.correct = correct
         self.delay = delay
+        self.cost = cost
         self.lock = threading.Lock()
         self.active = 0
         self.peak = 0
@@ -55,7 +56,7 @@ class FakeClient:
             if self.delay:
                 time.sleep(self.delay)
             return {"text": self.answer(prompt), "model": "fake/model",
-                    "tokens_in": 10, "tokens_out": 5, "cost": 0.0}
+                    "tokens_in": 10, "tokens_out": 5, "cost": self.cost}
         finally:
             with self.lock:
                 self.active -= 1
@@ -138,7 +139,7 @@ def test_regex_grader_control():
 def test_all_correct_answers_are_verified_and_counted():
     tasks = rp.load_suite()[:4]
     client = FakeClient()
-    s = rp.run_setting(client, tasks, workers=2, reps=2, warmup=0)
+    s = rp.run_setting(client, tasks, workers=2, reps=2, warmup=0, free_only=True)
     assert s["dispatches"] == 8
     assert s["verified"] == 8 and s["verified_rate"] == 1.0
     assert s["graded_failures"] == 0 and s["error_failures"] == 0
@@ -232,10 +233,37 @@ def test_parse_workers_and_bad_counts():
         rp.parse_workers("8,x")
 
 
+def test_summarize_cost_is_zero_only_for_verified_free_only():
+    items = [{"verified": True, "seconds": 1.0, "tokens_in": 1, "tokens_out": 1,
+              "model": "m", "cost_usd": None}]
+    free = rp.summarize(items, 1, 1, 3600.0, 1, free_only=True)
+    assert free["cost_usd"] == 0.0 and free["cost_usd_per_verified"] == 0.0
+    unknown = rp.summarize(items, 1, 1, 3600.0, 1, free_only=False)
+    assert unknown["cost_usd"] is None and unknown["cost_usd_per_verified"] is None
+    known = [dict(items[0], cost_usd=0.5)]
+    paid = rp.summarize(known, 1, 1, 3600.0, 1, free_only=False)
+    assert paid["cost_usd"] == 0.5 and paid["cost_usd_per_verified"] == 0.5
+
+
+def test_closed_loop_interrupt_does_not_queue_the_whole_run(monkeypatch):
+    tasks = rp.load_suite()[:4]
+    client = FakeClient(delay=0.05)
+
+    def interrupt(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(rp, "wait", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        rp.run_setting(client, tasks, workers=2, reps=10, warmup=0)  # 40 tasks total
+    assert client.calls <= 2  # only the worker-sized in-flight batch was submitted
+
+
 # --------------------------------------------------------------------------- CLI
 
 def test_cli_writes_out_file_and_exit_codes(tmp_path, monkeypatch):
     monkeypatch.setattr(rp, "RouterClient", lambda *a, **k: FakeClient())
+    # Keep the CLI test hermetic: no live /stats GET to 127.0.0.1:8787.
+    monkeypatch.setattr(rp, "router_free_only", lambda *a, **k: True)
     out = tmp_path / "result.json"
     rc = rp.main(["--workers", "2,4", "--reps", "1", "--warmup", "0",
                   "--out", str(out), "--quiet"])
@@ -244,8 +272,10 @@ def test_cli_writes_out_file_and_exit_codes(tmp_path, monkeypatch):
     assert doc["suite"] == "throughput-v1"
     assert [s["workers"] for s in doc["settings"]] == [2, 4]
     assert doc["suite_sha256"] == rp.suite_sha256(rp.load_suite())
-    assert doc["router_free_only"] in (True, False, None)
+    assert doc["router_free_only"] is True
     assert all(s["verified"] == 16 for s in doc["settings"])
+    assert all(s["cost_usd"] == 0.0 for s in doc["settings"])
+    assert all(s["cost_usd_per_verified"] == 0.0 for s in doc["settings"])
 
     bad = rp.main(["--workers", "nope", "--quiet"])
     assert bad == 2
@@ -263,6 +293,58 @@ def test_cli_writes_out_file_and_exit_codes(tmp_path, monkeypatch):
     low = rp.main(["--workers", "1", "--reps", "1", "--warmup", "0",
                    "--min-verified-rate", "0.5", "--quiet"])
     assert low == 1
+
+
+@pytest.mark.parametrize("flag", [False, None])
+def test_cli_refuses_unless_router_free_only_is_true(flag, tmp_path, monkeypatch):
+    monkeypatch.setattr(rp, "router_free_only", lambda *a, **k: flag)
+    monkeypatch.setattr(rp, "RouterClient",
+                        lambda *a, **k: pytest.fail("sweep must not start when gate refuses"))
+    out = tmp_path / "refused.json"
+    rc = rp.main(["--workers", "1", "--reps", "1", "--warmup", "0",
+                  "--out", str(out), "--quiet"])
+    assert rc == 2
+    assert not out.exists()
+
+
+def test_cli_refuses_when_stats_endpoint_unreachable(tmp_path, monkeypatch):
+    # Real router_free_only against a closed local port -> None (unreachable).
+    monkeypatch.setattr(rp, "RouterClient",
+                        lambda *a, **k: pytest.fail("sweep must not start when gate refuses"))
+    out = tmp_path / "refused.json"
+    rc = rp.main(["--base-url", "http://127.0.0.1:9/v1", "--workers", "1",
+                  "--reps", "1", "--warmup", "0", "--out", str(out), "--quiet"])
+    assert rc == 2
+    assert not out.exists()
+
+
+def test_allow_non_free_overrides_gate_and_reports_unknown_cost(tmp_path, monkeypatch):
+    monkeypatch.setattr(rp, "router_free_only", lambda *a, **k: False)
+    monkeypatch.setattr(rp, "RouterClient", lambda *a, **k: FakeClient(cost=None))
+    out = tmp_path / "non-free.json"
+    rc = rp.main(["--workers", "1", "--reps", "1", "--warmup", "0",
+                  "--allow-non-free", "--out", str(out), "--quiet"])
+    assert rc == 0
+    doc = json.loads(out.read_text())
+    assert doc["router_free_only"] is False
+    assert doc["settings"][0]["verified"] == 16
+    assert doc["settings"][0]["cost_usd"] is None
+    assert doc["settings"][0]["cost_usd_per_verified"] is None
+
+
+def test_allow_non_free_uses_response_cost_when_present(tmp_path, monkeypatch):
+    monkeypatch.setattr(rp, "router_free_only", lambda *a, **k: None)
+    monkeypatch.setattr(rp, "RouterClient", lambda *a, **k: FakeClient(cost=0.002))
+    out = tmp_path / "non-free-cost.json"
+    rc = rp.main(["--workers", "2", "--reps", "1", "--warmup", "0",
+                  "--allow-non-free", "--out", str(out), "--quiet"])
+    assert rc == 0
+    doc = json.loads(out.read_text())
+    setting = doc["settings"][0]
+    assert doc["router_free_only"] is None
+    assert setting["verified"] == 16
+    assert setting["cost_usd"] == round(16 * 0.002, 6)
+    assert setting["cost_usd_per_verified"] == round(16 * 0.002 / 16, 6)
 
 
 def test_router_free_only_reads_stats_flag():

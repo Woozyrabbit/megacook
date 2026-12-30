@@ -22,8 +22,11 @@ Method
   count sees the same workload mix.
 * One untimed warm-up completion (when ``--warmup 1``) runs before each
   setting so the first setting is not penalised for a cold connection.
-* Cost is reported as 0.0 USD (free-only router) and the runner records the
-  router's own ``free_only`` flag from ``/stats`` when it is reachable.
+* The runner refuses to start (exit 2) unless the router's ``/stats`` reports
+  ``free_only: true``; ``--allow-non-free`` overrides that explicitly. Cost is
+  reported as 0.0 USD only on a verified free-only router; otherwise it is
+  taken from the response's ``cost``/``usage.cost`` field, or reported as null
+  when the response carries none.
 * Human attention is 0 by construction: the whole sweep is scripted.
 
 Reported per setting (zenith standard: cost + latency + attention per
@@ -52,7 +55,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -199,12 +202,19 @@ class RouterClient:
             raise RunnerError("response has no choices")
         message = choices[0].get("message") or {}
         usage = body.get("usage") or {}
+        raw_cost = body.get("cost")
+        if raw_cost is None and isinstance(usage, dict):
+            raw_cost = usage.get("cost")
+        try:
+            cost = float(raw_cost) if raw_cost is not None else None
+        except (TypeError, ValueError):
+            cost = None
         return {
             "text": message.get("content") or "",
             "model": body.get("model"),
             "tokens_in": int(usage.get("prompt_tokens") or 0),
             "tokens_out": int(usage.get("completion_tokens") or 0),
-            "cost": 0.0,
+            "cost": cost,
         }
 
 
@@ -232,7 +242,7 @@ def _pct(values: list[float], q: float):
 
 
 def summarize(items: list[dict], workers: int, reps: int, wall_seconds: float,
-              observed_max_in_flight: int) -> dict:
+              observed_max_in_flight: int, free_only: bool = False) -> dict:
     verified = sum(1 for r in items if r.get("verified"))
     errors = [r for r in items if r.get("error")]
     graded_failed = [r for r in items if not r.get("verified") and not r.get("error")]
@@ -246,6 +256,19 @@ def summarize(items: list[dict], workers: int, reps: int, wall_seconds: float,
         return round(n / wall_hours, 2) if wall_hours > 0 else None
     tok_in = sum(int(r.get("tokens_in") or 0) for r in items)
     tok_out = sum(int(r.get("tokens_out") or 0) for r in items)
+    if free_only:
+        # 0.0 USD is only claimed for a router /stats-verified free-only lane.
+        cost_total: float | None = 0.0
+        cost_per_verified: float | None = 0.0 if verified else None
+    else:
+        raw_costs = [r.get("cost_usd") for r in items]
+        if all(isinstance(c, (int, float)) and not isinstance(c, bool)
+               for c in raw_costs):
+            cost_total = round(sum(float(c) for c in raw_costs if isinstance(c, (int, float))), 6)
+            cost_per_verified = round(cost_total / verified, 6) if verified else None
+        else:
+            cost_total = None
+            cost_per_verified = None
     models: dict[str, int] = {}
     for r in items:
         key = r.get("model") or "unknown"
@@ -273,8 +296,8 @@ def summarize(items: list[dict], workers: int, reps: int, wall_seconds: float,
         "tokens_total": tok_in + tok_out,
         "tokens_per_verified": round((tok_in + tok_out) / verified, 1) if verified else None,
         "quota_requests_per_verified": round(len(items) / verified, 3) if verified else None,
-        "cost_usd": 0.0,
-        "cost_usd_per_verified": 0.0 if verified else None,
+        "cost_usd": cost_total,
+        "cost_usd_per_verified": cost_per_verified,
         "attention_human_actions": 0,
         "observed_max_in_flight": observed_max_in_flight,
         "models": dict(sorted(models.items(), key=lambda kv: -kv[1])),
@@ -288,13 +311,14 @@ def attempt(client, task: dict, rep: int = 0) -> dict:
     record = {
         "task_id": task["id"], "rep": rep, "started_utc": iso(time.time()),
         "seconds": 0.0, "verified": False, "error": None,
-        "model": None, "tokens_in": 0, "tokens_out": 0,
+        "model": None, "tokens_in": 0, "tokens_out": 0, "cost_usd": None,
     }
     try:
         out = client.complete(task["prompt"])
         record["model"] = out.get("model")
         record["tokens_in"] = int(out.get("tokens_in") or 0)
         record["tokens_out"] = int(out.get("tokens_out") or 0)
+        record["cost_usd"] = out.get("cost")
         record["verified"] = bool(grade(task, out.get("text") or ""))
         record["text_excerpt"] = (out.get("text") or "")[:160]
     except Exception as e:
@@ -314,8 +338,12 @@ def _warmup(client, tasks, warmup: int) -> None:
 
 
 def run_setting(client, tasks: list[dict], workers: int, reps: int, seed: int = 1,
-                warmup: int = 1, progress=None) -> dict:
-    """Closed-loop setting: run the suite `reps` times through `workers` slots."""
+                warmup: int = 1, progress=None, free_only: bool = False) -> dict:
+    """Closed-loop setting: run the suite `reps` times through `workers` slots.
+
+    At most `workers` tasks are submitted at a time, so an interrupt cannot
+    leave a large queue of pending tasks waiting behind the running ones.
+    """
     if workers < 1:
         raise RunnerError("workers must be >= 1")
     if reps < 1:
@@ -338,16 +366,32 @@ def run_setting(client, tasks: list[dict], workers: int, reps: int, seed: int = 
                 inflight["now"] -= 1
 
     wall0 = time.monotonic()
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(one, rep, task) for rep, task in work]
-        for fut in as_completed(futures):
-            record = fut.result()
-            results.append(record)
-            if progress:
-                progress(record)
+    pool = ThreadPoolExecutor(max_workers=workers)
+    pending: set = set()
+    next_index = 0
+    try:
+        while next_index < len(work) or pending:
+            while next_index < len(work) and len(pending) < workers:
+                rep, task = work[next_index]
+                pending.add(pool.submit(one, rep, task))
+                next_index += 1
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in done:
+                record = fut.result()
+                results.append(record)
+                if progress:
+                    progress(record)
+    except KeyboardInterrupt:
+        for fut in pending:
+            fut.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
     wall_seconds = time.monotonic() - wall0
     results.sort(key=lambda r: (r["started_utc"], r["task_id"], r["rep"]))
-    summary = summarize(results, workers, reps, wall_seconds, inflight["max"])
+    summary = summarize(results, workers, reps, wall_seconds, inflight["max"],
+                        free_only=free_only)
     summary["mode"] = "closed-loop"
     summary["items"] = results
     return summary
@@ -355,7 +399,7 @@ def run_setting(client, tasks: list[dict], workers: int, reps: int, seed: int = 
 
 def run_setting_window(client, tasks: list[dict], workers: int, duration: float,
                        seed: int = 1, warmup: int = 1, backoff_on_error: float = 2.0,
-                       progress=None) -> dict:
+                       progress=None, free_only: bool = False) -> dict:
     """Fixed-window setting: `workers` slots pull tasks for `duration` seconds.
 
     A failed attempt (router 503, timeout, ...) makes that slot sleep
@@ -409,7 +453,8 @@ def run_setting_window(client, tasks: list[dict], workers: int, duration: float,
         t.join()
     wall_seconds = time.monotonic() - wall0
     results.sort(key=lambda r: (r["started_utc"], r["task_id"], r["rep"]))
-    summary = summarize(results, workers, 0, wall_seconds, inflight["max"])
+    summary = summarize(results, workers, 0, wall_seconds, inflight["max"],
+                        free_only=free_only)
     summary["mode"] = "fixed-window"
     summary["window_seconds"] = round(duration, 3)
     summary["items"] = results
@@ -464,6 +509,9 @@ def main(argv=None) -> int:
     parser.add_argument("--min-verified-rate", type=float, default=0.0,
                         help="exit 1 when any setting scores below this verified rate")
     parser.add_argument("--out", default="", help="write full JSON (summary + items) here")
+    parser.add_argument("--allow-non-free", action="store_true",
+                        help="run even when the router /stats free_only flag is not true; "
+                             "cost is then taken from response usage (null when unknown)")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
 
@@ -474,9 +522,15 @@ def main(argv=None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
+    free_only = router_free_only(args.base_url)
+    if free_only is not True and not args.allow_non_free:
+        print(f"error: refusing to run: router {args.base_url} /stats reports "
+              f"free_only={free_only!r}, not true; this benchmark measures the "
+              f"free-model lane. Pass --allow-non-free to override.", file=sys.stderr)
+        return 2
+
     client = RouterClient(args.base_url, model=args.model, max_tokens=args.max_tokens,
                           timeout=args.timeout)
-    free_only = router_free_only(args.base_url)
     started = utc_now()
     settings = []
     for workers in worker_counts:
@@ -485,10 +539,13 @@ def main(argv=None) -> int:
             print(f"[throughput] workers={workers} tasks={len(tasks)} {kind} ...",
                   file=sys.stderr)
         if args.duration > 0:
-            summary = run_setting_window(client, tasks, workers, args.duration, warmup=args.warmup,
-                                         backoff_on_error=args.backoff_on_error)
+            summary = run_setting_window(client, tasks, workers, args.duration,
+                                         warmup=args.warmup,
+                                         backoff_on_error=args.backoff_on_error,
+                                         free_only=free_only is True)
         else:
-            summary = run_setting(client, tasks, workers, args.reps, warmup=args.warmup)
+            summary = run_setting(client, tasks, workers, args.reps, warmup=args.warmup,
+                                  free_only=free_only is True)
         settings.append(summary)
 
     doc = {
