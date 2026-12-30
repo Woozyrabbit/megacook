@@ -205,6 +205,55 @@ def test_run_worker_completed_while_logging_429_stays_success(tmp_path, cfg, sto
     assert cooled == 0
 
 
+def test_run_worker_delayed_completion_after_429_retrying_stays_success(tmp_path):
+    # worker logs a transient "429 ... retrying" line, then sleeps longer than
+    # any abort grace while opencode backs off, and finally completes cleanly.
+    # The pool must keep it alive and record success (not rc=-9 rate_limited).
+    body = (
+        "echo 'ERROR 429 rate limit; retrying' >&2\n"
+        "sleep 1\n"
+        + EVENTS_OUT
+    )
+    b = fake_bin(tmp_path, body)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=10)
+    assert result.success and result.rc == 0, result
+    assert result.text == "ZEN_OK"
+    assert not result.rate_limited
+
+
+def test_run_worker_delayed_completion_after_nonterminal_429_event_stays_success(tmp_path):
+    # an error event carrying a bare 429 (no terminal quota wording) is a
+    # retryable API error, not a refusal: opencode may keep backing off and
+    # finish; only terminal quota text may abort the child.
+    body = (
+        "printf '%s\\n' "
+        "'{\"type\":\"error\",\"error\":{\"name\":\"APIError\",\"data\":"
+        "{\"message\":\"AI_APICallError: 429 Too Many Requests\"}}}' >&2\n"
+        "sleep 0.6\n"
+        + EVENTS_OUT
+    )
+    b = fake_bin(tmp_path, body)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=10)
+    assert result.success and result.rc == 0, result
+    assert result.text == "ZEN_OK"
+    assert not result.rate_limited
+
+
+def test_run_worker_failure_after_429_retrying_is_still_rate_limited(tmp_path):
+    body = (
+        "echo 'ERROR 429 rate limit; retrying' >&2\n"
+        "sleep 0.4\n"
+        "exit 1\n"
+    )
+    b = fake_bin(tmp_path, body)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=10)
+    assert not result.success and result.rc == 1
+    assert result.rate_limited
+
+
 def test_run_worker_answer_text_mentioning_usage_limit_is_not_rate_limited(tmp_path):
     body = (
         "printf '%s\\n' "

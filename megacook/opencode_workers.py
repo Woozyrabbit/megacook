@@ -98,6 +98,12 @@ RATE_LIMIT_RE = re.compile(
     r"(?i)(\b429\b|rate[\s_-]?limit|too many requests|free[\s_-]?tier|quota exceeded|"
     r"usage limit|limit reached|try again later)"
 )
+# Terminal refusal text: opencode logs it and can then hang forever.  Only
+# this text aborts a worker; transient lines like "ERROR 429 rate limit;
+# retrying" are left to opencode's own retry loop (bounded by job timeout).
+TERMINAL_QUOTA_RE = re.compile(
+    r"(?i)(free[\s_-]?usage\s+limit|free[\s_-]?tier|quota\s+exceeded|usage\s+limit\s+reached|limit\s+reached)"
+)
 RETRY_AFTER_RE = re.compile(r"(?i)retry[\s_-]?after[:\s=]+(\d+)")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -361,6 +367,16 @@ def _rate_limit_line(line: str) -> str | None:
     return stripped[:400] if RATE_LIMIT_RE.search(stripped) else None
 
 
+def _is_terminal_quota(text: str) -> bool:
+    """True for a terminal quota refusal that warrants aborting the worker.
+
+    Transient retry-in-progress lines (``429 rate limit; retrying``) and bare
+    ``429`` errors are NOT terminal: opencode backs off and finishes on its
+    own, so killing the worker then would discard a valid answer.
+    """
+    return bool(TERMINAL_QUOTA_RE.search(text))
+
+
 def _has_rate_limit(out: str, err: str) -> bool:
     """True if any completed stream line (or stderr) reports a rate limit."""
     for chunk in (out, err):
@@ -492,7 +508,8 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
                 chunks.append(line)
                 if not watch.is_set():
                     hit = _rate_limit_line(line)
-                    if hit is not None and abort_state["error"] is None:
+                    if (hit is not None and _is_terminal_quota(hit)
+                            and abort_state["error"] is None):
                         abort_state["error"] = hit
                         watch.set()
         except (OSError, ValueError):  # stream closed during shutdown
@@ -524,9 +541,11 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
             if rc is not None:
                 break
             if watch.is_set():
-                # A worker that logged a transient rate limit may still be
-                # emitting its answer after a retry; give it a brief moment to
-                # finish and exit cleanly before treating it as hung.
+                # A terminal quota refusal was logged; opencode may hang after
+                # it, so give the child a brief moment to exit cleanly before
+                # killing it.  Transient "429 ... retrying" lines never set
+                # watch: the child is left alone to finish its retry backoff
+                # (bounded by job timeout).
                 grace_until = min(deadline, time.monotonic() + 0.25)
                 while rc is None and time.monotonic() < grace_until:
                     time.sleep(0.01)
