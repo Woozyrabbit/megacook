@@ -267,7 +267,7 @@ def parse_spec_md(text: str) -> dict:
         if in_acc:
             if re.match(r"^#{1,6}\s+", line.strip()):
                 break
-            m = re.match(r"^\|\s*([^|]+?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*$", line)
+            m = re.match(r"^\|\s*([^|]+?)\s*\|\s*(.*?)\s*(?<!\\)\|\s*(.*?)\s*\|\s*$", line)
             if not m:
                 continue
             cid = m.group(1).strip()

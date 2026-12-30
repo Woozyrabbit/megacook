@@ -53,10 +53,10 @@ def available_free_models(cfg: dict) -> dict:
     """Configured, enabled, free model keys (``provider/model-id``) with their output cap."""
     out = {}
     for pname, pcfg in (cfg.get("providers") or {}).items():
-        if not isinstance(pcfg, dict) or not pcfg.get("enabled"):
+        if not isinstance(pcfg, dict) or not pcfg.get("enabled", True):
             continue
         for m in pcfg.get("models") or []:
-            if not isinstance(m, dict) or m.get("free") is not True:
+            if not isinstance(m, dict) or not m.get("enabled", True) or m.get("free") is not True:
                 continue
             mid = m.get("id")
             if isinstance(mid, str) and mid:
