@@ -103,8 +103,11 @@ count those tokens next to router calls.
 Each worker process runs inside the same bubblewrap sandbox as the selfbuild build
 workers (`megacook.selfbuild.sandbox`): `$HOME` is a tmpfs (so `~/.hermes/.env`,
 `~/.ssh` and `~/.config/megacook/env` are unreachable), `/run` is masked, the child
-environment is cleared, and only the job workdir is writable. The opencode binary and
-its `auth.json` are rebound read-only because the model call needs them. If `bwrap` is
+environment is cleared (only an explicit caller `env` mapping is forwarded via
+`--setenv`), and only the job workdir is writable; a workdir of `/`, the home
+directory itself or any ancestor of home is refused after resolving symlinks. The
+opencode binary and its `auth.json` are rebound read-only because the model call needs
+them. If `bwrap` is
 missing the job fails closed instead of running with the host home dir readable
 (`run_worker(..., sandbox=False)` is the explicit, test-only override).
 

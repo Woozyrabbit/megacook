@@ -54,9 +54,30 @@ def opencode_realpath(binary: str = "opencode") -> Path:
     return path.resolve()
 
 
+def resolve_home(home=None) -> Path:
+    """Expand and resolve the sandbox home so ``~`` never reaches the argv."""
+    return Path(home if home is not None else Path.home()).expanduser().resolve()
+
+
+def validate_workdir(workdir, home=None) -> Path:
+    """Resolve ``workdir`` and refuse paths that would expose the host home.
+
+    The workdir is bound read-write *over* the tmpfs that hides ``$HOME``.  A
+    workdir of ``/``, the home directory itself, or any ancestor of home would
+    re-expose the real home directory (or the whole filesystem), so those are
+    rejected after resolving symlinks.
+    """
+    home_path = resolve_home(home)
+    work = Path(workdir).expanduser().resolve()
+    if work == Path("/") or work == home_path or work in home_path.parents:
+        raise SandboxError(
+            f"refusing workdir {str(work)!r}: /, home, or an ancestor of home "
+            "would re-expose the host home directory")
+    return work
+
+
 def default_auth_file(home=None) -> Path:
-    base = Path(home) if home else Path.home()
-    return base / ".local" / "share" / "opencode" / "auth.json"
+    return resolve_home(home) / ".local" / "share" / "opencode" / "auth.json"
 
 
 def bwrap_argv(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap",
@@ -70,8 +91,8 @@ def bwrap_argv(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap"
     """
     if not command:
         raise SandboxError("empty sandbox command")
-    home_path = Path(home or Path.home())
-    work = Path(workdir).expanduser().resolve()
+    home_path = resolve_home(home)
+    work = validate_workdir(workdir, home=home_path)
     argv = [
         bwrap,
         "--ro-bind", "/", "/",

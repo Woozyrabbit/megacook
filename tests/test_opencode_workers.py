@@ -5,6 +5,7 @@ import shutil
 import threading
 import time
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -12,8 +13,8 @@ from megacook import cli
 from megacook.autoscaler import make_adapter
 from megacook.config import DEFAULT_TEMPLATE, ConfigError, validate
 from megacook.opencode_workers import (
-    STATE_FILE, DESIRED_FILE, OpenCodeWorkerAdapter, WorkerPool, WorkerResult,
-    discover_models, parse_events, resolve_models, run_worker,
+    STATE_FILE, DESIRED_FILE, OpenCodeWorkerAdapter, OpenCodeWorkerError, WorkerPool,
+    WorkerResult, discover_models, parse_events, resolve_models, run_worker,
 )
 
 
@@ -373,7 +374,7 @@ def test_sandbox_argv_masks_home_and_forward_only_explicit_env(tmp_path):
     assert "--die-with-parent" in argv
     # HOME is masked by a tmpfs; the binary and auth.json are rebound after it
     i = argv.index("--tmpfs")
-    assert argv[i + 1] == str(home)
+    assert argv[i + 1] == str(home.resolve())
     assert argv.count("--ro-bind") >= 2
     assert f"{auth}" in argv
     # workdir bound read-write, never the host home
@@ -384,6 +385,84 @@ def test_sandbox_argv_masks_home_and_forward_only_explicit_env(tmp_path):
     argv_default = sandbox_argv(b, [b, "run", "p"], work, home=home)
     assert "OPENCODE_GO_API_KEY" not in argv_default
     assert "MEGACOOK_DEV_CONFIG" not in argv_default
+    assert argv_default.count("--setenv") == 4  # only PATH/HOME/TMPDIR/LANG
+
+
+def test_sandbox_argv_resolves_tilde_home_and_rejects_dangerous_workdirs(tmp_path, monkeypatch):
+    from megacook.opencode_workers import sandbox_argv
+
+    real_home = tmp_path / "realhome"
+    (real_home / ".local" / "share" / "opencode").mkdir(parents=True)
+    (real_home / ".local" / "share" / "opencode" / "auth.json").write_text("{}")
+    monkeypatch.setenv("HOME", str(real_home))
+    work = real_home / "job"
+    work.mkdir()
+    b = fake_bin(tmp_path, "echo hi")
+    argv = sandbox_argv(b, [b, "run", "p"], work, home="~")
+    assert "~" not in argv
+    i = argv.index("--tmpfs")
+    assert argv[i + 1] == str(real_home.resolve())
+    link = tmp_path / "link-to-home"
+    link.symlink_to(real_home)
+    for bad in ("/", real_home, real_home.parent, link):
+        with pytest.raises(OpenCodeWorkerError, match="workdir"):
+            sandbox_argv(b, [b, "run", "p"], bad, home="~")
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
+def test_run_worker_env_none_does_not_forward_host_secrets(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROBE_HOST_SECRET", "probe-canary-59")
+    monkeypatch.setenv("GH_TOKEN", "ghp_canary_59")
+    monkeypatch.setenv("HERMES_API_KEY", "hermes-canary-59")
+    home = tmp_path / "home"
+    home.mkdir()
+    body = (
+        "printf '{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"GH=[%s] HS=[%s] HK=[%s]\"}}\\n' "
+        "\"${GH_TOKEN:-}\" \"${PROBE_HOST_SECRET:-}\" \"${HERMES_API_KEY:-}\"\n"
+    )
+    b = fake_bin(tmp_path, body)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work", opencode_bin=b,
+                        home=home)
+    assert result.success, result.error
+    assert result.text.strip() == "GH=[] HS=[] HK=[]"
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
+def test_run_worker_rejects_home_root_and_ancestor_workdirs(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    marker = tmp_path / "ran"
+    b = fake_bin(tmp_path, f"touch {marker}\n" + EVENTS_OUT)
+    for bad in (home, "/", home.parent):
+        marker.unlink(missing_ok=True)
+        result = run_worker("opencode/big-pickle", "hello", bad, opencode_bin=b, home=home)
+        assert result.success is False, bad
+        assert "workdir" in (result.error or "")
+        assert not marker.exists(), f"worker ran with forbidden workdir {bad}"
+
+
+def test_pool_job_rejects_workdir_home_root_and_ancestor(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "secret.txt").write_text("CANARY-VALUE-59")
+    monkeypatch.setenv("HOME", str(home))
+    called: list[str] = []
+
+    def runner(model, prompt, workdir, **kw):
+        called.append(workdir)
+        return WorkerResult(model=model, success=True, rc=0, seconds=0.0, text="OK")
+
+    cfg = {"server": {"state_dir": str(tmp_path / "state")},
+           "opencode_workers": {"models": ["opencode/big-pickle"], "bin": "opencode"}}
+    pool = WorkerPool(cfg, discover=lambda b: ["big-pickle"], runner=runner)
+    for i, bad in enumerate((home, "/", home.parent)):
+        record = pool.run_job({"id": f"bad-{i}", "prompt": "hi", "workdir": str(bad)})
+        assert record["success"] is False, bad
+        assert "invalid job workdir" in (record["error"] or "")
+    assert called == [], "runner was invoked for a forbidden workdir"
+    ok = pool.run_job({"id": "good", "prompt": "hi", "workdir": str(home / "job")})
+    assert ok["success"] is True, ok
+    assert [Path(p).resolve() for p in called] == [(home / "job").resolve()]
 
 
 def test_run_worker_fails_closed_when_bwrap_is_missing(tmp_path, monkeypatch):

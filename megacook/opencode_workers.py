@@ -270,9 +270,14 @@ def sandbox_argv(opencode_bin: str, inner: list[str], workdir, *, home=None,
     """
     from .selfbuild.sandbox import (
         SandboxError, bwrap_argv, default_auth_file, opencode_realpath,
-        sandbox_available,
+        resolve_home, sandbox_available, validate_workdir,
     )
 
+    home_path = resolve_home(home)
+    try:
+        work = validate_workdir(workdir, home=home_path)
+    except SandboxError as e:
+        raise OpenCodeWorkerError(str(e)) from e
     if not sandbox_available(bwrap):
         raise OpenCodeWorkerError(
             "bwrap is not installed; refusing to run an unsandboxed opencode worker "
@@ -281,7 +286,7 @@ def sandbox_argv(opencode_bin: str, inner: list[str], workdir, *, home=None,
         binary = opencode_realpath(opencode_bin)
     except SandboxError as e:  # binary missing: let the caller report it
         raise OpenCodeWorkerError(str(e)) from e
-    auth = Path(auth_file) if auth_file else default_auth_file(home)
+    auth = Path(auth_file).expanduser() if auth_file else default_auth_file(home_path)
     ro_files = [(str(binary), str(binary))]
     if auth.exists():
         ro_files.append((str(auth), str(auth)))
@@ -289,7 +294,7 @@ def sandbox_argv(opencode_bin: str, inner: list[str], workdir, *, home=None,
     # env=None the child sees just PATH/HOME/TMPDIR/LANG, never the host env.
     forwarded = {str(k): str(v) for k, v in (env or {}).items()
                  if k not in ("PATH", "HOME", "TMPDIR", "LANG")}
-    return bwrap_argv([str(binary)] + list(inner[1:]), workdir=str(workdir), home=home,
+    return bwrap_argv([str(binary)] + list(inner[1:]), workdir=str(work), home=str(home_path),
                       ro_files=ro_files, bwrap=bwrap, env=forwarded)
 
 
@@ -310,19 +315,33 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     if len(prompt) > 100_000:
         raise OpenCodeWorkerError(f"prompt is {len(prompt)} chars; argv limit is 100000")
     workdir = Path(workdir).expanduser()
-    workdir.mkdir(parents=True, exist_ok=True)
     started = clock()
     t0 = time.monotonic()
+    if sandbox:
+        try:
+            from .selfbuild.sandbox import SandboxError, validate_workdir
+            workdir = validate_workdir(workdir, home=home)
+        except SandboxError as e:
+            return WorkerResult(model=model, success=False, rc=None,
+                                seconds=round(time.monotonic() - t0, 3), error=str(e),
+                                started=started)
+    workdir.mkdir(parents=True, exist_ok=True)
     child_env = _clean_env(env)
     args = [opencode_bin, "run", "--format", "json", "--model", model, prompt]
     if sandbox:
         try:
+            # env=None means "no explicit mapping": forward NOTHING via
+            # --setenv.  Forwarding child_env (a copy of the host environment)
+            # would undo bwrap's --clearenv and leak every host secret.
+            forwarded = None if env is None else _clean_env(env)
             args = sandbox_argv(opencode_bin, args, workdir, home=home, auth_file=auth_file,
-                                bwrap=bwrap, env=child_env)
+                                bwrap=bwrap, env=forwarded)
         except OpenCodeWorkerError as e:
             return WorkerResult(model=model, success=False, rc=None,
                                 seconds=round(time.monotonic() - t0, 3), error=str(e),
                                 started=started)
+        # bwrap itself needs no host environment; keep its own env minimal too.
+        child_env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")}
     try:
         proc = subprocess.Popen(
             args, cwd=str(workdir), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -629,7 +648,15 @@ class WorkerPool:
             models = [pinned]
         else:
             models = [None] * self.max_attempts
-        workdir = Path(job.get("workdir") or (self.state_dir / "opencode-jobs" / job_id)).expanduser()
+        raw_workdir = Path(job.get("workdir") or (self.state_dir / "opencode-jobs" / job_id)).expanduser()
+        try:
+            from .selfbuild.sandbox import SandboxError, validate_workdir
+            workdir = validate_workdir(raw_workdir)
+        except SandboxError as e:
+            record = {**base, "success": False, "seconds": 0.0, "attempts": [],
+                      "error": f"invalid job workdir: {e}"}
+            self._finish(record, {})
+            return record
         try:
             prompt = self._job_prompt(job)
         except (OpenCodeWorkerError, OSError) as e:
