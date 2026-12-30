@@ -38,7 +38,12 @@ enforced by the router.
   addresses, and generic health and benefits terms. It contains no
   personal data. A hit on an untagged request marks that request private: it goes only
   to `security.private_providers`, or it is refused. Integrations must tag
-  memory-derived context as private.
+  memory-derived context as private. Known accepted overlap: an 11-digit identifier
+  beginning with `01` (for example an order id `01234567890`) has the same shape as a
+  UK national `01xxx` number (for example `01234 567890`), so it matches and is
+  classified private/redacted. The shapes cannot be distinguished without rejecting
+  real UK numbers; callers that need such IDs to remain public must not rely on the
+  pattern.
 - **Optional redaction.** Denylist terms and private patterns are replaced with
   `[REDACTED]` in outbound prompts. Do not put real personal data in the repository.
 - **Kill switch.** Default path `/etc/megacook/kill-switch`. If that file exists, or

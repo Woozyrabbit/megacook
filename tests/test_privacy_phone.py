@@ -66,6 +66,13 @@ FALSE_POSITIVES = [
     "2026-12-30",
 ]
 
+# Documented intentional overlap (see SECURITY.md): an 11-digit id starting
+# with 01 has the same shape as a UK national 01xxx number, so it is treated
+# as a phone. These are false positives we accept rather than narrow away.
+DOCUMENTED_OVERLAPS = [
+    "01234567890",
+]
+
 
 def body(text):
     return {"messages": [{"role": "user", "content": text}]}
@@ -84,6 +91,19 @@ def test_digit_runs_and_timestamps_are_not_private(cfg, text):
     prompt = f"report {text} tests summary"
     assert not content_private(body(prompt), cfg)
     assert classify_trust(body(prompt), None, cfg) == "public"
+
+
+@pytest.mark.parametrize("text", DOCUMENTED_OVERLAPS)
+def test_eleven_digit_order_id_overlaps_uk_phone_shape(cfg, text):
+    # Accepted overlap: "01234567890" is indistinguishable from a real UK
+    # 01xxx number (e.g. 01234 567890), so it stays classified private and
+    # redacted. SECURITY.md documents this; do not narrow without losing UK
+    # national formats.
+    cfg["security"]["redact_denylist"] = []
+    prompt = f"order id {text} summary"
+    assert content_private(body(prompt), cfg)
+    assert classify_trust(body(prompt), None, cfg) == "private"
+    assert redact_patterns(prompt, DEFAULT_PRIVATE_PATTERNS) == "order id [REDACTED] summary"
 
 
 def test_default_config_uses_the_tightened_privacy_patterns(cfg):
