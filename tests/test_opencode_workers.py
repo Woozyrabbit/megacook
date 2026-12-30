@@ -1,6 +1,7 @@
 """Tests for the OpenCode CLI worker adapter (Zen free models, opencode run)."""
 
 import json
+import shutil
 import threading
 import time
 import tomllib
@@ -351,3 +352,66 @@ def test_cli_opencode_models_and_run(monkeypatch, capsys, cfg, store, tmp_path):
     assert job_id
     assert cli.main(["--config", "/nonexistent", "opencode", "status"]) == 0
     assert "queue_depth" in capsys.readouterr().out
+
+
+# ----------------------------------------------------------------- sandbox
+
+def test_sandbox_argv_masks_home_and_forward_only_explicit_env(tmp_path):
+    from megacook.opencode_workers import sandbox_argv
+
+    home = tmp_path / "home"
+    (home / ".local" / "share" / "opencode").mkdir(parents=True)
+    auth = home / ".local" / "share" / "opencode" / "auth.json"
+    auth.write_text("{}")
+    work = tmp_path / "work"
+    work.mkdir()
+    b = fake_bin(tmp_path, "echo hi")
+    argv = sandbox_argv(b, [b, "run", "--format", "json", "--model", "opencode/big-pickle", "p"],
+                        work, home=home, env={"KEEP_ME": "1", "HOME": "/should/be/ignored"})
+    assert argv[0] == "bwrap"
+    assert "--clearenv" in argv and "--unshare-pid" in argv and "--unshare-ipc" in argv
+    assert "--die-with-parent" in argv
+    # HOME is masked by a tmpfs; the binary and auth.json are rebound after it
+    i = argv.index("--tmpfs")
+    assert argv[i + 1] == str(home)
+    assert argv.count("--ro-bind") >= 2
+    assert f"{auth}" in argv
+    # workdir bound read-write, never the host home
+    assert ["--bind", str(work.resolve()), str(work.resolve())] == argv[argv.index("--bind"):argv.index("--bind") + 3]
+    assert "--setenv" in argv and "KEEP_ME" in argv
+    assert "HOME" not in argv[argv.index("--setenv") + 1:argv.index("--setenv") + 4:2]
+    # no host secret env is forwarded by default
+    argv_default = sandbox_argv(b, [b, "run", "p"], work, home=home)
+    assert "OPENCODE_GO_API_KEY" not in argv_default
+    assert "MEGACOOK_DEV_CONFIG" not in argv_default
+
+
+def test_run_worker_fails_closed_when_bwrap_is_missing(tmp_path, monkeypatch):
+    import megacook.selfbuild.sandbox as sb
+    marker = tmp_path / "ran-without-sandbox"
+    b = fake_bin(tmp_path, f"touch {marker}\n" + EVENTS_OUT)
+    monkeypatch.setattr(sb, "sandbox_available", lambda bwrap="bwrap": False)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work", opencode_bin=b,
+                        home=tmp_path / "home")
+    assert result.success is False and "bwrap" in (result.error or "")
+    assert not marker.exists(), "worker ran unsandboxed instead of failing closed"
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
+def test_run_worker_sandbox_hides_host_home_secrets(tmp_path):
+    home = tmp_path / "home"
+    (home / ".hermes").mkdir(parents=True)
+    (home / ".hermes" / ".env").write_text("SECRET=X\n")
+    (home / ".config" / "megacook").mkdir(parents=True)
+    (home / ".config" / "megacook" / "env").write_text("KEY=Y\n")
+    body = (
+        "if [ -r \"$HOME/.hermes/.env\" ] || [ -r \"$HOME/.config/megacook/env\" ]; "
+        "then R=HOME_READABLE; else R=HOME_BLOCKED; fi; "
+        "if [ -n \"${MEGACOOK_TEST_SECRET:-}\" ]; then E=ENV_LEAKED; else E=ENV_CLEAR; fi; "
+        "printf '{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"%s %s\"}}\\n' \"$R\" \"$E\"\n"
+    )
+    b = fake_bin(tmp_path, body)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work", opencode_bin=b,
+                        home=home, env={"MEGACOOK_TEST_SECRET": "leak"})
+    assert result.success, result.error
+    assert result.text.strip() == "HOME_BLOCKED ENV_CLEAR"
