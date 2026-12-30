@@ -382,7 +382,7 @@ def test_extra_provider_refuses_paid_provider_name(cfg, monkeypatch):
     # it as an extra must not admit it.
     from megacook import config as config_mod
 
-    monkeypatch.delitem(config_mod.OFFICIAL, "nous")
+    monkeypatch.delitem(config_mod.OFFICIAL, "nous", raising=False)
     extra_cfg(cfg)
     cfg["extra_providers"]["nous"] = "https://inference-api.nousresearch.com/v1"
     cfg["providers"]["nous"] = {

@@ -36,9 +36,9 @@ EXTRA_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 PAID_PROVIDERS = frozenset({"nous"})
 
 
-def provider_allowed(name: str) -> bool:
-    """The hard free allowlist: a built-in endpoint that is not a paid provider."""
-    return name in OFFICIAL and name not in PAID_PROVIDERS
+def provider_allowed(name: str, extra=()) -> bool:
+    """The hard free allowlist: a built-in or configured extra endpoint that is not paid."""
+    return name not in PAID_PROVIDERS and (name in OFFICIAL or name in extra)
 
 
 class ConfigError(ValueError):
@@ -113,8 +113,8 @@ def _peer_url(url: str) -> None:
         raise ConfigError("heartbeat.peer_url must be an http(s) URL without credentials")
 
 
-def check_free(provider: str, model: dict) -> None:
-    if not provider_allowed(provider):
+def check_free(provider: str, model: dict, extra=()) -> None:
+    if not provider_allowed(provider, extra):
         raise ConfigError(f"{provider}: provider is not on the free allowlist")
     mid = model.get("id")
     if not isinstance(mid, str) or not mid or mid != mid.strip() or any(c.isspace() for c in mid):
@@ -319,7 +319,7 @@ def validate(cfg: dict) -> dict:
                 raise ConfigError(f"{name}: reset_time must be HH:MM")
             seen = set()
             for m in p.get("models", []):
-                check_free(name, m)
+                check_free(name, m, extra=allowed)
                 if m["id"] in seen:
                     raise ConfigError(f"{name}: duplicate model {m['id']}")
                 seen.add(m["id"])
