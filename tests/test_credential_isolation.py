@@ -255,6 +255,7 @@ def test_opencode_worker_clean_env_strips_rig_secrets():
     assert cleaned == {"PATH": "/usr/bin:/bin", "KEEP_ME": "ok"}
 
 
+@pytest.mark.skipif(not HAS_BWRAP, reason="bwrap not installed")
 def test_opencode_worker_cannot_read_credential_paths(tmp_path):
     """A run_worker child must not be able to read credential-like files.
 
@@ -280,3 +281,16 @@ def test_opencode_worker_cannot_read_credential_paths(tmp_path):
     )
     assert result.success, result.error
     assert not marker.exists(), "run_worker child read a credential-like path"
+
+
+def test_opencode_worker_fails_closed_without_bwrap(tmp_path):
+    """No bwrap → run_worker refuses; it never falls back to an unsandboxed run."""
+    fake = tmp_path / "fake-opencode"
+    fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake.chmod(0o755)
+    result = opencode_workers.run_worker(
+        "opencode/big-pickle", "hello", tmp_path / "work", opencode_bin=str(fake),
+        bwrap=str(tmp_path / "no-such-bwrap"), timeout=30,
+    )
+    assert not result.success
+    assert "bwrap" in (result.error or "")
