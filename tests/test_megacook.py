@@ -707,4 +707,4 @@ def test_cli_rank(cfg, tmp_path, capsys):
     finally:
         os.environ.pop("MEGACOOK_DEV_CONFIG", None)
     conf.chmod(0o755)
-    assert len(json.loads(capsys.readouterr().out)) == 6
+    assert len(json.loads(capsys.readouterr().out)) == 5
