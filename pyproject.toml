@@ -14,7 +14,7 @@ megacook = "megacook.cli:main"
 zc = "megacook.zc:main"
 
 [tool.setuptools]
-packages = ["megacook"]
+packages = ["megacook", "megacook.selfbuild"]
 
 [tool.setuptools.package-data]
 megacook = ["config.toml"]

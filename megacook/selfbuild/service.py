@@ -1,0 +1,273 @@
+"""Persistent self-build service.
+
+``megacook selfbuild serve`` is a long-running process (systemd unit
+``megacook-selfbuild.service``, ``Restart=always``):
+
+* it takes the oldest ``*.request`` file from ``<state>/inbox/``,
+  moves it to ``active/`` and creates the job checkpoint,
+* it resumes any ``active`` job checkpoint first (so a reboot, crash or
+  ``systemctl restart`` continues exactly where the job stopped),
+* it runs one job at a time through ``runner.run_job`` (worktree -> worker
+  rounds -> tests -> gates -> commit -> push -> draft PR),
+* on completion the request file moves to ``done/`` (job done) or ``parked/``
+  (job parked with a reason a human can read),
+* it sends ``READY=1`` once, ``WATCHDOG=1`` every ``watchdog_interval``
+  seconds from a background thread (so a long build round never trips
+  systemd's watchdog) and ``STOPPING=1`` on SIGTERM/SIGINT.
+
+Nothing here is required to verify state: the checkpoint files are the source
+of truth and ``megacook selfbuild status`` reads them directly.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from .checkpoint import CheckpointError, JobStore, job_id_for, utc_now
+from .runner import BuildConfig, run_job
+
+
+def sd_notify(state: str, *, sock_path: str | None = None) -> bool:
+    """Send a systemd ``sd_notify`` datagram.  Returns False when not under systemd."""
+    addr = sock_path if sock_path is not None else os.environ.get("NOTIFY_SOCKET", "")
+    if not addr:
+        return False
+    if addr.startswith("@"):  # abstract namespace socket
+        addr = "\x00" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(state.encode("utf-8"), addr)
+        return True
+    except OSError:
+        return False
+
+
+class Watchdog(threading.Thread):
+    """Ticks ``WATCHDOG=1`` while the main thread is busy inside a build round.
+
+    If ``heartbeat_path`` is given it is also rewritten with the UTC time on
+    every tick — a cross-process liveness signal for anything that cannot see
+    systemd's notify socket (an external healthcheck, a zc board reader).
+    """
+
+    def __init__(self, interval: float = 15.0, notify_fn=sd_notify, heartbeat_path=None):
+        super().__init__(daemon=True, name="selfbuild-watchdog")
+        self.interval = max(0.01, float(interval))
+        self.notify_fn = notify_fn
+        self.heartbeat_path = Path(heartbeat_path) if heartbeat_path else None
+        self._stop = threading.Event()
+        self.ticks = 0
+
+    def beat(self) -> None:
+        self.notify_fn("WATCHDOG=1")
+        if self.heartbeat_path is not None:
+            try:
+                tmp = self.heartbeat_path.with_suffix(".tmp")
+                tmp.write_text(utc_now() + "\n", encoding="utf-8")
+                tmp.replace(self.heartbeat_path)
+            except OSError:
+                pass
+        self.ticks += 1
+
+    def run(self) -> None:  # pragma: no cover - timing thread
+        while not self._stop.wait(self.interval):
+            self.beat()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+class ServiceStop(Exception):
+    """Raised in the main loop when systemd or the operator asks us to stop."""
+
+
+class SelfbuildService:
+    def __init__(self, store: JobStore, cfg: BuildConfig, worker, *, inbox=None,
+                 poll: float = 5.0, watchdog_interval: float = 15.0, notify_fn=sd_notify,
+                 claim_cmd=None, once: bool = False, log=None):
+        self.store = store
+        self.cfg = cfg
+        self.worker = worker
+        self.inbox = Path(inbox) if inbox else store.root / "inbox"
+        self.active_dir = store.root / "active"
+        self.done_dir = store.root / "done"
+        self.parked_dir = store.root / "parked"
+        self.poll = max(0.05, float(poll))
+        self.watchdog_interval = float(watchdog_interval)
+        self.notify_fn = notify_fn
+        self.claim_cmd = claim_cmd
+        self.once = bool(once)
+        self.log = log or (lambda msg: print(f"[selfbuild] {msg}", flush=True))
+        self._stopping = False
+
+    # -- setup -----------------------------------------------------------
+    def ensure_dirs(self) -> None:
+        for path in (self.inbox, self.active_dir, self.done_dir, self.parked_dir):
+            path.mkdir(parents=True, exist_ok=True)
+
+    def _handle_signal(self, signum, frame):  # pragma: no cover - signal path
+        self._stopping = True
+        raise ServiceStop(f"signal {signum}")
+
+    # -- work source -----------------------------------------------------
+    def _claim(self, job: dict) -> bool:
+        """Optional external claim (e.g. zc) before work starts."""
+        if not self.claim_cmd:
+            return True
+        args = [part.replace("{id}", job["id"]).replace("{branch}", job["branch"])
+                for part in self.claim_cmd]
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.store.event(job, "claim_failed", error=str(e)[:200])
+            return False
+        if proc.returncode != 0:
+            self.store.event(job, "claim_failed", rc=proc.returncode,
+                             output=((proc.stdout or "") + (proc.stderr or ""))[-200:])
+            return False
+        return True
+
+    def next_job(self) -> dict | None:
+        """Resume an active job first, otherwise take the oldest inbox request."""
+        self.ensure_dirs()
+        active = self.store.active()
+        if active:
+            return active[0]
+        requests = sorted(self.inbox.glob("*.request"), key=lambda p: (p.stat().st_mtime, p.name))
+        for req in requests:
+            try:
+                text = req.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            try:
+                job = self.store.create(text, repo=self.cfg.repo, base=self.cfg.base,
+                                        base_branch=self.cfg.base_branch)
+            except CheckpointError as e:
+                self.log(f"bad request {req.name}: {e}")
+                req.rename(self.parked_dir / req.name)
+                continue
+            if job.get("status") != "active":
+                # Same request already finished or parked: don't build it twice.
+                self.log(f"duplicate request {job['id']} ({job.get('status')}); moving to done/")
+                req.rename(self.done_dir / req.name)
+                continue
+            if not self._claim(job):
+                job["status"] = "parked"
+                job["parked_reason"] = "claim refused"
+                job["result"] = {"status": "parked", "reason": "claim refused"}
+                self.store.event(job, "parked", reason="claim refused")
+                req.rename(self.parked_dir / f"{job['id']}.request")
+                self.log(f"{job['id']} parked: claim refused")
+                continue
+            dest = self.active_dir / f"{job['id']}.request"
+            req.rename(dest)
+            job["request_file"] = str(dest)
+            self.store.event(job, "queued", request_file=str(dest))
+            self.log(f"{job['id']} picked up: {job['title']}")
+            return job
+        return None
+
+    def _finalise(self, job: dict) -> None:
+        src = Path(job.get("request_file") or "")
+        if not src or not src.exists():
+            return
+        dest_dir = self.done_dir if job.get("status") == "done" else self.parked_dir
+        dest = dest_dir / f"{job['id']}.request"
+        try:
+            src.rename(dest)
+            job["request_file"] = str(dest)
+            self.store.save(job)
+        except OSError:
+            pass
+
+    # -- loop ------------------------------------------------------------
+    def run(self) -> int:
+        self.ensure_dirs()
+        lock_path = self.store.root / "service.lock"
+        lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                self.log("another selfbuild service holds service.lock; exiting")
+                return 0
+            os.ftruncate(lock_fd, 0)
+            os.write(lock_fd, f"{os.getpid()} {utc_now()}\n".encode())
+            if threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGTERM, self._handle_signal)
+                signal.signal(signal.SIGINT, self._handle_signal)
+            watchdog = Watchdog(self.watchdog_interval, self.notify_fn,
+                                heartbeat_path=self.store.root / "service.heartbeat")
+            watchdog.start()
+            self.notify_fn("READY=1")
+            self.notify_fn("STATUS=self-build service idle")
+            self.log(f"service ready: inbox={self.inbox} state={self.store.root}")
+            try:
+                while not self._stopping:
+                    watchdog.beat()
+                    try:
+                        job = self.next_job()
+                    except CheckpointError as e:
+                        self.log(f"checkpoint problem: {e}")
+                        job = None
+                    if job is None:
+                        if self.once:
+                            break
+                        deadline = time.monotonic() + self.poll
+                        while time.monotonic() < deadline and not self._stopping:
+                            time.sleep(min(0.2, self.poll))
+                        continue
+                    self.notify_fn(f"STATUS=building {job['id']}")
+                    self.log(f"{job['id']} build start ({job['title']})")
+                    t0 = time.monotonic()
+                    run_job(job, self.store, self.cfg, self.worker)
+                    self._finalise(job)
+                    self.log(f"{job['id']} {job.get('status')} in "
+                             f"{time.monotonic() - t0:.1f}s"
+                             + (f": {job.get('parked_reason')}" if job.get("parked_reason") else ""))
+                    self.notify_fn("STATUS=self-build service idle")
+                    if self.once:
+                        break
+            except ServiceStop as e:
+                self.log(f"stopping: {e}")
+            finally:
+                watchdog.stop()
+                self.notify_fn("STOPPING=1")
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+            return 0
+        except Exception:
+            try:
+                self.notify_fn("STOPPING=1")
+            except Exception:
+                pass
+            raise
+
+
+def read_status(store: JobStore) -> dict:
+    """A JSON-friendly summary of the checkpoint store (for `selfbuild status`)."""
+    jobs = store.all()
+    return {
+        "state": str(store.root),
+        "generated_at": utc_now(),
+        "jobs": [
+            {
+                "id": j.get("id"), "title": j.get("title"), "status": j.get("status"),
+                "stage": j.get("stage"), "rounds": j.get("rounds"),
+                "branch": j.get("branch"), "commit": j.get("commit"),
+                "pr_url": j.get("pr_url"), "parked_reason": j.get("parked_reason"),
+                "updated_at": j.get("updated_at"),
+            }
+            for j in jobs
+        ],
+    }

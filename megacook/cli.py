@@ -150,6 +150,10 @@ def main(argv=None):
     oc_submit.add_argument("--workdir")
     oc_submit.add_argument("--out")
     osub.add_parser("status", help="show the opencode worker pool state")
+    sb = sub.add_parser("selfbuild",
+                        help="self-build service: build megacook from a plain request (run | serve | submit | status)")
+    sb.add_argument("selfbuild_args", nargs=argparse.REMAINDER,
+                    help="arguments for `megacook selfbuild` (try: megacook selfbuild --help)")
     # Accept --config before or after the subcommand.
     args_in = list(sys.argv[1:] if argv is None else argv)
     for i, value in enumerate(list(args_in)):
@@ -181,6 +185,19 @@ def main(argv=None):
             if not chunks:
                 chunks.append(sys.stdin.read())
             return run_cli(args.kind, "\n".join(chunks))
+        if args.command == "selfbuild":
+            # Self-build service: needs no router config, only git/gh/opencode.
+            from .selfbuild.cli import main as selfbuild_main
+            if not args.selfbuild_args:
+                try:
+                    selfbuild_main(["--help"])
+                except SystemExit:
+                    pass
+                return 2
+            try:
+                return selfbuild_main(args.selfbuild_args)
+            except SystemExit as e:  # argparse --help / usage errors
+                return e.code if isinstance(e.code, int) else 2
         cfg = load(args.config)
         if args.command == "check-config":
             if cfg.get("heartbeat", {}).get("takeover_command"):

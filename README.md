@@ -186,6 +186,15 @@ directory holds; callers keep them out of notes and event text. As a backstop, f
 chars, and refused (exit 2) when it looks like a password, API key, bearer token or card
 number.
 
+## Self-build service (`megacook selfbuild`)
+
+Megacook can build itself from a plain request: `megacook selfbuild run "<request>"`
+makes a worktree, has a sandboxed free-model worker write the change, runs the tests and
+the pre-PR gates, commits, pushes a `selfbuild/<id>` branch and opens a draft pull
+request — never merging, never pushing `main`. `megacook selfbuild serve` is the
+persistent loop (`systemd/megacook-selfbuild.service`, restart-safe via per-stage
+checkpoints). Details: [docs/self-build.md](docs/self-build.md).
+
 ## Development
 
     uv venv .venv
