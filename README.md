@@ -100,6 +100,14 @@ and leaves the rest of the queue for after the cooldown. Each attempt is a usage
 under `opencode/<id>` with `role = opencode-worker`, so `megacook usage` and `/stats`
 count those tokens next to router calls.
 
+Each worker process runs inside the same bubblewrap sandbox as the selfbuild build
+workers (`megacook.selfbuild.sandbox`): `$HOME` is a tmpfs (so `~/.hermes/.env`,
+`~/.ssh` and `~/.config/megacook/env` are unreachable), `/run` is masked, the child
+environment is cleared, and only the job workdir is writable. The opencode binary and
+its `auth.json` are rebound read-only because the model call needs them. If `bwrap` is
+missing the job fails closed instead of running with the host home dir readable
+(`run_worker(..., sandbox=False)` is the explicit, test-only override).
+
 To let the autoscaler size the opencode pool, use the plugin adapter:
 
 ```toml
