@@ -75,3 +75,32 @@ def test_gate_error_fails_closed(monkeypatch):
 def test_cli_exit_codes(capsys):
     assert secgate.run_cli.__module__ == "megacook.secgate"
     assert secgate.EXIT_CODES == {"pass": 0, "warn": 10, "block": 20}
+
+
+def test_explicit_env_is_hermetic_against_process_env(monkeypatch):
+    # a shell that exports NVIDIA_API_KEY/CLOUDFLARE_* used to change route
+    # order inside check(env=...) because get_env fell back to os.environ
+    monkeypatch.setenv("NVIDIA_API_KEY", "leaked-from-shell")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "also-leaked")
+    routes = secgate.attempts({"CLOUDFLARE_API_TOKEN": "t",
+                               "CLOUDFLARE_ACCOUNT_ID": "a"})
+    assert routes == [("cloudflare", "@cf/openai/gpt-oss-120b"),
+                      ("cloudflare", "@cf/openai/gpt-oss-20b")]
+    assert secgate.attempts({}) == []
+
+
+def test_check_with_explicit_env_ignores_shell_keys(monkeypatch):
+    calls = []
+
+    def fake_post(url, key, payload, timeout=120):
+        calls.append(url)
+        return {"result": {"choices": [{"message": {"content": _reply(
+            {"verdict": "pass", "reason": "clean", "findings": []})}}]}}
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "leaked-from-shell")
+    monkeypatch.setattr(secgate, "post_json", fake_post)
+    env = {"CLOUDFLARE_API_TOKEN": "t", "CLOUDFLARE_ACCOUNT_ID": "a"}
+    out = secgate.check("merge", "README typo fix", env=env)
+    assert out["verdict"] == "pass"
+    assert out["model"] == "cloudflare:@cf/openai/gpt-oss-120b"
+    assert len(calls) == 1 and "api.cloudflare.com" in calls[0]

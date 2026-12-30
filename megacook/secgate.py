@@ -51,10 +51,15 @@ def load_env(path: Path = ENV_PATH) -> dict:
 
 
 def get_env(name: str, env: dict | None = None) -> str:
+    """An explicitly passed env mapping is authoritative (so check(env=...) is
+    hermetic and cannot be skewed by keys in the process environment); only
+    with env=None does the process environment win over the config file."""
+    if env is not None:
+        return (env.get(name) or "").strip()
     v = os.environ.get(name, "").strip()
     if v:
         return v
-    return ((env if env is not None else load_env()) or {}).get(name, "").strip()
+    return (load_env() or {}).get(name, "").strip()
 
 
 def attempts(env: dict | None = None) -> list:
