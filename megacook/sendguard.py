@@ -56,12 +56,26 @@ def kill_switch_active(path) -> bool:
     """
     if not path:
         return False
-    target = os.path.expanduser(str(path))
+    # Normalise through Path before lstat: it strips trailing slashes (which
+    # would otherwise raise NotADirectoryError and read as OFF), collapses
+    # redundant separators and '.' segments, resolves a leading ~, and raises
+    # RuntimeError for an unresolvable ~ (no HOME and no passwd entry) or
+    # ValueError for an embedded NUL byte. Any of those means the switch's
+    # state cannot be verified, so they fail closed.
+    #
+    # Deliberately no os.path.normpath: it collapses '..' lexically, which is
+    # wrong when a preceding component is a symlink. 'link/../KILL' with
+    # link -> /a/b resolves to /a/KILL in the kernel, not './KILL'. Leaving
+    # '..' in the path lets the kernel resolve it against the real filesystem.
+    try:
+        target = str(Path(path).expanduser())
+    except (RuntimeError, ValueError, TypeError):
+        return True
     try:
         _lstat_switch(target)
     except (FileNotFoundError, NotADirectoryError):
         return False
-    except OSError:
+    except (OSError, ValueError):
         return True
     return True
 
