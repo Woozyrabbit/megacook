@@ -70,6 +70,7 @@ def test_groq_429_rate_limit_body_without_retry_after_rotates_to_the_sibling(cfg
 
 def test_gemini_resource_exhausted_429_cools_only_the_model(cfg, router, store, upstream, clock):
     only(cfg, "gemini")
+    cfg["retry"]["enabled"] = False  # retry/failover is test_worker_call_retry.py; lock the cooldown target here
     upstream.responses["gemini"] = [
         {"status": 429, "body": {"error": {
             "code": 429, "message": "You exceeded your current quota, please check your plan "
@@ -87,6 +88,7 @@ def test_gemini_resource_exhausted_429_cools_only_the_model(cfg, router, store, 
 
 def test_gemini_503_unavailable_cools_the_whole_provider(cfg, router, store, upstream, clock):
     only(cfg, "gemini")
+    cfg["retry"]["enabled"] = False  # same: the retry loop would wait out the cooldown and retry
     upstream.responses["gemini"] = [
         {"status": 503, "body": {"error": {
             "code": 503, "message": "The model is overloaded. Please try again later.",
