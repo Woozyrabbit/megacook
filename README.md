@@ -111,6 +111,16 @@ them. If `bwrap` is
 missing the job fails closed instead of running with the host home dir readable
 (`run_worker(..., sandbox=False)` is the explicit, test-only override).
 
+A failed job is never dropped: it is re-queued up to `max_retries = 3` times
+(each retry waits `retry_backoff_seconds`, doubling up to `backoff_max_seconds`)
+and the failure after the last retry — or a permanent failure such as an
+unparseable queue line — is **parked** in the dead-letter file
+(`dead_letter_file`, default `<state_dir>/opencode_dead_letter.jsonl`) with its
+job id, retry count, failure reason and attempt summary. `GET /v1/status`
+exposes the parked list under `dead_letter` (`file`, `count`, and the 20 newest
+`items` — job id, retries, reason, failed_at, models; never the prompt or the
+job payload).
+
 To let the autoscaler size the opencode pool, use the plugin adapter:
 
 ```toml

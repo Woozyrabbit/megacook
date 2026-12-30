@@ -120,6 +120,9 @@ OPTIONAL_DEFAULTS = {
         "backoff_max_seconds": 600,
         "poll_seconds": 2,
         "retry_delay_seconds": 1,
+        "max_retries": 3,
+        "retry_backoff_seconds": 30,
+        "dead_letter_file": "",
     },
 }
 
@@ -631,6 +634,10 @@ def validate(cfg: dict) -> dict:
                     "(metered opencode-go ids are refused here)")
         if not isinstance(ow["queue_file"], str):
             raise ConfigError("opencode_workers.queue_file must be a path string")
+        if not isinstance(ow["dead_letter_file"], str):
+            raise ConfigError("opencode_workers.dead_letter_file must be a path string")
+        _int(ow, "max_retries", 0, 20)
+        _num(ow, "retry_backoff_seconds", 0)
         _int(ow, "max_concurrency", 1, 64)
         _int(ow, "job_timeout_seconds", 1)
         _int(ow, "max_attempts", 1, 10)

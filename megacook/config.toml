@@ -493,3 +493,10 @@ backoff_base_seconds = 30
 backoff_max_seconds = 600
 poll_seconds = 2
 retry_delay_seconds = 1
+# Dead-letter policy: a job whose run fails is re-queued up to max_retries times
+# (waiting retry_backoff_seconds, doubling each retry, capped at
+# backoff_max_seconds), then parked with its failure reason in dead_letter_file
+# (default <state_dir>/opencode_dead_letter.jsonl) and listed on GET /v1/status.
+max_retries = 3
+retry_backoff_seconds = 30
+dead_letter_file = ""

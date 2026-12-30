@@ -27,6 +27,7 @@ from .sendtools import (
 )
 from .config import load as load_config, provider_allowed
 from .store import model_key
+from .opencode_workers import read_dead_letter
 from .untrusted import wrap_tool_messages
 from .store import day_window
 from .config import env_with_file
@@ -1108,6 +1109,7 @@ class Router:
             "cooldowns": cooldowns,
             "rate_limits": rl,
             "last_errors": self.store.last_errors(20),
+            "dead_letter": read_dead_letter(self.cfg, limit=20),
             "paid": paid,
             "tokens": self.tokens_split(),
         }
