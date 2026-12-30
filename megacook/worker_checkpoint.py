@@ -9,7 +9,11 @@ worker pool, :mod:`megacook.opencode_workers`):
 
 * while a job runs, its checkpoint records the opencode ``sessionID``, the
   steps and tokens seen so far, the attempt list and the child pid, rewritten
-  atomically (temp file + fsync + rename) as events arrive;
+  atomically (temp file + flush + ``os.replace``) as events arrive, so a reader
+  sees either the old or the new file and never a half-written one.  Those
+  event-level rewrites are NOT fsynced; fsync (data + parent directory) is
+  reserved for terminal records and the few writes that must survive a power
+  cut -- see :func:`_atomic_write`;
 * every stdout line the worker emitted is appended to an event journal, so
   what the model already saw and did survives the process that watched it;
 * the owner process is recorded with its ``/proc/<pid>/stat`` start time, so a
