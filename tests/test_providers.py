@@ -142,7 +142,7 @@ def test_zai_1302_backs_off_and_1113_hard_disables(cfg, router, store, upstream,
     with pytest.raises(RequestError):
         router.complete(request(ZAI), headers={
             "X-Megacook-Task": "drafting", "X-Megacook-Content-Source": "public_doc"})
-    cool = store.quota_snapshot()["zai"]["cooldowns"]["zai"]
+    cool = store.quota_snapshot()["zai"]["cooldowns"][ZAI]
     assert cool["until"] - clock.now == 12
 
     clock.advance(12)
