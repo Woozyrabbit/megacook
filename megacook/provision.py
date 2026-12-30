@@ -327,6 +327,11 @@ class Installer:
         self.bin_dir.mkdir(parents=True, exist_ok=True)
         self.bin.symlink_to(launcher)
 
+    @staticmethod
+    def _backup_stamp():
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
     def step_config(self):
         """Write the config for the chosen layout; keep an existing one unless asked."""
         template = self.config_template
@@ -348,6 +353,10 @@ class Installer:
         os.chmod(self.conf, 0o700)
         if target.exists():
             os.chmod(target, 0o600)
+            backup = target.with_name(f"{target.name}.bak-{self._backup_stamp()}")
+            shutil.copy2(target, backup)
+            os.chmod(backup, 0o600)
+            self.out(f"config: backed up the previous config to {backup}")
         target.write_text(text, encoding="utf-8")
         os.chmod(target, 0o444)
         os.chmod(self.conf, 0o555)
@@ -374,6 +383,10 @@ class Installer:
             self.out(f"config: kept existing {SYSTEM_CONFIG} (pass --force-config to rewrite it)")
             self._write_report()
             return
+        if Path(SYSTEM_CONFIG).exists():
+            backup = f"{SYSTEM_CONFIG}.bak-{self._backup_stamp()}"
+            self.run([sudo, "cp", "-a", SYSTEM_CONFIG, backup])
+            self.out(f"config: backed up the previous config to {backup}")
         with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False,
                                          dir=str(self.state)) as fh:
             fh.write(text)

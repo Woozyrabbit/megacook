@@ -222,6 +222,37 @@ def test_force_config_rewrites_an_existing_config(tmp_path):
     assert any("config: " + str(cfg) in line for line in lines2)
 
 
+def test_force_config_backs_up_the_config_it_overwrites(tmp_path):
+    """--force-config must leave the previous config behind as a dated 0600 copy."""
+    installer, _ = make(tmp_path, python=sys.executable, no_start=True)
+    assert installer.run_all() == 0
+    cfg = installer.home / ".config/megacook/config.toml"
+    os.chmod(cfg.parent, 0o700)
+    os.chmod(cfg, 0o644)
+    previous = cfg.read_text().replace("max_workers = 4", "max_workers = 31")
+    cfg.write_text(previous)
+    os.chmod(cfg, 0o444)
+    os.chmod(cfg.parent, 0o555)
+
+    installer2, lines2 = make(tmp_path, python=sys.executable, no_start=True, force_config=True)
+    assert installer2.run_all() == 0
+    assert "max_workers = 4" in cfg.read_text()
+
+    backups = sorted(cfg.parent.glob("config.toml.bak-*"))
+    assert len(backups) == 1, backups
+    assert backups[0].read_text() == previous
+    assert backups[0].stat().st_mode & 0o777 == 0o600
+    assert any("backed up the previous config" in line for line in lines2)
+
+
+def test_fresh_install_writes_no_config_backup(tmp_path):
+    installer, lines = make(tmp_path, python=sys.executable, no_start=True)
+    assert installer.run_all() == 0
+    cfg = installer.home / ".config/megacook/config.toml"
+    assert list(cfg.parent.glob("config.toml.bak-*")) == []
+    assert not any("backed up" in line for line in lines)
+
+
 def python_without_venv_or_megacook(tmp_path):
     """A real interpreter where `-m venv` fails and `import megacook` fails.
 
@@ -384,6 +415,61 @@ def test_system_mode_installs_root_owned_config_via_sudo(tmp_path):
     assert checks and checks[0]["args"][0] == str(home / ".local/share/megacook/venv/bin/megacook")
     assert "MEGACOOK_DEV_CONFIG" not in (checks[0]["env"] or {})
     assert any("root-owned" in line for line in lines)
+
+
+def test_system_mode_backs_up_an_existing_config_before_overwriting(tmp_path, monkeypatch):
+    """--system --force-config must copy the old /etc file aside first (via sudo cp -a)."""
+    etc = tmp_path / "etc-megacook"
+    etc.mkdir()
+    existing = etc / "config.toml"
+    previous = "# old system config\nmax_workers = 9\n"
+    existing.write_text(previous)
+    monkeypatch.setattr(provision, "SYSTEM_CONFIG", str(existing))
+    monkeypatch.setattr(provision, "SYSTEM_CONFIG_DIR", str(etc))
+
+    home = tmp_path / "home"
+    fake_venv(home)
+    site = home / ".local/share/megacook/venv/lib/site-packages"
+    site.mkdir(parents=True)
+
+    class CopyingRecorder(Recorder):
+        def __call__(self, args, **kwargs):
+            result = super().__call__(args, **kwargs)
+            if len(args) > 4 and list(args[1:3]) == ["cp", "-a"]:
+                shutil.copy2(args[3], args[4])
+            return result
+
+    rec = CopyingRecorder(purelib=site)
+    installer, lines = make(tmp_path, run=rec, which=lambda n: f"/usr/bin/{n}",
+                            facts=facts(init="systemd"), no_start=False,
+                            system_mode=True, force_config=True)
+    assert installer.run_all() == 0
+    cps = [c["args"] for c in rec.calls if c["args"][0:2] == ["/usr/bin/sudo", "cp"]]
+    assert len(cps) == 1, rec.commands()
+    assert list(cps[0][3:4]) == [str(existing)]
+    backup = Path(cps[0][4])
+    assert backup.parent == etc and backup.name.startswith("config.toml.bak-"), backup
+    assert backup.read_text() == previous
+    assert any("backed up the previous config" in line for line in lines)
+
+
+def test_system_mode_fresh_install_makes_no_backup(tmp_path, monkeypatch):
+    etc = tmp_path / "etc-megacook"
+    etc.mkdir()
+    monkeypatch.setattr(provision, "SYSTEM_CONFIG", str(etc / "config.toml"))
+    monkeypatch.setattr(provision, "SYSTEM_CONFIG_DIR", str(etc))
+
+    home = tmp_path / "home"
+    fake_venv(home)
+    site = home / ".local/share/megacook/venv/lib/site-packages"
+    site.mkdir(parents=True)
+    rec = Recorder(purelib=site)
+    installer, lines = make(tmp_path, run=rec, which=lambda n: f"/usr/bin/{n}",
+                            facts=facts(init="systemd"), no_start=False,
+                            system_mode=True)
+    assert installer.run_all() == 0
+    assert not [c for c in rec.calls if c["args"][0:2] == ["/usr/bin/sudo", "cp"]]
+    assert not any("backed up" in line for line in lines)
 
 
 def test_system_mode_without_sudo_fails_with_a_clear_error(tmp_path):
