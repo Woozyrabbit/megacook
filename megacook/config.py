@@ -5,13 +5,14 @@ import os
 import re
 import stat
 import tomllib
+import urllib.parse
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 DEFAULT_TEMPLATE = Path(__file__).with_name("config.toml")
 
-# Only the documented official endpoints may receive provider credentials.
+# Built-in providers: only these documented official endpoints may receive provider credentials.
 OFFICIAL = {
     "openrouter": "https://openrouter.ai/api/v1",
     "nous": "https://inference-api.nousresearch.com/v1",
@@ -27,6 +28,13 @@ FREE_IDS = {
     "cohere": frozenset({"command-a-03-2025", "command-r7b-12-2024", "north-mini-code-1.0"}),
     "zai": frozenset({"glm-4.7-flash", "glm-4.6v-flash"}),
 }
+
+EXTRA_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
+
+# Hard paid deny: a provider refused even when a ":free"-named model is declared.
+# "upstage/solar-mini-4-5:free" billed Nous's paid balance on 29 Dec, so a
+# ":free" name is not proof. [extra_providers] cannot declare these either.
+PAID_PROVIDERS = frozenset({"nous"})
 
 
 class ConfigError(ValueError):
@@ -168,6 +176,33 @@ def _string_list(value, key):
         raise ConfigError(f"{key} must be an array of non-empty strings")
 
 
+def _extra_providers(cfg: dict) -> dict:
+    """Read the optional [extra_providers] table: provider name -> https base URL."""
+    extra = cfg.get("extra_providers", {})
+    if not isinstance(extra, dict):
+        raise ConfigError("extra_providers must be a table of provider name = base_url")
+    out = {}
+    for name, base in extra.items():
+        if not isinstance(name, str) or not EXTRA_NAME.fullmatch(name):
+            raise ConfigError(f"extra_providers: invalid provider name {name!r}")
+        if name in PAID_PROVIDERS:
+            raise ConfigError(f"extra_providers: {name} is a paid provider and is refused")
+        if name in OFFICIAL:
+            raise ConfigError(f"extra_providers: {name} is a built-in provider and cannot be redefined")
+        if not isinstance(base, str):
+            raise ConfigError(f"extra_providers.{name} must be an https base URL string")
+        base = base.rstrip("/")
+        parts = urllib.parse.urlsplit(base)
+        if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+                or parts.query or parts.fragment or "@" in base or "\\" in base
+                or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in base)):
+            raise ConfigError(
+                f"extra_providers.{name} must be an https base URL with no credentials, query or fragment"
+            )
+        out[name] = base
+    return out
+
+
 def validate(cfg: dict) -> dict:
     cfg = apply_defaults(copy.deepcopy(cfg))
     try:
@@ -243,17 +278,21 @@ def validate(cfg: dict) -> dict:
                 raise ConfigError(f"roles.{name}.reasoning_effort must be low/medium/high/none")
         cfg["roles"] = roles
 
+        allowed = {**OFFICIAL, **_extra_providers(cfg)}
         providers = cfg["providers"]
         if not isinstance(providers, dict):
             raise ConfigError("providers must be a table")
         for name, p in providers.items():
-            if name not in OFFICIAL:
-                raise ConfigError(f"unknown provider {name}; allowed: {', '.join(OFFICIAL)}")
+            if name not in allowed:
+                raise ConfigError(f"unknown provider {name}; allowed: {', '.join(allowed)}")
             if not isinstance(p.get("enabled", True), bool):
                 raise ConfigError(f"{name}.enabled must be boolean")
-            base = str(p.get("base_url", "")).rstrip("/")
-            if base != OFFICIAL[name]:
-                raise ConfigError(f"{name}: base_url must be the verified endpoint {OFFICIAL[name]}")
+            raw_base = p.get("base_url")
+            if not isinstance(raw_base, str):
+                raise ConfigError(f"{name}.base_url must be a string")
+            base = raw_base.rstrip("/")
+            if base != allowed[name]:
+                raise ConfigError(f"{name}: base_url must be the verified endpoint {allowed[name]}")
             p["base_url"] = base
             for k in ("api_key_env", "account_id_env"):
                 if k == "account_id_env" and name != "cloudflare":

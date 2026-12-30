@@ -20,7 +20,7 @@ Limits count megacook requests only. If other applications use the same free acc
 OpenRouter and Nous model IDs must end in `:free`. Every model must be explicitly listed with `free = true`. Cohere and Z.ai also have an exact free-id allowlist in code: paid or unlisted ids are refused even if marked `free = true`. GLM-5.3-Flash and FlashX ids are paid and refused. For Groq, Cloudflare and Gemini, confirm that any newly added model is available on the free plan. New Cloudflare models also need Neuron pricing in their configuration.
 
 Per-provider reset settings: `reset_timezone` and `reset_time` (HH:MM). Default when omitted: UTC 00:00. Cohere's monthly window always resets at 00:00 UTC on the first of the calendar month.
-
+Other OpenAI-compatible free tiers can be added in configuration with an optional `[extra_providers]` table mapping a provider name to its `https` base URL, plus a matching `[providers.<name>]` block. The provider's `base_url` must equal the declared URL (trailing slash ignored); extra providers cannot redefine a built-in name, and every model still requires `free = true`. The `:free` suffix rule applies only to OpenRouter and Nous. See the README for an example.
 Minute limits use persistent token buckets plus a rolling 60-second count, so bursts cannot exceed the configured requests per minute. Daily buckets reset at the configured daily boundary. Monthly buckets reset at the UTC month boundary. Every upstream attempt consumes quota, including failed attempts.
 
 ## Cohere trial terms

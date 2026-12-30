@@ -13,7 +13,7 @@ import pytest
 
 from megacook.autoscaler import Autoscaler, GenericAdapter, AdapterNotConfigured, make_adapter, read_memory
 from megacook.config import ConfigError, DEFAULT_TEMPLATE, validate
-from megacook.router import RequestError, remaining_capacity
+from megacook.router import RequestError, Router, remaining_capacity
 from megacook.server import make_server
 from megacook.store import Store, day_window, parse_retry_after
 
@@ -246,6 +246,114 @@ def test_config_rejects_unsafe_settings(cfg, change):
         cfg["providers"]["openrouter2"] = copy.deepcopy(cfg["providers"]["openrouter"])
     with pytest.raises(ConfigError):
         validate(cfg)
+
+
+def extra_cfg(cfg):
+    cfg["extra_providers"] = {"zextra": "https://api.z.ai/api/paas/v4"}
+    cfg["providers"]["zextra"] = {
+        "enabled": True,
+        "base_url": "https://api.z.ai/api/paas/v4",
+        "api_key_env": "ZAI_API_KEY",
+        "models": [{"id": "glm-4.7-flash", "free": True, "rpm": 5, "daily": 20}],
+    }
+    return cfg
+
+
+def test_extra_provider_accepted_with_matching_base_url(cfg):
+    out = validate(extra_cfg(cfg))
+    p = out["providers"]["zextra"]
+    assert p["base_url"] == "https://api.z.ai/api/paas/v4"
+    assert p["rpm"] == 5 and p["daily"] == 20
+    assert p["models"][0]["max_output_tokens"] == 2048
+
+
+def test_extra_provider_trailing_slash_normalised(cfg):
+    extra_cfg(cfg)
+    cfg["providers"]["zextra"]["base_url"] = "https://api.z.ai/api/paas/v4/"
+    assert validate(cfg)["providers"]["zextra"]["base_url"] == "https://api.z.ai/api/paas/v4"
+    cfg["extra_providers"]["zextra"] = "https://api.z.ai/api/paas/v4/"
+    cfg["providers"]["zextra"]["base_url"] = "https://api.z.ai/api/paas/v4"
+    assert validate(cfg)["providers"]["zextra"]["base_url"] == "https://api.z.ai/api/paas/v4"
+
+
+@pytest.mark.parametrize("change", ["wrong_base", "http_base", "unknown", "shadow", "not_table",
+                                    "bad_name", "bad_url", "empty_url", "userinfo", "fragment", "whitespace",
+                                    "backslash", "non_string", "non_string_base", "unmarked"])
+def test_extra_provider_rejects_unsafe_settings(cfg, change):
+    if change == "not_table":
+        cfg["extra_providers"] = "https://api.z.ai/api/paas/v4"
+    elif change == "shadow":
+        cfg["extra_providers"] = {"openrouter": "https://api.z.ai/api/paas/v4"}
+    elif change == "bad_name":
+        cfg["extra_providers"] = {"Z.ai": "https://api.z.ai/api/paas/v4"}
+    elif change == "bad_url":
+        cfg["extra_providers"] = {"zextra": "https://api.z.ai/api/paas/v4?key=x"}
+    elif change == "empty_url":
+        cfg["extra_providers"] = {"zextra": "https://"}
+    elif change == "userinfo":
+        cfg["extra_providers"] = {"zextra": "https://user:pass@api.z.ai/api/paas/v4"}
+    elif change == "fragment":
+        cfg["extra_providers"] = {"zextra": "https://api.z.ai/api/paas/v4#frag"}
+    elif change == "whitespace":
+        cfg["extra_providers"] = {"zextra": "https://api.z.ai/api/paas v4"}
+    elif change == "backslash":
+        cfg["extra_providers"] = {"zextra": "https://api.z.ai/api\\paas/v4"}
+    elif change == "non_string":
+        cfg["extra_providers"] = {"zextra": 5}
+    else:
+        extra_cfg(cfg)
+        if change == "wrong_base":
+            cfg["providers"]["zextra"]["base_url"] = "https://api.z.ai/api/paas/v3"
+        elif change == "http_base":
+            cfg["extra_providers"]["zextra"] = "http://api.z.ai/api/paas/v4"
+            cfg["providers"]["zextra"]["base_url"] = "http://api.z.ai/api/paas/v4"
+        elif change == "unknown":
+            cfg["providers"]["cohere"] = copy.deepcopy(cfg["providers"]["zextra"])
+            cfg["providers"]["cohere"]["base_url"] = "https://api.cohere.ai/compatibility/v1"
+        elif change == "non_string_base":
+            cfg["providers"]["zextra"]["base_url"] = ["https://api.z.ai/api/paas/v4"]
+        elif change == "unmarked":
+            cfg["providers"]["zextra"]["models"][0]["free"] = False
+    with pytest.raises(ConfigError):
+        validate(cfg)
+
+
+def test_extra_provider_refuses_paid_provider_name(cfg, monkeypatch):
+    # The hard paid deny follows [extra_providers] too: even when a paid provider is
+    # not a built-in (as once the free allowlist drops Nous from OFFICIAL), declaring
+    # it as an extra must not admit it.
+    from megacook import config as config_mod
+
+    monkeypatch.delitem(config_mod.OFFICIAL, "nous")
+    extra_cfg(cfg)
+    cfg["extra_providers"]["nous"] = "https://inference-api.nousresearch.com/v1"
+    cfg["providers"]["nous"] = {
+        "enabled": True,
+        "base_url": "https://inference-api.nousresearch.com/v1",
+        "api_key_env": "NOUS_API_KEY",
+        "models": [{"id": "upstage/solar-mini-4-5:free", "free": True, "rpm": 5, "daily": 30}],
+    }
+    with pytest.raises(ConfigError, match="paid provider"):
+        validate(cfg)
+
+
+def test_extra_provider_routes_through_router(cfg, store, upstream, env):
+    extra_cfg(cfg)
+    only(cfg, "zextra")
+    store = rebuild(cfg, store)
+    env = {**env, "ZAI_API_KEY": "test-zai"}
+    urls = []
+
+    def transport(provider, url, payload, headers, timeout):
+        urls.append(url)
+        return upstream.transport(provider, url, payload, headers, timeout)
+
+    router = Router(validate(cfg), store, transport=transport, env=env, rand=lambda: 0.5)
+    selected, _ = router.complete(request("zextra/glm-4.7-flash"))
+    assert selected == "zextra/glm-4.7-flash"
+    assert urls == ["https://api.z.ai/api/paas/v4/chat/completions"]
+    assert upstream.calls[-1]["provider"] == "zextra"
+    assert upstream.calls[-1]["authorization"] == "Bearer test-zai"
 
 
 def test_ranking_changes_with_measured_outcomes(cfg, router, store, clock, upstream):

@@ -51,6 +51,36 @@ database in `~/.local/state/megacook`.
 See [PROVIDERS.md](PROVIDERS.md) for the configured providers, endpoints and limits.
 Cohere and Z.ai ship disabled. SambaNova is excluded because it requires payment.
 
+## Adding another free provider
+
+The five built-in providers are validated against fixed endpoints. To add another
+OpenAI-compatible free tier without changing code, declare its base URL in the optional
+`[extra_providers]` table and configure it under `[providers.<name>]`:
+
+```toml
+[extra_providers]
+zai = "https://api.z.ai/api/paas/v4"
+
+[providers.zai]
+enabled = true
+base_url = "https://api.z.ai/api/paas/v4"
+api_key_env = "ZAI_API_KEY"
+
+[[providers.zai.models]]
+id = "glm-4.7-flash"
+free = true
+rpm = 5
+daily = 20
+```
+
+The extra provider's `base_url` must match the declared URL exactly (trailing slash
+ignored), and the URL must be `https` with no credentials, query or fragment. Extra
+providers cannot reuse a built-in name. The hard paid deny applies here too: a paid
+provider (Nous today) is refused whether it is declared as a built-in or under
+`[extra_providers]`. Every model still needs `free = true`; the `:free` model-id suffix
+rule remains specific to OpenRouter and Nous. Only declare endpoints you trust with the
+key in `api_key_env` — megacook sends that key with every request to the URL you name.
+
 ## Development
 
     uv venv .venv
