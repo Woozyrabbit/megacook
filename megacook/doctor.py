@@ -2,8 +2,10 @@
 
 Nothing here calls a provider or changes any state.  Credential *values* are never
 placed in the report: keys are reported as present/absent with their source, and the
-rendered text/JSON is passed through a final redaction sweep of every known credential
-value as a second line of defence.
+rendered text is passed through a final redaction sweep of every known credential
+value as a second line of defence.  JSON output is redacted structurally (every string
+in the report dict) *before* json.dumps, so a secret containing quotes or JSON literals
+cannot corrupt the serialised document.
 
 Exit codes: 0 when no check failed (warnings allowed), 1 when any check failed.
 """
@@ -417,17 +419,37 @@ def redact_text(text: str, secrets) -> str:
     return out
 
 
+def redact_value(value, secrets):
+    """Recursively redact credential values in a JSON-ready structure.
+
+    Redaction runs on every string *before* ``json.dumps`` so a secret that
+    contains quotes, backslashes or JSON literals (e.g. ``true``) can neither
+    break serialisation nor corrupt otherwise-valid JSON.
+    """
+    if isinstance(value, str):
+        return redact_text(value, secrets)
+    if isinstance(value, (list, tuple)):
+        return [redact_value(v, secrets) for v in value]
+    if isinstance(value, dict):
+        return {redact_value(k, secrets): redact_value(v, secrets)
+                for k, v in value.items()}
+    return value
+
+
 def run_cli(config_file=None, as_json: bool = False) -> int:
     """CLI entry point for `megacook doctor`; returns 0 (no failures) or 1."""
+    # Secrets are collected first so even the catch-all error line on stderr
+    # cannot echo credential values that an exception message picked up.
+    secrets = collect_secrets(config_file)
     try:
         report = run_doctor(config_file)
     except Exception as e:  # a doctor that crashes is not a diagnosis
-        print(f"megacook doctor: internal error ({type(e).__name__}: {e})", file=sys.stderr)
+        msg = f"megacook doctor: internal error ({type(e).__name__}: {e})"
+        print(redact_text(msg, secrets), file=sys.stderr)
         return 1
-    secrets = collect_secrets(config_file)
     if as_json:
-        body = json.dumps(report, indent=2)
+        body = json.dumps(redact_value(report, secrets), indent=2)
     else:
-        body = render(report)
-    print(redact_text(body, secrets))
+        body = redact_text(render(report), secrets)
+    print(body)
     return 0 if report["ok"] else 1

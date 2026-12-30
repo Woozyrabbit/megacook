@@ -37,13 +37,21 @@ def _fake_gpu():
             "devices": [{"name": "Fake RTX", "memory": "8192", "driver": "999.1"}]}
 
 
+_KEY_VARS = ("OPENROUTER_API_KEY", "GROQ_API_KEY", "NVIDIA_API_KEY",
+             "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "GEMINI_API_KEY",
+             "COHERE_API_KEY", "ZAI_API_KEY", "OPENCODE_GO_API_KEY", "NOUS_API_KEY",
+             "MEGACOOK_HEARTBEAT_SECRET", "MEGACOOK_OWNER_EMAIL", "MEGACOOK_CONFIG",
+             "MEGACOOK_ENV_FILE")
+
+
+def _clear_key_vars(monkeypatch):
+    for var in _KEY_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.fixture
 def no_keys(monkeypatch):
-    for var in ("OPENROUTER_API_KEY", "GROQ_API_KEY", "NVIDIA_API_KEY",
-                "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "GEMINI_API_KEY",
-                "COHERE_API_KEY", "ZAI_API_KEY", "OPENCODE_GO_API_KEY", "NOUS_API_KEY",
-                "MEGACOOK_HEARTBEAT_SECRET", "MEGACOOK_OWNER_EMAIL", "MEGACOOK_CONFIG"):
-        monkeypatch.delenv(var, raising=False)
+    _clear_key_vars(monkeypatch)
 
 
 def _rows(report, name):
@@ -345,12 +353,37 @@ def test_cli_text_and_json_redact_secret_values(tmp_path, monkeypatch, capsys):
     assert SECRET not in text
 
 
-def test_cli_returns_1_on_failure(tmp_path, monkeypatch, capsys):
+def test_cli_returns_1_on_failure(tmp_path, monkeypatch, capsys, no_keys):
     monkeypatch.setenv("MEGACOOK_ENV_FILE", str(tmp_path / "missing"))
     rc = cli_mod.main(["doctor", "--config", str(DEFAULT_TEMPLATE)])
     out = capsys.readouterr().out
     assert rc == 1
     assert "FAILED:" in out
+
+
+def test_cli_failure_is_independent_of_ambient_provider_keys(
+        tmp_path, monkeypatch, capsys, no_keys):
+    """Host-exported keys make the default template routable (rc 0); the same
+    clearing the hermetic test does via no_keys restores rc 1."""
+    monkeypatch.setenv("MEGACOOK_ENV_FILE", str(tmp_path / "missing"))
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-ambient-token-value")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-ambient-123")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-ambient-key-value")
+
+    # With the ambient keys in place cloudflare is routable, hence rc 0: this is
+    # exactly the host-env effect the hermetic test must not depend on.
+    assert cli_mod.main(["doctor", "--config", str(DEFAULT_TEMPLATE)]) == 0
+    assert "OK:" in capsys.readouterr().out
+
+    # Clearing them (what no_keys does for test_cli_returns_1_on_failure) restores
+    # the zero-routable failure regardless of what the host exports.
+    _clear_key_vars(monkeypatch)
+    monkeypatch.setenv("MEGACOOK_ENV_FILE", str(tmp_path / "missing"))
+    rc = cli_mod.main(["doctor", "--config", str(DEFAULT_TEMPLATE)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "FAILED:" in out
+    assert "0 enabled providers are routable" in out
 
 
 def test_run_cli_redacts_known_secret_values_even_if_report_leaks(monkeypatch, capsys):
@@ -366,6 +399,41 @@ def test_run_cli_redacts_known_secret_values_even_if_report_leaks(monkeypatch, c
     assert "oops [redacted]" in out and SECRET not in out
 
 
+@pytest.mark.parametrize("canary", [
+    'sk-"quoted"-true-value',
+    "true",
+    'secret\\with-"both"-true',
+])
+def test_run_cli_json_redacts_structure_before_dumps(canary, monkeypatch, capsys, no_keys):
+    """JSON mode redacts the report dict before json.dumps, so canaries with
+    quotes/backslashes/JSON literals stay masked and the output still re-parses."""
+    monkeypatch.setenv("MEGACOOK_HEARTBEAT_SECRET", canary)
+    fake = {"object": "megacook.doctor", "ok": True,
+            "counts": {"ok": 1, "info": 0, "warn": 0, "fail": 0},
+            "checks": [{"name": "leak", "status": "ok",
+                        "detail": f"oops {canary} end"}],
+            "keys": [], "providers": [], "gpu": {"available": False, "tool": None},
+            "config": {"path": "x", "source": "x", "error": None}}
+    monkeypatch.setattr(doctor, "run_doctor", lambda config_file=None: fake)
+    assert doctor.run_cli(as_json=True) == 0
+    out = capsys.readouterr().out
+    data = json.loads(out)  # must be valid JSON despite the canary's quotes/"true"
+    assert data["ok"] is True and data["gpu"]["available"] is False
+    assert data["object"] == "megacook.doctor"
+    detail = data["checks"][0]["detail"]
+    assert detail == "oops [redacted] end"
+    if canary != "true":
+        assert canary not in out
+        assert canary.replace('"', '\\"') not in out
+
+    # Text mode keeps its existing behaviour for the same canary.
+    assert doctor.run_cli(as_json=False) == 0
+    text = capsys.readouterr().out
+    assert "oops [redacted] end" in text
+    if canary != "true":
+        assert canary not in text
+
+
 def test_run_cli_reports_internal_error_instead_of_traceback(monkeypatch, capsys):
     def boom(config_file=None):
         raise RuntimeError("kaboom")
@@ -374,6 +442,22 @@ def test_run_cli_reports_internal_error_instead_of_traceback(monkeypatch, capsys
     assert doctor.run_cli() == 1
     err = capsys.readouterr().err
     assert "internal error (RuntimeError: kaboom)" in err
+
+
+def test_run_cli_redacts_secret_in_internal_error_stderr(monkeypatch, capsys, no_keys):
+    """The catch-all stderr line must be redacted too, not just stdout."""
+    canary = 'sk-"quoted"-true-stderr-secret'
+    monkeypatch.setenv("MEGACOOK_HEARTBEAT_SECRET", canary)
+
+    def boom(config_file=None):
+        raise RuntimeError(f"kaboom while reading {canary}")
+
+    monkeypatch.setattr(doctor, "run_doctor", boom)
+    assert doctor.run_cli() == 1
+    err = capsys.readouterr().err
+    assert "internal error (RuntimeError: kaboom while reading [redacted])" in err
+    assert canary not in err
+    assert canary.replace('"', '\\"') not in err
 
 
 def test_doctor_help_is_listed():
