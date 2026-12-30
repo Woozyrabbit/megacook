@@ -517,17 +517,32 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     rc: int | None = None
     try:
         while True:
-            if watch.is_set():
-                rate_limit_abort = True
-                _kill_group(proc)
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:  # pragma: no cover - defensive
-                    pass
-                rc = -9
-                break
+            # Poll first: a child that already exited produced a completed
+            # result, even if it logged a transient "429 rate limit; retrying"
+            # line along the way.  Killing it would discard the answer.
             rc = proc.poll()
             if rc is not None:
+                break
+            if watch.is_set():
+                # A worker that logged a transient rate limit may still be
+                # emitting its answer after a retry; give it a brief moment to
+                # finish and exit cleanly before treating it as hung.
+                grace_until = min(deadline, time.monotonic() + 0.25)
+                while rc is None and time.monotonic() < grace_until:
+                    time.sleep(0.01)
+                    rc = proc.poll()
+                if rc is not None:
+                    break
+                _kill_group(proc)
+                try:
+                    rc = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                    rc = -9
+                # Only a child that did not finish successfully is aborted;
+                # one that exited 0 in the race window keeps its success.
+                if rc != 0:
+                    rate_limit_abort = True
+                    rc = -9
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -551,7 +566,11 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     parsed = parse_events(out)
     text = parsed["text"]
     combined = f"{out or ''}\n{err or ''}"
-    rate_limited = bool(rate_limit_abort or _has_rate_limit(out, err))
+    success = (rc == 0 and not timed_out and bool(text))
+    # A completed, successful job is never rate-limited for pool purposes: the
+    # retry log line it emitted is historical, and cooling the provider would
+    # stall the queue over a job that already succeeded.
+    rate_limited = bool(not success and (rate_limit_abort or _has_rate_limit(out, err)))
     match = RETRY_AFTER_RE.search(combined)
     retry_after = float(match.group(1)) if match else None
     error = parsed["errors"][0] if parsed["errors"] else None
@@ -563,7 +582,6 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
         error = ((err or "").strip() or (out or "").strip() or f"exit {rc}")[-400:]
     elif rc == 0 and not text and not error:
         error = "empty answer"
-    success = (rc == 0 and not timed_out and bool(text))
     if answer_file:
         path = Path(answer_file)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -938,7 +956,7 @@ class WorkerPool:
                 PROVIDER, result.model[len(LOCAL_PREFIX):], result.success, result.seconds,
                 error=error, usage=usage, task_id=job_id, role="opencode-worker",
             )
-            if result.rate_limited:
+            if result.rate_limited and not result.success:
                 self.store.record_rate_limit(PROVIDER, result.model[len(LOCAL_PREFIX):],
                                              result.retry_after)
                 self.store.cool(PROVIDER, retry_after=result.retry_after)
