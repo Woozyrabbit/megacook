@@ -26,7 +26,7 @@ provider tiers and decides how many local agent workers the machine can afford t
 - **Rate-limit aware.** A 429 puts only that model on a jittered exponential cooldown
   (honouring `Retry-After`) and the request rotates to the next free model on the same
   provider; counts and last-hit times appear in `/stats` under `rate_limits`.
-- **Key-gated free providers.** Groq, Gemini, Cloudflare and OpenRouter are only listed
+- **Key-gated free providers.** Groq, Gemini, Cloudflare, NVIDIA and OpenRouter are only listed
   and routed when their key is present; a provider with no key is skipped (never called,
   absent from `/v1/models` and `auto`). Missing environment values are read from
   `~/.config/megacook/env` (`MEGACOOK_ENV_FILE` overrides); values already set in the
