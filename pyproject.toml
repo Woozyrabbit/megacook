@@ -22,7 +22,7 @@ zc = "megacook.zc:main"
 packages = ["megacook", "megacook.selfbuild", "megacook.vibe"]
 
 [tool.setuptools.package-data]
-megacook = ["config.toml"]
+megacook = ["config.toml", "dashboard.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

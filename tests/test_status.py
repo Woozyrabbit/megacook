@@ -6,6 +6,7 @@ import urllib.request
 
 import pytest
 
+from megacook import server as server_module
 from megacook.router import RequestError
 from megacook.server import make_server
 
@@ -119,3 +120,83 @@ def test_v1_status_without_autoscaler_tick(cfg, router, local_server, clock):
     assert d["queue_depth"] is None
     assert d["cooldowns"] == {}
     assert d["models"][0]["provider"] == "gemini"
+
+
+def test_v1_status_tokens_free_vs_paid_split(cfg, router, store, local_server):
+    only(cfg, "openrouter")
+    store.record("openrouter", OR, True, 1.0,
+                 usage={"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                        "reasoning_tokens": 0, "cached_tokens": 400})
+    # a failed attempt with a usage block: counted in requests/failed, never in the token sums
+    store.record("openrouter", OR, False, 1.0, "HTTP 500",
+                 usage={"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150})
+    # one model configured paid = true: its rows are reported as the paid half
+    cfg["providers"]["openrouter"]["models"].append(
+        {"id": "paid/brain", "rpm": 5, "daily": 10, "max_output_tokens": 256,
+         "paid": True, "enabled": True})
+    store.record("openrouter", "paid/brain", True, 1.0,
+                 usage={"prompt_tokens": 300, "completion_tokens": 40, "total_tokens": 340,
+                        "reasoning_tokens": 30, "cached_tokens": 0})
+
+    status, data = call(local_server, "/v1/status")
+    assert status == 200
+    t = json.loads(data)["tokens"]
+    assert t["total"] == 460 and t["prompt"] == 400 and t["completion"] == 60
+    assert t["reasoning"] == 30 and t["cached"] == 400
+    assert t["requests"] == 3 and t["successful"] == 2 and t["failed"] == 1
+    assert t["no_usage"] == 0
+    assert t["free"] == {"tokens": 120, "requests": 2, "successful": 1}
+    assert t["paid"] == {"tokens": 340, "requests": 1, "successful": 1,
+                         "models": ["openrouter/paid/brain"]}
+    assert t["total"] == t["free"]["tokens"] + t["paid"]["tokens"]
+    assert t["requests"] == t["free"]["requests"] + t["paid"]["requests"]
+
+
+def test_v1_status_tokens_free_only_router_has_zero_paid(cfg, router, store, local_server):
+    only(cfg, "openrouter")
+    store.record("openrouter", OR, True, 1.0,
+                 usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+    status, data = call(local_server, "/v1/status")
+    d = json.loads(data)
+    assert status == 200
+    t = d["tokens"]
+    assert t["total"] == 15 and t["free"]["tokens"] == 15
+    assert t["paid"] == {"tokens": 0, "requests": 0, "successful": 0, "models": []}
+    assert d["paid"] is None
+
+
+def test_dashboard_page_is_served_and_self_contained(cfg, router, local_server):
+    only(cfg, "openrouter")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    reqq = urllib.request.Request(local_server + "/dashboard")
+    with opener.open(reqq, timeout=5) as r:
+        assert r.status == 200
+        assert r.headers.get("Content-Type") == "text/html; charset=utf-8"
+        assert r.headers.get("X-Content-Type-Options") == "nosniff"
+        assert "script-src" in (r.headers.get("Content-Security-Policy") or "")
+        html = r.read().decode("utf-8")
+    assert "<title>megacook" in html
+    # the page draws every number the status payload carries, from /v1/status only
+    for needle in ('"/v1/status"', 'id="k-workers"', 'id="k-queue"', 'id="k-tokens"',
+                   'id="k-free"', 'id="k-paid"', 'id="k-fail"', 'id="split-bar"',
+                   'id="errors-list"', 'id="providers-body"', 'id="models-body"'):
+        assert needle in html
+    # self-contained: no external assets of any kind (a data: favicon link is fine)
+    assert "<script src" not in html
+    assert '<link rel="stylesheet"' not in html
+    assert "http://" not in html and "https://" not in html
+
+
+def test_dashboard_route_is_get_only_and_guarded(cfg, router, local_server):
+    code, _ = call(local_server, "/dashboard", body={"x": 1})   # POST
+    assert code == 404
+    code, _ = call(local_server, "/dashboard",
+                   headers={"Origin": "http://evil.example"})
+    assert code == 403
+
+
+def test_dashboard_missing_file_is_404(cfg, router, local_server, monkeypatch):
+    monkeypatch.setattr(server_module, "DASHBOARD_FILE", "/nonexistent/dashboard.html")
+    code, data = call(local_server, "/dashboard")
+    assert code == 404
+    assert json.loads(data)["error"]["code"] == "not_found"
