@@ -75,6 +75,11 @@ def main(argv=None):
     alert.add_argument("--clear", action="store_true")
     enable = sub.add_parser("enable-provider", help="clear a hard-disable after the owner has checked the account")
     enable.add_argument("provider")
+    sg = sub.add_parser("secgate", help="run the gpt-oss security gate over a checkpoint artifact")
+    sg.add_argument("--kind", default="checkpoint",
+                    help="merge | code | config | secrets | install | command | checkpoint")
+    sg.add_argument("--text", help="artifact text")
+    sg.add_argument("--file", action="append", default=[], help="artifact file (repeatable)")
     # Accept --config before or after the subcommand.
     args_in = list(sys.argv[1:] if argv is None else argv)
     for i, value in enumerate(list(args_in)):
@@ -90,6 +95,22 @@ def main(argv=None):
     args = parser.parse_args(args_in)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
+        if args.command == "secgate":
+            # Advisory gate: needs no router config, only the free gpt-oss route.
+            from pathlib import Path
+            from .secgate import run_cli
+            chunks = []
+            if args.text:
+                chunks.append(args.text)
+            for path in args.file:
+                try:
+                    chunks.append(f"### FILE {path}\n" + Path(path).read_text(encoding="utf-8", errors="replace"))
+                except OSError as e:
+                    print(f"megacook: cannot read {path}: {e}", file=sys.stderr)
+                    return 30
+            if not chunks:
+                chunks.append(sys.stdin.read())
+            return run_cli(args.kind, "\n".join(chunks))
         cfg = load(args.config)
         if args.command == "check-config":
             if cfg.get("heartbeat", {}).get("takeover_command"):
