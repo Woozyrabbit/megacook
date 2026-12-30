@@ -610,8 +610,8 @@ class Router:
         """Free models to fail over to after an explicitly requested model.
 
         Same order an `auto` request uses (task preference, ranking, adaptive
-        health), minus the requested model and minus cohere: its trial terms
-        forbid retrying past Retry-After or rotating through the provider.
+        health), minus the requested model and minus cohere (never a failover
+        target: its trial terms forbid rotating through the provider).
         """
         ranked = self.resolve("auto")
         if (self.cfg.get("routing") or {}).get("enabled", True):
@@ -897,6 +897,12 @@ class Router:
         out the shortest cooldown, as long as that wait is at most
         ``retry.max_wait_seconds``, and walks the chain again — up to
         ``retry.max_retries`` times — instead of failing the call.
+
+        Retried attempts count against the per-task attempt budget
+        (``max_attempts_per_task``): the router never starts a retry it has no
+        budget for, and a retry pass stops cleanly when the budget is spent
+        instead of tripping the task breaker mid-pass — the call then fails
+        with the same 503 as with retry off.
         """
         _, retry_max, retry_wait = self._retry_policy()
         errors = []
@@ -905,12 +911,14 @@ class Router:
             out = self._attempt_pass(
                 work, candidates, streaming, errors, task_id=task_id, role=role,
                 max_attempts=max_attempts, pinned_cohere=pinned_cohere,
-                session=session, primary=primary)
+                session=session, primary=primary, retry_pass=tries > 0)
             if out[0] is not None:
                 return out
             retryable_only = out[1]
             if tries >= retry_max or not retryable_only:
                 break
+            if task_id and self.store.task_attempts(task_id) >= max_attempts:
+                break  # no per-task attempt budget left for another pass
             delay = self._next_retry_delay(candidates)
             if delay is None or delay > retry_wait:
                 break
@@ -925,13 +933,17 @@ class Router:
         raise RequestError(status, message, "no_free_model_available")
 
     def _attempt_pass(self, work, candidates, streaming, errors, task_id=None, role=None,
-                      max_attempts=6, pinned_cohere=False, session=None, primary=0):
+                      max_attempts=6, pinned_cohere=False, session=None, primary=0,
+                      retry_pass=False):
         """Walk the candidate chain once; returns (model, obj) or (None, retryable_only).
 
         ``primary`` is how many leading candidates come from an explicitly
         requested model: those only move on to a fallback target on a transient
         429/503, never on a real error answer. ``retryable_only`` reports
         whether every upstream failure this pass was a transient 429/503.
+        ``retry_pass`` marks passes the retry loop started on its own: those
+        stop at the per-task attempt budget instead of raising the breaker, so
+        a retry cannot turn a 503 into a mid-pass task_attempt_limit.
         """
         retryable_only = True
         left_other_provider = False
@@ -940,6 +952,8 @@ class Router:
             if provider in dropped:
                 continue
             if task_id and self.store.task_attempts(task_id) >= max_attempts:
+                if retry_pass:
+                    break
                 last = ("; last error: " + errors[-1]) if errors else ""
                 raise RequestError(429, f"task {task_id}: attempt budget exhausted "
                                         f"({max_attempts} failed upstream attempts){last}",

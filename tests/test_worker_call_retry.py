@@ -290,3 +290,105 @@ def test_cohere_is_never_a_failover_target(cfg, router, upstream, sleeps):
     assert err.value.status == 503
     assert [c["provider"] for c in upstream.calls] == ["openrouter"]
     assert sleeps == []
+
+
+# ------------------------------------- per-task attempt budget is honoured
+
+def _all_three_429(upstream):
+    upstream.responses["openrouter"] = [{"status": 429} for _ in range(20)]
+    upstream.responses["gemini"] = [{"status": 429} for _ in range(20)]
+
+
+@pytest.mark.parametrize("budget", [3, 4, 5, 6])
+def test_retry_loop_honours_task_attempt_budget(cfg, router, upstream, sleeps, budget):
+    """Task-scoped 3-candidate 429 storm: retries never exceed the budget and
+    fail with the same 503 no_free_model_available as a call with retry off."""
+    only(cfg, "openrouter", "gemini")
+    add_model(cfg)  # openrouter x2 + gemini: three candidates
+    _all_three_429(upstream)
+    cfg["limits"]["max_attempts_per_task"] = budget
+    with pytest.raises(RequestError) as err:
+        router.complete(request(), task_id="budget-on")
+    assert len(upstream.calls) <= budget
+    assert err.value.status == 503
+    assert err.value.code == "no_free_model_available"
+    assert "task_attempt_limit" not in str(err.value)
+
+    # Same request, retry off, fresh task id: identical final error.
+    cfg["retry"]["enabled"] = False
+    with pytest.raises(RequestError) as off:
+        router.complete(request(), task_id="budget-off")
+    assert (off.value.status, off.value.code) == (err.value.status, err.value.code)
+
+
+def test_retry_loop_default_budget_makes_six_calls_not_seven(
+        cfg, router, upstream, sleeps):
+    """Sentinel's repro: default budget 6, 3 candidates all 429. The retry
+    passes stay inside the budget (6 upstream calls), then the call fails with
+    the 503 — never a third pass tripping task_attempt_limit."""
+    only(cfg, "openrouter", "gemini")
+    add_model(cfg)
+    _all_three_429(upstream)
+    with pytest.raises(RequestError) as err:
+        router.complete(request(), task_id="budget-default")
+    assert len(upstream.calls) == 6  # never a 7th attempt past the budget
+    assert err.value.status == 503
+    assert err.value.code == "no_free_model_available"
+    assert "task_attempt_limit" not in str(err.value)
+    # adaptive demotion skips the second openrouter model after the first 429,
+    # so pass 2 makes 2 calls and pass 3 the last one: sleeps are both short waits.
+    assert sleeps == [2.0, 4.0]
+
+
+def test_first_pass_budget_exhaustion_still_trips_the_breaker(
+        cfg, router, upstream, sleeps):
+    """Budget 1: the first pass itself hits the breaker; retry off agrees —
+    same error, same single upstream call."""
+    budget = 1
+    only(cfg, "openrouter", "gemini")
+    add_model(cfg)
+    _all_three_429(upstream)
+    cfg["limits"]["max_attempts_per_task"] = budget
+    with pytest.raises(RequestError) as err:
+        router.complete(request(), task_id="breaker-on")
+    on_calls = len(upstream.calls)
+    assert on_calls == budget
+    assert err.value.status == 429
+    assert err.value.code == "task_attempt_limit"
+    assert sleeps == []
+
+    cfg["retry"]["enabled"] = False
+    seen = len(upstream.calls)
+    with pytest.raises(RequestError) as off:
+        router.complete(request(), task_id="breaker-off")
+    assert (off.value.status, off.value.code) == (err.value.status, err.value.code)
+    assert len(upstream.calls) - seen == on_calls
+
+
+# -------------------------------------------- cohere: retried, never failed over
+
+def test_pinned_cohere_is_retried_after_its_cooldown_but_never_a_failover_target(
+        cfg, router, upstream, sleeps):
+    only(cfg, "cohere", "openrouter")
+    upstream.responses["cohere"] = [{"status": 429}, {"status": 200}]
+    upstream.responses["openrouter"] = [{"status": 200}]
+    headers = {**LABEL, "X-Megacook-Task": "code"}
+    selected, _ = router.complete(request("cohere/command-a-03-2025"), headers=headers)
+    assert selected == "cohere/command-a-03-2025"
+    assert [c["provider"] for c in upstream.calls] == ["cohere", "cohere"]
+    assert [c["body"]["model"] for c in upstream.calls] == ["command-a-03-2025"] * 2
+    assert sleeps == [2.0]
+
+
+def test_pinned_cohere_gives_up_instead_of_failing_over(cfg, router, upstream, sleeps):
+    only(cfg, "cohere", "openrouter")
+    upstream.responses["cohere"] = [{"status": 429, "headers": {"Retry-After": "30"}},
+                                    {"status": 200}]
+    upstream.responses["openrouter"] = [{"status": 200}]
+    headers = {**LABEL, "X-Megacook-Task": "code"}
+    with pytest.raises(RequestError) as err:
+        router.complete(request("cohere/command-a-03-2025"), headers=headers)
+    assert err.value.status == 503
+    assert err.value.code == "no_free_model_available"
+    assert [c["provider"] for c in upstream.calls] == ["cohere"]  # openrouter never asked
+    assert sleeps == []  # 30s cooldown exceeds max_wait_seconds

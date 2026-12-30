@@ -53,8 +53,9 @@ max_identical_requests_per_task = 3
 # waited when it is at most max_wait_seconds; a longer cooldown fails the call
 # as before. An explicitly requested model is tried first and fails over on
 # 429/503 only — any other error from it is reported unchanged. Cohere is never
-# retried or used as a failover target (trial terms forbid retrying past
-# Retry-After).
+# a failover target (its trial terms forbid rotating through the provider); a
+# pinned cohere model may still be retried after its cooldown expires, with
+# Retry-After honoured.
 [retry]
 enabled = true
 max_retries = 2

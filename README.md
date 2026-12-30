@@ -317,7 +317,7 @@ max_wait_seconds = 8.0   # never wait longer than this inside one request (max 6
 
 - **Explicitly requested model.** It is tried first. On 429/503 the router fails over to
   the next free model in the order `auto` would use (task class, ranking, adaptive
-  health), never to cohere (its trial terms forbid retrying past `Retry-After`), and it
+  health), never to cohere (its trial terms forbid rotating through the provider), and it
   skips a model that is already cooling from an earlier 429/503 in favour of the next
   free one. Any other answer from the requested model — 400, 404 / model-not-found, a
   hard-disabled provider, no key, or a locally exhausted quota or budget — is reported
@@ -331,6 +331,13 @@ max_wait_seconds = 8.0   # never wait longer than this inside one request (max 6
   `Retry-After`, whichever is longer) and walks the chain again, up to `max_retries`
   times. A cooldown longer than `max_wait_seconds` is not waited: the call fails with
   the same `no_free_model_available` 503 as before instead of holding the request open.
+  Cohere is never a failover target; a pinned cohere model may still be retried once its
+  cooldown expires (Retry-After honoured), because that does not rotate the provider.
+- **Per-task budget.** Retried attempts count against `limits.max_attempts_per_task`:
+  the retry loop never starts a pass it has no budget for and stops cleanly when the
+  budget is spent, so the call fails with the same 503 as with retry off rather than a
+  mid-pass `task_attempt_limit`. A call that starts with the budget already exhausted
+  still gets the `task_attempt_limit` breaker.
 - `enabled = false` restores the previous behaviour exactly (no wait, no failover for an
   explicitly requested model).
 
