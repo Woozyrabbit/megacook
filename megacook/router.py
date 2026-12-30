@@ -7,12 +7,24 @@ import math
 import os
 import random
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
 
+from .cache import Inflight, ResponseCache, cache_key, cache_opt_out
 from .config import ConfigError, check_free
+from .privacy import (
+    agent_identity, classify_trust, content_source_label, kill_switch_on, load_denylist,
+    no_personal_context_ok, personal_source_markers, redact_messages, redact_tools,
+)
+from .routing import classify_task, order_for_task, provider_allows
+from .sendtools import (
+    assemble_tool_calls, check_send_call, enforce_completion, event_has_tool_calls,
+    is_send_tool, parse_sse_obj, refusal_events, request_has_send_tools,
+)
 from .store import model_key
+from .untrusted import wrap_tool_messages
 
 log = logging.getLogger("megacook")
 
@@ -23,7 +35,7 @@ ALLOWED = {
     "parallel_tool_calls", "response_format", "frequency_penalty", "presence_penalty",
     "stream", "stream_options", "n", "reasoning_effort", "max_tokens", "max_completion_tokens",
 }
-IGNORED = {"model", "user", "metadata", "store"}
+IGNORED = {"model", "user", "metadata", "store", "cache"}
 
 
 class RequestError(Exception):
@@ -34,9 +46,11 @@ class RequestError(Exception):
 
 
 class UpstreamError(Exception):
-    def __init__(self, status, retry_after=None, message=None):
+    def __init__(self, status, retry_after=None, message=None, provider_code=None, provider_message=None):
         self.status = status
         self.retry_after = retry_after
+        self.provider_code = provider_code
+        self.provider_message = provider_message
         super().__init__(message or (f"HTTP {status}" if status else "upstream connection error"))
 
 
@@ -52,8 +66,23 @@ def http_transport(provider, url, payload, headers, timeout):
         return opener.open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         retry = e.headers.get("Retry-After") if e.headers else None
+        provider_code = None
+        provider_message = None
+        try:
+            raw = e.read(65536)
+            obj = json.loads(raw) if raw else None
+            if isinstance(obj, dict):
+                err = obj.get("error") if isinstance(obj.get("error"), dict) else obj
+                if isinstance(err, dict):
+                    provider_code = err.get("code")
+                    provider_message = err.get("message")
+                elif isinstance(obj.get("message"), str):
+                    provider_message = obj.get("message")
+        except (OSError, ValueError, TypeError):
+            provider_code = None
+            provider_message = None
         e.close()
-        raise UpstreamError(e.code, retry) from None
+        raise UpstreamError(e.code, retry, provider_code=provider_code, provider_message=provider_message) from None
 
 
 def header(resp, name):
@@ -276,6 +305,87 @@ def raise_embedded(obj):
         raise UpstreamError(code, message=f"upstream embedded error {code}")
 
 
+class SlotStream:
+    def __init__(self, inner, slot):
+        self.inner = inner
+        self.slot = slot
+        self._released = False
+
+    def __iter__(self):
+        try:
+            yield from self.inner
+        finally:
+            self.close()
+
+    def close(self):
+        self.inner.close()
+        if not self._released:
+            self._released = True
+            self.slot.release()
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+class SendToolStream:
+    """Buffer streamed tool_call deltas until complete, then enforce send rules."""
+
+    def __init__(self, inner, router):
+        self.inner = inner
+        self.router = router
+
+    def __iter__(self):
+        policy = self.router.cfg.get("security", {}).get("send_tool_policy", "enforce")
+        held = []
+        chunks = []
+        saw_done = False
+        for event in self.inner:
+            if policy == "off":
+                yield event
+                continue
+            obj, done = parse_sse_obj(event)
+            if done:
+                # Keep draining so the inner stream records usage and releases cleanly.
+                saw_done = True
+                continue
+            if event_has_tool_calls(event):
+                held.append(event)
+                if obj is not None:
+                    chunks.append(obj)
+                continue
+            yield event
+        if policy == "off":
+            return
+        if held:
+            calls = assemble_tool_calls(chunks)
+            patterns = self.router.cfg.get("security", {}).get("send_tool_patterns")
+            blocked = False
+            for call in calls:
+                name = call.get("name") or ""
+                if not is_send_tool(name, patterns):
+                    continue
+                reason = check_send_call(name, call.get("arguments"), self.router.cfg, self.router.env)
+                if reason is not None:
+                    blocked = True
+                    from .sendtools import alert
+                    alert(self.router.send_alerts, name, reason)
+            if blocked:
+                self.router.last_flags["send_tools"] = ["refused"]
+                for event in refusal_events():
+                    yield event
+                return
+            for event in held:
+                yield event
+        if saw_done:
+            yield b"data: [DONE]\n\n"
+
+    def close(self):
+        self.inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
 class Stream:
     def __init__(self, resp, events, prefix, finish):
         self.resp = resp
@@ -334,6 +444,29 @@ class Router:
         self.transport = transport or http_transport
         self.env = os.environ if env is None else env
         self.rand = rand
+        self._local = threading.local()
+        c = cfg.get("cache") or {}
+        self.cache = ResponseCache(
+            ttl_seconds=c.get("ttl_seconds", 300),
+            max_entries=c.get("max_entries", 256),
+            max_bytes=c.get("max_bytes", 8 * 1024 * 1024),
+            clock=store.clock,
+        )
+        self.inflight = Inflight()
+        self.send_alerts = set()
+        self._slots = {}
+        for name, p in cfg["providers"].items():
+            n = p.get("max_concurrency")
+            if n:
+                self._slots[name] = threading.BoundedSemaphore(n)
+
+    @property
+    def last_flags(self):
+        return getattr(self._local, "flags", {})
+
+    @last_flags.setter
+    def last_flags(self, value):
+        self._local.flags = value
 
     def credentials(self, provider):
         return credentials(self.cfg, provider, self.env)
@@ -347,6 +480,29 @@ class Router:
                 if m.get("enabled", True):
                     check_free(name, m)
                     out.append((name, m["id"]))
+        return out
+
+    def _cohere_candidates(self, requested, candidates):
+        chain = [(p, m) for p, m in self.models() if p == "cohere"]
+        if not chain:
+            return candidates
+        if isinstance(requested, str) and requested != "auto":
+            pinned = [c for c in candidates if c[0] == "cohere"]
+            if not pinned:
+                return candidates
+            start = next((i for i, pair in enumerate(chain) if pair in pinned), None)
+            return chain[start:] if start is not None else candidates
+        if not any(p == "cohere" for p, _ in candidates):
+            return candidates
+        out = []
+        inserted = False
+        for pair in candidates:
+            if pair[0] != "cohere":
+                out.append(pair)
+                continue
+            if not inserted:
+                out.extend(chain)
+                inserted = True
         return out
 
     def resolve(self, requested):
@@ -379,6 +535,11 @@ class Router:
             raise RequestError(400, "model refused", "model_not_allowed")
         check_free(provider, m)
         payload = {k: v for k, v in body.items() if k in ALLOWED}
+        if isinstance(payload.get("messages"), list):
+            opts = self.cfg.get("tool_results") or {}
+            if opts.get("enabled"):
+                payload["messages"] = normalise_messages(payload["messages"], opts)
+            payload["messages"] = wrap_tool_messages(payload["messages"])
         payload["model"] = mid
         cap = m["max_output_tokens"]
         requested = [body[k] for k in ("max_tokens", "max_completion_tokens") if body.get(k) is not None]
@@ -396,9 +557,6 @@ class Router:
                 payload["reasoning_effort"] = effort
         payload.pop("max_completion_tokens", None)
         payload["max_tokens"] = output
-        opts = self.cfg.get("tool_results") or {}
-        if opts.get("enabled") and isinstance(payload.get("messages"), list):
-            payload["messages"] = normalise_messages(payload["messages"], opts)
         encoded = json.dumps(payload, ensure_ascii=False).encode()
         if m.get("max_request_bytes") and len(encoded) > m["max_request_bytes"]:
             return None
@@ -412,11 +570,17 @@ class Router:
             )
         return payload, neurons
 
-    def complete(self, body, task_id=None, role=None, session=None):
+    def complete(self, body, headers=None, task_id=None, role=None, session=None):
         if not isinstance(body, dict):
             raise RequestError(400, "request body must be a JSON object")
+        if kill_switch_on(self.cfg):
+            raise RequestError(503, "kill switch is active; refusing external model calls", "kill_switch")
         requested = body.get("model", "auto")
-        candidates = self.resolve(requested)
+        pinned_cohere = isinstance(requested, str) and requested != "auto" and (
+            requested.startswith("cohere/") or requested in {
+                m["id"] for m in self.cfg["providers"].get("cohere", {}).get("models", [])
+            })
+        candidates = self._cohere_candidates(requested, self.resolve(requested))
         if requested == "auto" and role:
             role_model = ((self.cfg.get("roles") or {}).get(role) or {}).get("model")
             if role_model:
@@ -428,6 +592,7 @@ class Router:
                     candidates = preferred + [c for c in candidates if c not in preferred]
         if not isinstance(body.get("messages"), list) or not body["messages"]:
             raise RequestError(400, "messages must be a non-empty array")
+        task = classify_task(body, headers, self.cfg)
         unknown = set(body) - ALLOWED - IGNORED
         if unknown:
             raise RequestError(400, "unsupported request fields: " + ", ".join(sorted(unknown)))
@@ -441,6 +606,10 @@ class Router:
                 not isinstance(t, dict) or t.get("type") != "function" for t in tools
             ):
                 raise RequestError(400, "only client-side function tools are allowed")
+        if (self.cfg.get("security") or {}).get("send_tool_strict") and request_has_send_tools(
+            body, (self.cfg.get("security") or {}).get("send_tool_patterns")
+        ):
+            raise RequestError(403, "request refused: send-type tools are not allowed", "send_tool_refused")
 
         if (self.cfg.get("prefix_guard") or {}).get("enabled", True):
             scope = session or task_id
@@ -457,34 +626,152 @@ class Router:
                                         "times; stopping to protect quota", "task_identical_loop")
             self.store.record_task_request(task_id, req_hash)
 
-        streaming = body.get("stream", False)
+        work = dict(body)
+        trust = classify_trust(work, headers, self.cfg)
+        agent = agent_identity(work, headers)
+        self.last_flags = {"trust": trust, "agent": agent, "task": task, "send_tools": []}
+        if requested == "auto" and (self.cfg.get("routing") or {}).get("enabled", True):
+            ranked = candidates
+            candidates = order_for_task(self.cfg, self.store, self.models(), ranked, task)
+        candidates = [(p, m) for p, m in candidates if provider_allows(self.cfg, p, task)]
+        if not candidates:
+            raise RequestError(403, "no free model is allowed for this task class", "task_class_refused")
+        try:
+            terms = load_denylist(self.cfg)
+        except (FileNotFoundError, OSError):
+            terms = []
+            trust = "private"
+        from .privacy import DEFAULT_PRIVATE_PATTERNS
+        patterns = list(DEFAULT_PRIVATE_PATTERNS)
+        for pattern in (self.cfg.get("security") or {}).get("private_patterns") or []:
+            if isinstance(pattern, str) and pattern and pattern not in patterns:
+                patterns.append(pattern)
+        work["messages"] = redact_messages(work["messages"], terms, patterns)
+        if work.get("tools"):
+            work["tools"] = redact_tools(work["tools"], terms, patterns)
+        if trust == "private":
+            allowed = set(self.cfg.get("security", {}).get("private_providers") or [])
+            candidates = [(p, m) for p, m in candidates if p in allowed]
+            if not candidates:
+                raise RequestError(
+                    403, "private request refused: no allowlisted provider is available",
+                    "private_provider_required")
+        gated = []
+        for provider, mid in candidates:
+            spec = self.cfg["providers"].get(provider) or {}
+            if spec.get("no_personal_context") and not no_personal_context_ok(body, headers, self.cfg, trust):
+                continue
+            if provider == "zai" and task in ("feedback", "rating"):
+                continue
+            gated.append((provider, mid))
+        candidates = gated
+        if not candidates:
+            raise RequestError(
+                403, "request refused: provider requires a non-personal content label",
+                "personal_context_refused")
+
+        streaming = work.get("stream", False)
+        cache_cfg = self.cfg.get("cache") or {}
+        has_agent = bool(agent) and agent != "anonymous"
+        use_cache = (
+            bool(cache_cfg.get("enabled", True)) and not streaming
+            and not cache_opt_out(body, headers) and has_agent
+        )
+        slot = None
+        ckey = None
+        gate = "|".join([
+            trust,
+            str(self.last_flags.get("task") or ""),
+            content_source_label(body, headers),
+            ",".join(sorted(personal_source_markers(body, headers))),
+            "1" if no_personal_context_ok(body, headers, self.cfg, trust) else "0",
+            str(role or ""),
+            str(task_id or ""),
+            str(session or ""),
+        ])
+        if use_cache:
+            ckey = cache_key(work, agent, trust, gate)
+            hit = self.cache.get(ckey)
+            if hit is not None:
+                self.last_flags["cache"] = "hit"
+                return hit["model"], hit["body"]
+            leader, slot = self.inflight.lead(ckey)
+            if not leader:
+                try:
+                    selected, obj = self.inflight.wait(slot, self.cfg["server"]["timeout_seconds"])
+                except RequestError:
+                    raise
+                except Exception as e:
+                    raise RequestError(503, str(e), "no_free_model_available") from e
+                self.last_flags["cache"] = "coalesced"
+                return selected, obj
+        try:
+            selected, result = self._complete_upstream(work, candidates, streaming,
+                                                        task_id=task_id, role=role,
+                                                        max_attempts=max_attempts,
+                                                        pinned_cohere=pinned_cohere)
+            if use_cache and isinstance(result, dict):
+                self.cache.put(ckey, {"model": selected, "body": result})
+            if slot is not None:
+                self.inflight.finish(ckey, slot, result=(selected, result))
+            if use_cache:
+                self.last_flags["cache"] = "miss"
+            return selected, result
+        except Exception as e:
+            if slot is not None:
+                self.inflight.finish(ckey, slot, error=e)
+            raise
+
+    def _complete_upstream(self, work, candidates, streaming, task_id=None, role=None,
+                           max_attempts=6, pinned_cohere=False):
         errors = []
+        left_other_provider = False
         for provider, mid in candidates:
             if task_id and self.store.task_attempts(task_id) >= max_attempts:
                 last = ("; last error: " + errors[-1]) if errors else ""
                 raise RequestError(429, f"task {task_id}: attempt budget exhausted "
                                         f"({max_attempts} failed upstream attempts){last}",
                                    "task_attempt_limit")
+            spec = self.cfg["providers"].get(provider) or {}
+            if left_other_provider and spec.get("no_personal_context"):
+                errors.append(f"{provider}: outside-gated provider is not a fallback target")
+                continue
+            if not spec.get("no_personal_context"):
+                left_other_provider = True
+            if self.store.get_state(f"hard_disabled:{provider}"):
+                errors.append(f"{provider}: hard-disabled until the owner re-enables it")
+                continue
+            if provider == "cohere" and self.store.get_state(f"unavailable_model:{model_key(provider, mid)}"):
+                errors.append(f"{model_key(provider, mid)}: marked unavailable")
+                continue
             key, base = self.credentials(provider)
             if not key:
                 continue
-            prepared = self.prepare(body, provider, mid, role=role)
+            slot = self._slots.get(provider)
+            if slot is not None and not slot.acquire(blocking=False):
+                errors.append(f"{provider}: concurrency limit reached")
+                continue
+            prepared = self.prepare(work, provider, mid, role=role)
             if prepared is None:
+                if slot is not None:
+                    slot.release()
                 errors.append(f"{model_key(provider, mid)}: request too large")
                 continue
             payload, neurons = prepared
             if not self.store.consume(provider, mid, neurons):
+                if slot is not None:
+                    slot.release()
                 continue
             started = time.monotonic()
             resp = None
             try:
-                headers = {
+                req_headers = {
                     "Authorization": f"Bearer {key}",
                     "Content-Type": "application/json",
                     "Accept": "text/event-stream" if streaming else "application/json",
                     "User-Agent": "megacook/0.2.0",
                 }
-                resp = self.transport(provider, base + "/chat/completions", payload, headers,
+                resp = self.transport(provider, base + "/chat/completions", payload, req_headers,
                                       self.cfg["server"]["timeout_seconds"])
                 status = getattr(resp, "status", 200)
                 if status != 200:
@@ -515,8 +802,11 @@ class Router:
                     raise_embedded(obj)
                     if not isinstance(obj.get("choices"), list) or not obj["choices"]:
                         raise UpstreamError(502, message="upstream response has no choices")
+                    obj = self._enforce_send_tools(obj)
                     finish(True, None, usage=safe_usage(obj))
                     resp.close()
+                    if slot is not None:
+                        slot.release()
                     return model_key(provider, mid), obj
 
                 if "text/event-stream" not in (header(resp, "Content-Type") or "").lower():
@@ -541,16 +831,33 @@ class Router:
                 stream.finished = finished
                 stream.done = done
                 stream.usage = prefix_usage
+                stream = SendToolStream(stream, self)
+                if slot is not None:
+                    # Hold the slot until the stream closes.
+                    stream = SlotStream(stream, slot)
                 return model_key(provider, mid), stream
             except RequestError:
                 if resp is not None:
                     resp.close()
+                if slot is not None:
+                    slot.release()
                 raise
             except Exception as e:
                 if resp is not None:
                     resp.close()
+                if slot is not None:
+                    slot.release()
                 latency = time.monotonic() - started
+                if provider == "cohere" and model_not_found(e):
+                    self.store.set_state(f"unavailable_model:{model_key(provider, mid)}", "1")
+                    self.store.record(provider, mid, False, latency, "model not found",
+                                      task_id=task_id, role=role)
+                    log.warning("%s marked unavailable after model-not-found", model_key(provider, mid))
+                    errors.append(f"{model_key(provider, mid)}: model not found")
+                    continue
                 errors.append(f"{model_key(provider, mid)}: {self._failure(provider, mid, latency, e, task_id=task_id, role=role)}")
+                if pinned_cohere and provider == "cohere":
+                    break
 
         status = 503
         message = "no free model is currently available (missing credentials, quota, cooldown, or upstream failure)"
@@ -586,11 +893,27 @@ class Router:
         self.store.set_state(key, json.dumps({"hash": cur["hash"], "canonical": cur["canonical"],
                                               "tool_names": cur["tool_names"]}))
 
+    def _enforce_send_tools(self, obj):
+        before = json.dumps(obj, sort_keys=True, default=str)
+        obj = enforce_completion(obj, self.cfg, self.env, self.send_alerts)
+        if json.dumps(obj, sort_keys=True, default=str) != before:
+            self.last_flags["send_tools"] = ["refused"]
+        return obj
+
     def _failure(self, provider, mid, latency, error, task_id=None, role=None):
         if isinstance(error, UpstreamError):
             status = error.status
             message = str(error)
             retry = error.retry_after
+            code = str(error.provider_code) if error.provider_code is not None else ""
+            if code == "1302":
+                status = 429
+                message = "HTTP 429 (provider rate limit 1302)"
+            elif code == "1113":
+                self.store.set_state(f"hard_disabled:{provider}", "1")
+                self.store.record(provider, mid, False, latency, "provider error 1113: no balance")
+                log.warning("%s hard-disabled after provider error 1113", provider)
+                return "provider error 1113: no balance"
         elif isinstance(error, (json.JSONDecodeError, UnicodeDecodeError)):
             status, message, retry = 502, "invalid upstream response", None
         else:
@@ -626,7 +949,20 @@ class Router:
             "usage": self.store.usage_summary(),
             "tasks": self.store.task_summary(),
             "prefix": self.store.prefix_summary(),
+            "cache": self.cache.snapshot(),
         }
+
+
+def model_not_found(error) -> bool:
+    if not isinstance(error, UpstreamError) or error.status not in (400, 404):
+        return False
+    if error.status == 404:
+        return True
+    text = " ".join(str(x) for x in (error.provider_code, error.provider_message, error) if x)
+    return bool(re.search(
+        r"model.{0,48}(not found|does not exist|unknown|invalid|not available)|"
+        r"(unknown|invalid|no such) model",
+        text, re.I))
 
 
 def credentials(cfg, provider, env=None):
@@ -658,6 +994,8 @@ def remaining_capacity(cfg, store, env=None):
         per_model = sum(bs[f"model:{model_key(provider, m['id'])}"]["daily_remaining"]
                         for m in p.get("models", []) if m.get("enabled", True))
         remaining = min(shared["daily_remaining"], per_model)
+        if f"monthly:{provider}" in bs:
+            remaining = min(remaining, bs[f"monthly:{provider}"]["daily_remaining"])
         if f"neurons:{provider}" in bs:
             # Estimate a typical Cloudflare request at 150 Neurons.
             remaining = min(remaining, math.floor(bs[f"neurons:{provider}"]["daily_remaining"] / 150))

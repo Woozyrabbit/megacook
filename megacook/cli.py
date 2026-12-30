@@ -46,7 +46,7 @@ def _service_health(cfg, store):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler")
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("--config", help="configuration file (default: ~/.config/megacook/config.toml)")
+    parser.add_argument("--config", help="configuration file (default: /etc/megacook/config.toml)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("router", help="run the local OpenAI-compatible router")
     auto = sub.add_parser("autoscaler", help="run the worker autoscaler")
@@ -73,6 +73,8 @@ def main(argv=None):
     alert.add_argument("--unit", required=True)
     alert.add_argument("--reason", default="failed")
     alert.add_argument("--clear", action="store_true")
+    enable = sub.add_parser("enable-provider", help="clear a hard-disable after the owner has checked the account")
+    enable.add_argument("provider")
     # Accept --config before or after the subcommand.
     args_in = list(sys.argv[1:] if argv is None else argv)
     for i, value in enumerate(list(args_in)):
@@ -183,6 +185,11 @@ def main(argv=None):
             report = local_health(cfg, store)
             print(json.dumps(report, indent=2))
             return 0 if report["ok"] else 1
+        elif args.command == "enable-provider":
+            if args.provider not in cfg["providers"]:
+                raise ConfigError(f"unknown provider {args.provider}")
+            store.set_state(f"hard_disabled:{args.provider}", "")
+            print(f"{args.provider} hard-disable cleared")
         elif args.command == "stats":
             print(json.dumps(live_or_local(cfg, router), indent=2))
         elif args.command == "rank":

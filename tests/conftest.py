@@ -1,13 +1,24 @@
 import copy
 import json
+import os
 import threading
+import tomllib
 import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from pathlib import Path
+
 import pytest
 
-from megacook.config import DEFAULT_TEMPLATE, load
+from megacook.config import DEFAULT_TEMPLATE, validate
+
+
+def lock_config(path):
+    path = str(path)
+    os.chmod(path, 0o444)
+    os.chmod(os.path.dirname(path) or ".", 0o555)
+    return path
 from megacook.router import Router, http_transport
 from megacook.store import Store
 
@@ -68,7 +79,10 @@ class FakeUpstream:
                     })).encode()
                     self.send_header("Content-Type", "application/json")
                 else:
-                    data = b'{"error":{"message":"fake upstream failure; do not store this body"}}'
+                    data = json.dumps(spec.get("body", {
+                        "error": {"message": "fake upstream failure; do not store this body",
+                                  "code": spec.get("code")},
+                    })).encode()
                     self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -87,6 +101,27 @@ class FakeUpstream:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def lock_default_template():
+    """load(DEFAULT_TEMPLATE) requires a non-writable config file and directory.
+
+    Tests that validate the shipped defaults load the repo's template directly;
+    a git checkout is user-writable, so lock it for the session and restore.
+    """
+    saved = []
+    for item, mode in ((DEFAULT_TEMPLATE, 0o444), (DEFAULT_TEMPLATE.parent, 0o555)):
+        saved.append((item, item.stat().st_mode))
+        os.chmod(item, mode)
+    try:
+        yield
+    finally:
+        for item, mode in reversed(saved):
+            try:
+                os.chmod(item, mode)
+            except OSError:
+                pass
 
 
 @pytest.fixture(autouse=True)
@@ -110,11 +145,52 @@ def no_external_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", guarded)
 
 
+_STRICT_CONFIG_TESTS = {
+    "test_non_root_owned_config_is_refused",
+    "test_missing_kill_switch_directory_fails_closed",
+}
+
+
+@pytest.fixture(autouse=True)
+def dev_config_for_unlocked_tests(request, monkeypatch):
+    # Production load() requires root-owned files and an installed kill-switch directory.
+    # Tests that assert those refusals run without the override.
+    if request.node.name in _STRICT_CONFIG_TESTS:
+        return
+    monkeypatch.setenv("MEGACOOK_DEV_CONFIG", "1")
+    # PR #2 CLI tests write a normal user config and then call the CLI. Lock that
+    # file only for the duration of load(), then restore modes so the test can rewrite it.
+    import megacook.cli as cli_mod
+    real_load = cli_mod.load
+
+    def load_locked(path=None):
+        target = Path(path) if path else None
+        saved = []
+        if target is not None and target.exists():
+            for item, mode in ((target, 0o444), (target.parent, 0o555)):
+                saved.append((item, item.stat().st_mode))
+                os.chmod(item, mode)
+        try:
+            return real_load(path)
+        finally:
+            for item, mode in saved:
+                try:
+                    os.chmod(item, mode)
+                except OSError:
+                    pass
+
+    monkeypatch.setattr(cli_mod, "load", load_locked)
+
+
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
-    c = copy.deepcopy(load(DEFAULT_TEMPLATE))
+    with DEFAULT_TEMPLATE.open("rb") as fh:
+        c = validate(tomllib.load(fh))
     c["server"]["state_dir"] = str(tmp_path / "state")
     c["autoscaler"]["pacing_minutes"] = 0
+    # Existing quota and failover tests repeat identical bodies; cache tests re-enable this.
+    c.setdefault("cache", {})["enabled"] = False
+    c.setdefault("security", {})["kill_switch_path"] = str(tmp_path / "kill-switch")
     return c
 
 
@@ -144,6 +220,9 @@ def env():
         "CLOUDFLARE_API_TOKEN": "test-cloudflare",
         "CLOUDFLARE_ACCOUNT_ID": "test-account",
         "GEMINI_API_KEY": "test-gemini",
+        "COHERE_API_KEY": "test-cohere",
+        "ZAI_API_KEY": "test-zai",
+        "MEGACOOK_OWNER_EMAIL": "owner@example.invalid",
     }
 
 

@@ -1,0 +1,337 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+
+from .sendguard import kill_switch_active
+
+PRIVATE_VALUES = {"private", "1", "true", "yes"}
+PUBLIC_TRUST = {"", "public", "0", "false", "no"}
+DEFAULT_PRIVATE_PATTERNS = (
+    r"\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b",
+    r"\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b",
+    r"(?:\+?\d[\d\s().-]{8,}\d)",
+    r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+    r"\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b",
+)
+# ISO-8601 dates/timestamps are not personal identifiers, but the phone
+# pattern above would otherwise match "2026-12-29" (8 digits + separators).
+ISO_TIMESTAMP_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}"
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"\b"
+)
+
+
+def header_map(headers) -> dict:
+    if not headers:
+        return {}
+    if hasattr(headers, "items"):
+        return {str(k).lower(): v for k, v in headers.items()}
+    return {}
+
+
+def load_denylist(cfg) -> list[str]:
+    sec = cfg.get("security") or {}
+    terms = []
+    for item in sec.get("redact_denylist") or []:
+        if isinstance(item, str) and item:
+            terms.append(item)
+    path = sec.get("redact_denylist_file") or ""
+    if path:
+        p = Path(path).expanduser()
+        if not p.is_file():
+            raise FileNotFoundError(f"denylist file {p} is missing")
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                terms.append(line)
+    # Longest first so overlapping terms redact completely.
+    return sorted(set(terms), key=lambda s: (-len(s), s))
+
+
+def message_texts(messages) -> list[str]:
+    texts = []
+    if not isinstance(messages, list):
+        return texts
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+                elif isinstance(part, str):
+                    texts.append(part)
+        calls = msg.get("tool_calls")
+        if isinstance(calls, list):
+            for call in calls:
+                fn = call.get("function") if isinstance(call, dict) and isinstance(call.get("function"), dict) else {}
+                if isinstance(fn.get("name"), str):
+                    texts.append(fn["name"])
+                if isinstance(fn.get("arguments"), str):
+                    texts.append(fn["arguments"])
+        fn = msg.get("function_call")
+        if isinstance(fn, dict):
+            if isinstance(fn.get("name"), str):
+                texts.append(fn["name"])
+            if isinstance(fn.get("arguments"), str):
+                texts.append(fn["arguments"])
+    return texts
+
+
+def tools_text(tools) -> str:
+    """Serialised client tool schemas (names, descriptions, parameters)."""
+    if not tools:
+        return ""
+    try:
+        return json.dumps(tools, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return str(tools)
+
+
+def tagged_private(body, headers) -> bool:
+    h = header_map(headers)
+    trust = str(h.get("x-megacook-trust") or "").strip().lower()
+    private = str(h.get("x-megacook-private") or "").strip().lower()
+    if trust and trust not in PUBLIC_TRUST:
+        return True
+    if private and private not in PUBLIC_TRUST:
+        return True
+    meta = body.get("metadata") if isinstance(body, dict) else None
+    if isinstance(meta, dict):
+        trust = str(meta.get("trust") or meta.get("classification") or "").strip().lower()
+        if trust and trust not in PUBLIC_TRUST:
+            return True
+        if meta.get("private") is True:
+            return True
+    return False
+
+
+def content_private(body, cfg) -> bool:
+    sec = cfg.get("security") or {}
+    texts = message_texts(body.get("messages") if isinstance(body, dict) else None)
+    if isinstance(body, dict):
+        arm = tools_text(body.get("tools"))
+        if arm:
+            texts.append(arm)
+    blob = "\n".join(texts)
+    lowered = blob.lower()
+    try:
+        terms = load_denylist(cfg)
+    except (FileNotFoundError, OSError):
+        return True
+    for term in terms:
+        if term.lower() in lowered:
+            return True
+    for marker in sec.get("private_markers") or []:
+        if isinstance(marker, str) and marker and marker.lower() in lowered:
+            return True
+    patterns = list(DEFAULT_PRIVATE_PATTERNS)
+    for pattern in sec.get("private_patterns") or []:
+        if isinstance(pattern, str) and pattern and pattern not in patterns:
+            patterns.append(pattern)
+    scan = ISO_TIMESTAMP_RE.sub(" ", blob)
+    for pattern in patterns:
+        if re.search(pattern, scan, re.I):
+            return True
+    return False
+
+
+ALLOWED_CONTENT_SOURCES = frozenset({"code", "technical", "public_doc"})
+PERSONAL_SOURCE_MARKERS = frozenset({
+    "email", "messages", "message", "memory", "memory_derived", "person",
+    "contact", "contacts", "personal",
+})
+
+
+def content_source_label(body, headers) -> str:
+    h = header_map(headers)
+    value = h.get("x-megacook-content-source")
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower().replace("-", "_")
+    meta = body.get("metadata") if isinstance(body, dict) else None
+    if isinstance(meta, dict):
+        source = meta.get("content_source") or meta.get("source_label")
+        if isinstance(source, str) and source.strip():
+            return source.strip().lower().replace("-", "_")
+    return ""
+
+
+def personal_source_markers(body, headers) -> set[str]:
+    found = set()
+    h = header_map(headers)
+    raw = h.get("x-megacook-source-markers") or h.get("x-megacook-sources") or ""
+    if isinstance(raw, str) and raw.strip():
+        found.update(part.strip().lower().replace("-", "_") for part in raw.split(",") if part.strip())
+    meta = body.get("metadata") if isinstance(body, dict) else None
+    if isinstance(meta, dict):
+        for key in ("source_markers", "sources", "content_markers"):
+            value = meta.get(key)
+            if isinstance(value, str) and value.strip():
+                found.update(part.strip().lower().replace("-", "_") for part in value.split(",") if part.strip())
+            elif isinstance(value, list):
+                found.update(str(item).strip().lower().replace("-", "_") for item in value if str(item).strip())
+        if meta.get("memory") or meta.get("memory_derived"):
+            found.add("memory")
+    return found
+
+
+def no_personal_context_ok(body, headers, cfg, trust) -> bool:
+    if trust == "private" or tagged_private(body, headers) or content_private(body, cfg):
+        return False
+    label = content_source_label(body, headers)
+    if label not in ALLOWED_CONTENT_SOURCES:
+        return False
+    markers = personal_source_markers(body, headers)
+    if markers & PERSONAL_SOURCE_MARKERS:
+        return False
+    if markers - ALLOWED_CONTENT_SOURCES:
+        # Unknown markers fail closed.
+        return False
+    return True
+
+
+def classify_trust(body, headers, cfg) -> str:
+    if tagged_private(body, headers) or content_private(body, cfg):
+        return "private"
+    return "public"
+
+
+def agent_identity(body, headers) -> str:
+    h = header_map(headers)
+    value = h.get("x-megacook-agent")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    meta = body.get("metadata") if isinstance(body, dict) else None
+    if isinstance(meta, dict):
+        agent = meta.get("agent") or meta.get("agent_id")
+        if isinstance(agent, str) and agent.strip():
+            return agent.strip()
+    return "anonymous"
+
+
+def redact_text(text: str, terms: list[str]) -> str:
+    if not isinstance(text, str) or not terms:
+        return text
+    out = text
+    for term in terms:
+        if not term:
+            continue
+        # Case-insensitive replace without importing re for each term.
+        lower = out.lower()
+        needle = term.lower()
+        start = 0
+        pieces = []
+        while True:
+            i = lower.find(needle, start)
+            if i < 0:
+                pieces.append(out[start:])
+                break
+            pieces.append(out[start:i])
+            pieces.append("[REDACTED]")
+            start = i + len(term)
+            lower = out.lower()
+        out = "".join(pieces)
+    return out
+
+
+def redact_patterns(text: str, patterns) -> str:
+    if not isinstance(text, str):
+        return text
+    out = text
+    for pattern in patterns or []:
+        if isinstance(pattern, str) and pattern:
+            out = re.sub(pattern, "[REDACTED]", out, flags=re.I)
+    return out
+
+
+def redact_messages(messages, terms, patterns=None):
+    if (not terms and not patterns) or not isinstance(messages, list):
+        return messages
+    terms = terms or []
+
+    def clean(s):
+        return redact_patterns(redact_text(s, terms), patterns)
+
+    out = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            out.append(msg)
+            continue
+        item = dict(msg)
+        content = item.get("content")
+        if isinstance(content, str):
+            item["content"] = clean(content)
+        elif isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict):
+                    p = dict(part)
+                    if isinstance(p.get("text"), str):
+                        p["text"] = clean(p["text"])
+                    parts.append(p)
+                elif isinstance(part, str):
+                    parts.append(clean(part))
+                else:
+                    parts.append(part)
+            item["content"] = parts
+        calls = item.get("tool_calls")
+        if isinstance(calls, list):
+            new_calls = []
+            for call in calls:
+                if isinstance(call, dict):
+                    c = dict(call)
+                    fn = c.get("function")
+                    if isinstance(fn, dict):
+                        f = dict(fn)
+                        if isinstance(f.get("arguments"), str):
+                            f["arguments"] = clean(f["arguments"])
+                        c["function"] = f
+                    new_calls.append(c)
+                else:
+                    new_calls.append(call)
+            item["tool_calls"] = new_calls
+        fn = item.get("function_call")
+        if isinstance(fn, dict):
+            f = dict(fn)
+            if isinstance(f.get("arguments"), str):
+                f["arguments"] = clean(f["arguments"])
+            item["function_call"] = f
+        out.append(item)
+    return out
+
+
+def redact_tools(tools, terms, patterns=None):
+    """Redact denylist terms from client tool schemas (descriptions, defaults...)."""
+    if (not terms and not patterns) or not isinstance(tools, list):
+        return tools
+
+    def clean(s):
+        return redact_patterns(redact_text(s, terms), patterns)
+
+    def walk(value):
+        if isinstance(value, str):
+            return clean(value)
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        if isinstance(value, dict):
+            # Never rewrite tool/field names or type keywords: they are dispatch keys.
+            skip = {"name", "type", "format", "pattern"}
+            return {k: (v if k in skip else walk(v)) for k, v in value.items()}
+        return value
+
+    return walk(tools)
+
+
+def kill_switch_on(cfg) -> bool:
+    path = (cfg.get("security") or {}).get("kill_switch_path")
+    env_flag = os.environ.get("MEGACOOK_KILL_SWITCH", "").strip().lower()
+    if env_flag in PRIVATE_VALUES:
+        return True
+    return kill_switch_active(path)

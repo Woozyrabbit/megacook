@@ -33,6 +33,17 @@ def day_window(now: float, tz: str = "UTC", reset: str = "00:00") -> tuple[float
     return boundary(today), boundary(today + timedelta(days=1))
 
 
+def month_window(now: float, tz: str = "UTC") -> tuple[float, float]:
+    zone = ZoneInfo(tz)
+    current = datetime.fromtimestamp(now, zone)
+    start = datetime(current.year, current.month, 1, tzinfo=zone)
+    if current.month == 12:
+        end = datetime(current.year + 1, 1, 1, tzinfo=zone)
+    else:
+        end = datetime(current.year, current.month + 1, 1, tzinfo=zone)
+    return start.timestamp(), end.timestamp()
+
+
 def parse_retry_after(value, now: float) -> float:
     if value is None:
         return 0.0
@@ -152,12 +163,17 @@ class Store:
             specs.append((f"model:{model_key(provider, mid)}", m["rpm"], m["daily"], 1))
         if "neurons_daily" in p:
             specs.append((f"neurons:{provider}", None, p["neurons_daily"], neurons))
+        if "monthly" in p:
+            specs.append((f"monthly:{provider}", None, p["monthly"], 1))
         return specs
 
     def _bucket(self, db, provider, spec, now):
         key, rpm, daily, cost = spec
         p = self.cfg["providers"][provider]
-        start, end = day_window(now, p["reset_timezone"], p["reset_time"])
+        if key.startswith("monthly:"):
+            start, end = month_window(now, "UTC")
+        else:
+            start, end = day_window(now, p["reset_timezone"], p["reset_time"])
         row = db.execute("SELECT * FROM buckets WHERE key=?", (key,)).fetchone()
         cap = float(rpm or 0)
         if row is None:

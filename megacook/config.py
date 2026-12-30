@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import stat
 import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -17,6 +18,14 @@ OFFICIAL = {
     "groq": "https://api.groq.com/openai/v1",
     "cloudflare": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "cohere": "https://api.cohere.ai/compatibility/v1",
+    "zai": "https://api.z.ai/api/paas/v4",
+}
+
+# Exact free model ids. A paid or unlisted id is refused even if marked free = true.
+FREE_IDS = {
+    "cohere": frozenset({"command-a-03-2025", "command-r7b-12-2024", "north-mini-code-1.0"}),
+    "zai": frozenset({"glm-4.7-flash", "glm-4.6v-flash"}),
 }
 
 
@@ -101,6 +110,9 @@ def check_free(provider: str, model: dict) -> None:
     if provider in ("openrouter", "nous"):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:free", mid):
             raise ConfigError(f"{provider}/{mid}: refused; only model ids ending in :free are allowed")
+    allowed = FREE_IDS.get(provider)
+    if allowed is not None and mid not in allowed:
+        raise ConfigError(f"{provider}/{mid}: refused; not an allowlisted free model id")
 
 
 def _int(d, key, minimum=0, maximum=None):
@@ -115,6 +127,45 @@ def _num(d, key, minimum=0, strict=False):
         raise ConfigError(f"{key} must be a finite number")
     if v < minimum or (strict and v == minimum):
         raise ConfigError(f"invalid value for {key}")
+
+
+def dev_config_override() -> bool:
+    return os.environ.get("MEGACOOK_DEV_CONFIG", "").strip().lower() in {"1", "true", "yes"}
+
+
+def check_not_writable(path: Path, what: str) -> None:
+    if not path.exists():
+        raise ConfigError(f"{what} is missing")
+    st = path.stat()
+    if st.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+        raise ConfigError(f"{what} must not be writable")
+
+
+def check_config_permissions(path, kill_switch_path=None) -> Path:
+    p = Path(path).expanduser()
+    check_not_writable(p, f"config file {p}")
+    check_not_writable(p.parent, f"config directory {p.parent}")
+    if kill_switch_path:
+        switch_dir = Path(kill_switch_path).expanduser().parent
+        if not switch_dir.exists():
+            if not dev_config_override():
+                raise ConfigError(f"kill-switch directory {switch_dir} is missing")
+        else:
+            check_not_writable(switch_dir, f"kill-switch directory {switch_dir}")
+    if not dev_config_override():
+        for item, what in ((p, f"config file {p}"), (p.parent, f"config directory {p.parent}")):
+            if item.stat().st_uid != 0:
+                raise ConfigError(f"{what} must be owned by root")
+        if kill_switch_path:
+            switch_dir = Path(kill_switch_path).expanduser().parent
+            if switch_dir.exists() and switch_dir.stat().st_uid != 0:
+                raise ConfigError(f"kill-switch directory {switch_dir} must be owned by root")
+    return p
+
+
+def _string_list(value, key):
+    if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() or x != x.strip() for x in value):
+        raise ConfigError(f"{key} must be an array of non-empty strings")
 
 
 def validate(cfg: dict) -> dict:
@@ -228,10 +279,30 @@ def validate(cfg: dict) -> dict:
                 _int({"max_output_tokens": m.setdefault("max_output_tokens", 2048)}, "max_output_tokens", 1)
                 if "max_request_bytes" in m:
                     _int(m, "max_request_bytes", 1)
+            if "allowed_classes" in p:
+                _string_list(p["allowed_classes"], f"{name}.allowed_classes")
+            if name in ("cohere", "zai"):
+                p.setdefault("no_personal_context", True)
+            if "no_personal_context" in p and not isinstance(p["no_personal_context"], bool):
+                raise ConfigError(f"{name}.no_personal_context must be boolean")
+            if "max_concurrency" in p:
+                _int(p, "max_concurrency", 1, 8)
+            if "monthly" in p:
+                _int(p, "monthly", 0)
+            if name == "zai" and p.get("max_concurrency", 1) != 1:
+                raise ConfigError("zai: max_concurrency must be 1")
             active = [m for m in p.get("models", []) if m.get("enabled", True)]
             for k in ("rpm", "daily"):
                 p.setdefault(k, sum(m[k] for m in active))
                 _int(p, k)
+            if name == "cohere":
+                if "monthly" not in p:
+                    raise ConfigError("cohere: monthly limit is required")
+                if p.get("monthly", 0) > 500 or p.get("rpm", 0) > 10:
+                    raise ConfigError("cohere: monthly cap cannot exceed 500 and rpm cannot exceed 10")
+                for m in p.get("models", []):
+                    if m.get("rpm", 0) > 10:
+                        raise ConfigError("cohere: model rpm cannot exceed 10")
             if name == "cloudflare":
                 _int(p, "neurons_daily", 0, 10000)
                 for m in p.get("models", []):
@@ -305,6 +376,103 @@ def validate(cfg: dict) -> dict:
         alert = cfg["alert"]
         _command(alert.get("hook"), "alert.hook")
         _num(alert, "timeout_seconds", 0, True)
+
+        sec = cfg.setdefault("security", {})
+        if not isinstance(sec, dict):
+            raise ConfigError("security must be a table")
+        sec.setdefault("kill_switch_path", "/etc/megacook/kill-switch")
+        if not isinstance(sec["kill_switch_path"], str) or not sec["kill_switch_path"].strip():
+            raise ConfigError("security.kill_switch_path must be a non-empty path")
+        sec.setdefault("send_tool_policy", "enforce")
+        if sec["send_tool_policy"] not in ("off", "flag", "block", "enforce"):
+            raise ConfigError("security.send_tool_policy must be off, flag, block or enforce")
+        sec.setdefault("send_tool_patterns", [
+            "GMAIL_SEND_EMAIL", "GMAIL_REPLY*", "GMAIL_CREATE_DRAFT",
+            "gmail_send", "gmail_reply", "*send_email*", "*share*",
+            "send_email", "send_mail", "email_send", "smtp_send", "mail_send",
+            "send_message", "post_message", "send_sms", "publish_post",
+        ])
+        _string_list(sec["send_tool_patterns"], "security.send_tool_patterns")
+        sec.setdefault("send_tool_names", list(sec["send_tool_patterns"]))
+        _string_list(sec["send_tool_names"], "security.send_tool_names")
+        sec.setdefault("send_tool_strict", False)
+        if not isinstance(sec["send_tool_strict"], bool):
+            raise ConfigError("security.send_tool_strict must be boolean")
+        paths = sec.setdefault("send_recipient_paths", {
+            "*": ["to", "cc", "bcc", "reply_to", "replyTo", "recipient_email",
+                  "email", "recipient", "recipients", "to_email", "share_with"],
+        })
+        if not isinstance(paths, dict):
+            raise ConfigError("security.send_recipient_paths must be a table")
+        for key, value in paths.items():
+            if not isinstance(key, str) or not key:
+                raise ConfigError("security.send_recipient_paths keys must be tool patterns")
+            _string_list(value, f"security.send_recipient_paths.{key}")
+        sec.setdefault("private_providers", [])
+        _string_list(sec["private_providers"], "security.private_providers")
+        for name in sec["private_providers"]:
+            if name not in providers:
+                raise ConfigError(f"security.private_providers: unknown provider {name}")
+            if name in ("cohere", "zai"):
+                raise ConfigError(f"security.private_providers: {name} cannot receive private requests")
+        sec.setdefault("private_patterns", [
+            r"\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b",
+            r"\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b",
+            r"(?:\+?\d[\d\s().-]{8,}\d)",
+            r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+            r"\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b",
+        ])
+        if not isinstance(sec["private_patterns"], list) or any(not isinstance(x, str) or not x for x in sec["private_patterns"]):
+            raise ConfigError("security.private_patterns must be an array of non-empty regex strings")
+        sec.setdefault("redact_denylist", [])
+        if not isinstance(sec["redact_denylist"], list) or any(not isinstance(x, str) for x in sec["redact_denylist"]):
+            raise ConfigError("security.redact_denylist must be an array of strings")
+        sec.setdefault("redact_denylist_file", "")
+        if not isinstance(sec["redact_denylist_file"], str):
+            raise ConfigError("security.redact_denylist_file must be a string")
+        sec.setdefault("private_markers", [])
+        if not isinstance(sec["private_markers"], list) or any(not isinstance(x, str) for x in sec["private_markers"]):
+            raise ConfigError("security.private_markers must be an array of strings")
+
+        routing = cfg.setdefault("routing", {})
+        if not isinstance(routing, dict):
+            raise ConfigError("routing must be a table")
+        routing.setdefault("enabled", True)
+        if not isinstance(routing["enabled"], bool):
+            raise ConfigError("routing.enabled must be boolean")
+        routing.setdefault("long_context_chars", 12000)
+        _int(routing, "long_context_chars", 1)
+        prefer = routing.setdefault("prefer", {})
+        if not isinstance(prefer, dict):
+            raise ConfigError("routing.prefer must be a table")
+        for task, keys in prefer.items():
+            _string_list(keys, f"routing.prefer.{task}")
+
+        cache = cfg.setdefault("cache", {})
+        if not isinstance(cache, dict):
+            raise ConfigError("cache must be a table")
+        cache.setdefault("enabled", True)
+        if not isinstance(cache["enabled"], bool):
+            raise ConfigError("cache.enabled must be boolean")
+        cache.setdefault("ttl_seconds", 300)
+        _num(cache, "ttl_seconds", 0, True)
+        cache.setdefault("max_entries", 256)
+        _int(cache, "max_entries", 1)
+        cache.setdefault("max_bytes", 8 * 1024 * 1024)
+        _int(cache, "max_bytes", 1)
+
+        sg = cfg.setdefault("sendguard", {})
+        if not isinstance(sg, dict):
+            raise ConfigError("sendguard must be a table")
+        sg.setdefault("owner_email", "")
+        sg.setdefault("owner_email_env", "MEGACOOK_OWNER_EMAIL")
+        sg.setdefault("plus_addressing", "exact")
+        if sg["plus_addressing"] not in ("exact", "strip"):
+            raise ConfigError("sendguard.plus_addressing must be exact or strip")
+        if not isinstance(sg["owner_email"], str):
+            raise ConfigError("sendguard.owner_email must be a string")
+        if not isinstance(sg["owner_email_env"], str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", sg["owner_email_env"]):
+            raise ConfigError("sendguard.owner_email_env must name one environment variable")
     except ConfigError:
         raise
     except (KeyError, TypeError, AttributeError, ValueError) as e:
@@ -313,13 +481,20 @@ def validate(cfg: dict) -> dict:
 
 
 def config_path(path=None) -> Path:
-    return Path(path or os.environ.get("MEGACOOK_CONFIG") or "~/.config/megacook/config.toml").expanduser()
+    return Path(path or os.environ.get("MEGACOOK_CONFIG") or "/etc/megacook/config.toml").expanduser()
 
 
 def load(path=None) -> dict:
     p = config_path(path)
+    check_not_writable(p, f"config file {p}")
+    check_not_writable(p.parent, f"config directory {p.parent}")
     with p.open("rb") as f:
-        return validate(tomllib.load(f))
+        cfg = validate(tomllib.load(f))
+    check_config_permissions(p, cfg["security"]["kill_switch_path"])
+    denylist = cfg["security"].get("redact_denylist_file") or ""
+    if denylist and not Path(denylist).expanduser().is_file():
+        raise ConfigError(f"denylist file {denylist} is missing")
+    return cfg
 
 
 def state_dir(cfg) -> Path:

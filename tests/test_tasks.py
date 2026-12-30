@@ -63,7 +63,12 @@ def test_task_headers_and_report(local_server, upstream, router):
 
 
 def test_auto_failover_counts_as_retry(local_server, upstream, router):
-    first = router.resolve("auto")[0][0]
+    # Routing reorders candidates for the task class; fail the candidate the
+    # router will actually try first.
+    from megacook.routing import order_for_task
+    ordered = order_for_task(router.cfg, router.store, router.models(),
+                             router.resolve("auto"), "code")
+    first = ordered[0][0]
     upstream.responses[first] = [{"status": 500}]
     headers = {"X-Megacook-Task-Id": "task-retry-1", "X-Megacook-Task": "code"}
     status, _, _ = call(local_server, "/v1/chat/completions", request(), headers)

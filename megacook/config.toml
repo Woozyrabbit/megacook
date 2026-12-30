@@ -135,6 +135,141 @@ free = true
 rpm = 5
 daily = 20
 
+# Cohere trial adapter. Disabled until the owner independently confirms limits and terms.
+# Trial keys: 20 RPM published; megacook enforces a stricter 10 RPM and 500 calls per
+# UTC calendar month in the shared quota store. TPM and the provider reset instant
+# are unpublished. Trial terms forbid production/commercial use and using automation
+# to circumvent limits: one key only; do not rotate keys or retry past Retry-After.
+# Advisory second-opinion/review only. Never on the private-data allowlist.
+[providers.cohere]
+enabled = false
+base_url = "https://api.cohere.ai/compatibility/v1"
+api_key_env = "COHERE_API_KEY"
+rpm = 10
+daily = 500
+monthly = 500
+allowed_classes = ["code", "review", "second_opinion"]
+no_personal_context = true
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+# Ordered fallback on the OpenAI-compatible endpoint: command-a-03-2025 for
+# second opinions, then command-r7b-12-2024 as a light fallback.
+# north-mini-code-1.0 is optional, for evaluation, and not enabled by default.
+[[providers.cohere.models]]
+id = "command-a-03-2025"
+free = true
+rpm = 10
+daily = 500
+
+[[providers.cohere.models]]
+id = "command-r7b-12-2024"
+free = true
+rpm = 10
+daily = 500
+
+# Z.ai GLM Flash adapter. Disabled until the owner independently confirms limits.
+# Free model ids only: glm-4.7-flash and glm-4.6v-flash. Paid Flash/FlashX ids are refused.
+# Numeric RPM/RPD are unpublished; 5 RPM, 200/day and max_concurrency 1 are assumed.
+# Use a Standard API key, not a Coding Plan key. ToS bans decision-making activities.
+# Never on the private-data allowlist.
+[providers.zai]
+enabled = false
+base_url = "https://api.z.ai/api/paas/v4"
+api_key_env = "ZAI_API_KEY"
+rpm = 5
+daily = 200
+max_concurrency = 1
+allowed_classes = ["drafting", "summarising", "extraction"]
+no_personal_context = true
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+[[providers.zai.models]]
+id = "glm-4.7-flash"
+free = true
+rpm = 5
+daily = 200
+
+[[providers.zai.models]]
+id = "glm-4.6v-flash"
+free = true
+rpm = 5
+daily = 200
+
+[routing]
+enabled = true
+long_context_chars = 12000
+
+[routing.prefer]
+code = ["groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"]
+long_context = ["gemini/gemini-3.5-flash-lite", "nous/upstage/solar-mini-4-5:free"]
+reasoning = ["groq/openai/gpt-oss-120b", "openrouter/recursive/flint-v1.1:free"]
+chat = []
+drafting = ["zai/glm-4.7-flash"]
+summarising = ["zai/glm-4.7-flash"]
+extraction = ["zai/glm-4.7-flash", "zai/glm-4.6v-flash"]
+second_opinion = ["cohere/command-a-03-2025", "cohere/command-r7b-12-2024"]
+review = ["cohere/command-a-03-2025", "cohere/command-r7b-12-2024"]
+
+# Adapter commands in this file run via /bin/sh -c. The config file and its
+# directory must be owned by the operator and not group- or world-writable.
+# Keep this file out of agent-writable paths.
+[cache]
+enabled = true
+ttl_seconds = 300
+max_entries = 256
+max_bytes = 8388608
+
+[security]
+# Create this file to refuse all external model calls (and, when integrated, sends).
+# Place it where agents cannot remove it. Existence of the file activates the switch.
+kill_switch_path = "/etc/megacook/kill-switch"
+# off disables inspection. enforce (default) checks model-proposed send tools
+# against the owner allowlist and replaces a refused call with an assistant message.
+# flag and block are accepted aliases of enforce.
+send_tool_policy = "enforce"
+send_tool_strict = false
+send_tool_patterns = [
+  "GMAIL_SEND_EMAIL", "GMAIL_REPLY*", "GMAIL_CREATE_DRAFT",
+  "gmail_send", "gmail_reply", "*send_email*", "*share*",
+  "send_email", "send_mail", "email_send", "smtp_send", "mail_send",
+  "send_message", "post_message", "send_sms", "publish_post",
+]
+send_tool_names = [
+  "GMAIL_SEND_EMAIL", "GMAIL_REPLY*", "GMAIL_CREATE_DRAFT",
+  "gmail_send", "gmail_reply", "*send_email*", "*share*",
+  "send_email", "send_mail", "email_send", "smtp_send", "mail_send",
+  "send_message", "post_message", "send_sms", "publish_post",
+]
+
+# Private requests (header, metadata, denylist or private_markers) use only these
+# providers. Empty means private requests are refused. Never falls back outside the list.
+private_providers = []
+# Optional outbound redaction. Do not put real personal data in this repository.
+redact_denylist = []
+redact_denylist_file = ""
+private_markers = []
+# Generic patterns only. A match marks an untagged request private.
+private_patterns = [
+  '\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b',
+  '\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b',
+  '(?:\+?\d[\d\s().-]{8,}\d)',
+  '\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b',
+  '\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b',
+]
+
+[security.send_recipient_paths]
+"*" = ["to", "cc", "bcc", "reply_to", "replyTo", "recipient_email", "email", "recipient", "recipients", "to_email", "share_with"]
+
+# Standalone send guard settings for a sending process. The router does not send mail.
+[sendguard]
+# Placeholder only. Set the real owner address in the environment, never commit it.
+owner_email = ""
+owner_email_env = "MEGACOOK_OWNER_EMAIL"
+# exact: owner+tag@domain is refused. strip: +tag is removed before comparison.
+plus_addressing = "exact"
+
 [autoscaler]
 interval_seconds = 60
 dry_run = true

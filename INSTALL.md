@@ -37,22 +37,38 @@ CLOUDFLARE_API_TOKEN=
 CLOUDFLARE_ACCOUNT_ID=
 GEMINI_API_KEY=
 MEGACOOK_HEARTBEAT_SECRET=
+COHERE_API_KEY=
+ZAI_API_KEY=
 ```
 
 Never commit or upload this file. Keys are read only from environment variables supplied by systemd.
 
-## 3. Install
+## 3. Owner activation (sudo)
+
+The router refuses to start if the service user can write the config file, its directory,
+or the kill-switch directory. After `install.sh`, the owner activates the root-owned files:
+
+```bash
+sudo install -d -o root -g root -m 755 /etc/megacook
+sudo install -o root -g root -m 644 megacook/config.toml /etc/megacook/config.toml
+# Create /etc/megacook/kill-switch only when you intend to stop external calls.
+sudoedit /etc/megacook/config.toml
+```
+
+Override paths with `--config` or `MEGACOOK_CONFIG` only for tests and development.
+
+## 4. Install
 
 From the extracted source directory, as your normal user:
 
 ```bash
 bash install.sh
-~/.local/bin/megacook check-config
+~/.local/bin/megacook --config /etc/megacook/config.toml check-config
 ```
 
-This installs a venv in `~/.local/share/megacook/venv`, creates `~/.config/megacook/config.toml` without overwriting an existing config, enables linger, and enables and starts the user services plus the backup timer. If linger requires privileges, run the command printed by the installer. The autoscaler starts in **dry-run** and does nothing to Hermes until its adapter is configured. Heartbeat stays disabled until you configure it.
+This installs a venv in `~/.local/share/megacook/venv`, enables linger, and enables and starts the user services plus the backup timer. The services read `/etc/megacook/config.toml` after the owner activation step. If linger requires privileges, run the command printed by the installer. The autoscaler starts in **dry-run** and does nothing to Hermes until its adapter is configured. Heartbeat stays disabled until you configure it.
 
-## 4. Point Hermes at megacook
+## 5. Point Hermes at megacook
 
 Record Hermes' current model endpoint, model and worker cap first so you can restore them.
 In Hermes, choose its custom/OpenAI-compatible provider setting:
@@ -67,7 +83,7 @@ Groq has token-per-minute limits. megacook skips Groq and Cloudflare for request
 
 ## 5. TODO: fill in the Hermes adapter
 
-The exact Hermes kanban API/CLI was not known when this was built. Verify the following for your Hermes version, then edit `~/.config/megacook/config.toml`:
+The exact Hermes kanban API/CLI was not known when this was built. Verify the following for your Hermes version, then edit `/etc/megacook/config.toml`:
 
 ```toml
 [autoscaler.adapter]
