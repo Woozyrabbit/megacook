@@ -154,6 +154,15 @@ def main(argv=None):
                         help="self-build service: build megacook from a plain request (run | serve | submit | status)")
     sb.add_argument("selfbuild_args", nargs=argparse.REMAINDER,
                     help="arguments for `megacook selfbuild` (try: megacook selfbuild --help)")
+    vibe = sub.add_parser("vibe", help="vibe-coding plan stage: intake, spec.md, task DAG")
+    vsub = vibe.add_subparsers(dest="vibe_command", required=True)
+    vplan = vsub.add_parser("plan", help="turn a plain request into intake, spec.md and a task DAG")
+    vplan.add_argument("request", help="the plain-language request")
+    vplan.add_argument("--out", help="run directory (default: state dir /vibe/<run-id>)")
+    vplan.add_argument("--run-id", help="run id (default: derived from time and request)")
+    vcheck = vsub.add_parser("check", help="verify spec.md acceptance checks map to tests and "
+                                            "the DAG waves have no file conflicts")
+    vcheck.add_argument("dir", help="vibe run directory to check")
     # Accept --config before or after the subcommand.
     args_in = list(sys.argv[1:] if argv is None else argv)
     for i, value in enumerate(list(args_in)):
@@ -198,6 +207,10 @@ def main(argv=None):
                 return selfbuild_main(args.selfbuild_args)
             except SystemExit as e:  # argparse --help / usage errors
                 return e.code if isinstance(e.code, int) else 2
+        if args.command == "vibe":
+            # `vibe check` is pure file inspection; `vibe plan` loads config itself.
+            from .vibe.cli import vibe_command
+            return vibe_command(args)
         cfg = load(args.config)
         if args.command == "check-config":
             if cfg.get("heartbeat", {}).get("takeover_command"):
