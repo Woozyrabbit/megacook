@@ -17,6 +17,12 @@ candidate artifacts, and returns a usage record:
 task_id -> {"free_tokens": n, "paid_tokens": m, ...}); it overrides runner
 usage and rejects negative numbers or unknown task ids.
 
+``--keep`` leaves the per-task workdirs (one ``megacook-bench-*`` root under the
+system temp dir) on disk and prints each path to stderr; by default the whole
+tree is removed on exit. Per-task ``wall_ms`` covers both the runner and the
+grading checks. Non-offline runners do not receive the demo golden
+``reference`` path.
+
 Exit codes: 0 pass rate >= --min-pass-rate (default 1.0), 1 below threshold,
 2 harness/config/usage error. Usage: ``python3 benchmarks/run_bench.py --help``.
 """
@@ -29,6 +35,7 @@ import importlib.util
 import json
 import platform
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -370,15 +377,18 @@ def run_benchmark(
     started_at = utc_now()
     results = []
     loop_start = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="megacook-bench-") as tmp:
+    tmp = tempfile.mkdtemp(prefix="megacook-bench-")
+    try:
         for task in tasks:
             workdir = Path(tmp) / task["id"]
             workdir.mkdir(parents=True, exist_ok=True)
             error = None
             runner_usage = None
-            start = time.perf_counter()
+            task_start = time.perf_counter()
             try:
-                public_task = {k: v for k, v in task.items() if k != "checks"}
+                public_task = {k: v for k, v in task.items() if k not in ("checks", "reference")}
+                if runner_label == "offline" and "reference" in task:
+                    public_task["reference"] = task["reference"]
                 returned = runner_fn(public_task, str(workdir))
                 if returned is not None:
                     if not isinstance(returned, dict):
@@ -387,8 +397,8 @@ def run_benchmark(
                         runner_usage = normalize_usage(returned, f"runner task {task['id']}")
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
-            wall_ms = (time.perf_counter() - start) * 1000.0
             checks = run_checks(task, workdir) if error is None else []
+            wall_ms = (time.perf_counter() - task_start) * 1000.0
             passed = error is None and bool(checks) and all(c["ok"] for c in checks)
 
             usage = {
@@ -421,6 +431,9 @@ def run_benchmark(
             results.append(record)
             if keep:
                 print(f"kept workdir: {workdir}", file=sys.stderr)
+    finally:
+        if not keep:
+            shutil.rmtree(tmp, ignore_errors=True)
     total_wall_ms = (time.perf_counter() - loop_start) * 1000.0
 
     passed_count = sum(1 for r in results if r["passed"])

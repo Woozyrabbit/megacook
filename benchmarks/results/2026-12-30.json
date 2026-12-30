@@ -3,10 +3,10 @@
   "suite": "megacook-fixed",
   "suite_version": "1.0.0",
   "suite_sha256": "ff36446749a69bcbedb994939cc33c43116d3cdcd4a1722c7037cc83751bd072",
-  "started_at": "2026-12-30T08:18:49Z",
-  "finished_at": "2026-12-30T08:18:49Z",
-  "host": "zenith-mint",
-  "python": "3.14.7",
+  "started_at": "2026-12-30T08:42:50Z",
+  "finished_at": "2026-12-30T08:42:50Z",
+  "host": "bigzenith-GAMING-X",
+  "python": "3.14.9",
   "platform": "Linux-7.0.0-56-generic-x86_64-with-glibc2.39",
   "runner": "offline",
   "tasks": [
@@ -15,7 +15,7 @@
       "kind": "demo",
       "title": "Demo 1: habit tracker",
       "passed": true,
-      "wall_ms": 0.165,
+      "wall_ms": 0.966,
       "checks": [
         {
           "id": "a01-habit-tracker-html_page",
@@ -45,7 +45,7 @@
       "kind": "demo",
       "title": "Demo 2: expense splitter",
       "passed": true,
-      "wall_ms": 0.123,
+      "wall_ms": 0.99,
       "checks": [
         {
           "id": "a02-expense-splitter-html_page",
@@ -75,7 +75,7 @@
       "kind": "demo",
       "title": "Demo 3: markdown notes",
       "passed": true,
-      "wall_ms": 0.116,
+      "wall_ms": 0.699,
       "checks": [
         {
           "id": "a03-markdown-notes-html_page",
@@ -105,7 +105,7 @@
       "kind": "standard",
       "title": "Standard 1: string slugs",
       "passed": true,
-      "wall_ms": 0.204,
+      "wall_ms": 0.219,
       "checks": [
         {
           "id": "s01-slugify-titles-json_equals",
@@ -125,7 +125,7 @@
       "kind": "standard",
       "title": "Standard 2: JSON aggregation",
       "passed": true,
-      "wall_ms": 0.091,
+      "wall_ms": 0.097,
       "checks": [
         {
           "id": "s02-json-aggregate-json_equals",
@@ -145,7 +145,7 @@
       "kind": "standard",
       "title": "Standard 3: CSV group summary",
       "passed": true,
-      "wall_ms": 0.113,
+      "wall_ms": 0.128,
       "checks": [
         {
           "id": "s03-csv-summary-json_equals",
@@ -165,7 +165,7 @@
       "kind": "standard",
       "title": "Standard 4: file transform + manifest",
       "passed": true,
-      "wall_ms": 0.309,
+      "wall_ms": 0.274,
       "checks": [
         {
           "id": "s04-file-transform-json_equals",
@@ -200,7 +200,7 @@
       "kind": "standard",
       "title": "Standard 5: log filter + sort",
       "passed": true,
-      "wall_ms": 0.084,
+      "wall_ms": 0.079,
       "checks": [
         {
           "id": "s05-log-filter-text_equals",
@@ -223,7 +223,7 @@
     "pass_rate": 1.0,
     "min_pass_rate": 1.0,
     "ok": true,
-    "wall_ms": 5.564,
+    "wall_ms": 4.137,
     "free_tokens": 0,
     "paid_tokens": 0,
     "total_tokens": 0

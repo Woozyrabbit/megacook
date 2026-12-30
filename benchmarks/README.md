@@ -67,7 +67,9 @@ python3 benchmarks/run_bench.py --min-pass-rate 0.75
 
 Exit codes: `0` pass rate at or above `--min-pass-rate`, `1` below it, `2`
 harness/config/usage error. `--json` prints the full JSON result instead of the
-table; `--keep` keeps the per-task workdirs (path printed to stderr).
+table; `--keep` leaves the per-task workdirs on disk under one `megacook-bench-*`
+temp root and prints each path to stderr (without `--keep` the tree is removed on
+exit).
 
 Default `--min-pass-rate 1.0` means a single failed assertion fails the run
 (non-zero exit), which is what the integrity controls rely on.
@@ -87,9 +89,8 @@ from pathlib import Path
 def run(task, workdir):
     """Produce the task artifacts in workdir; return a usage record or None."""
     # task has: id, kind ('demo'|'standard'), title, prompt.
-    # standard tasks also have `input`; demo tasks also carry `reference`
-    # (the eval/ golden path used by the offline engine) -- a model runner
-    # must use only `prompt` and must not copy `reference`.
+    # standard tasks also have `input`. The demo golden `reference` path is
+    # withheld from custom runners (only the built-in offline engine gets it).
     # 1. call your megacook pipeline / router with task["prompt"] (+ input)
     # 2. write index.html (demo) or output.json/output.txt/files (standard)
     #    into Path(workdir)
@@ -139,7 +140,8 @@ record stay at 0 tokens with `"source": "dry-run"` / `"none"`.
 
 - top level: `suite`, `suite_version`, `suite_sha256`, `started_at`,
   `finished_at`, `host`, `python`, `platform`, `runner`, `tasks`, `summary`;
-- each task row: `id`, `kind`, `title`, `passed`, `wall_ms`, `checks`
+- each task row: `id`, `kind`, `title`, `passed`, `wall_ms` (runner plus
+grading of that task), `checks`
   (`id`, `ok`, `detail`), `usage` (`free_tokens`, `paid_tokens`,
   `total_tokens`, `source`, optional `model`/`provider`);
 - `summary`: `tasks`, `passed`, `failed`, `pass_rate`, `min_pass_rate`, `ok`,
@@ -154,4 +156,5 @@ bumping `version` in `tasks.json` and re-publishing `RESULTS.md` and
 `results/`. The suite digest in each result row pins which definition produced
 the numbers. Tests for the harness live in `tests/test_benchmark.py`
 (positive control, failing-assertion negative control, demo missing-hooks
-control, usage injection and malformed-usage refusal, no-network proof).
+control, usage injection and malformed-usage refusal, no-network proof,
+`--keep` retention vs default cleanup, and reference-path withholding).
