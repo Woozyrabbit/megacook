@@ -8,7 +8,7 @@ import logging
 import sys
 
 from . import __version__
-from .config import ConfigError, load, state_dir
+from .config import ConfigError, config_path, load, state_dir
 from .store import QuotaStateError
 
 
@@ -33,10 +33,20 @@ def live_or_local(cfg, router):
     return data
 
 
+def _service_health(cfg, store):
+    from .health import local_health
+    report = local_health(cfg, store)
+    return {
+        "router": report["router"]["status"],
+        "autoscaler": report["autoscaler"]["status"],
+        "quota": report["quota"]["status"],
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler")
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("--config", help="configuration file (default: ~/.config/megacook/config.toml)")
+    parser.add_argument("--config", help="configuration file (default: /etc/megacook/config.toml)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("router", help="run the local OpenAI-compatible router")
     auto = sub.add_parser("autoscaler", help="run the worker autoscaler")
@@ -44,7 +54,32 @@ def main(argv=None):
     rank = sub.add_parser("rank", help="show measured model rankings")
     rank.add_argument("--json", action="store_true")
     sub.add_parser("stats", help="show ranking, quotas and last autoscaler decision")
+    use = sub.add_parser("usage", help="show token usage per model")
+    use.add_argument("--json", action="store_true")
     sub.add_parser("check-config", help="validate configuration without calling providers")
+    sub.add_parser("health", help="check local router, autoscaler and quota health")
+    hb = sub.add_parser("heartbeat", help="publish and check the peer heartbeat")
+    hb.add_argument("--once", action="store_true", help="run one cycle")
+    sub.add_parser("backup", help="write a rotated backup of the quota database and config")
+    restore = sub.add_parser("restore", help="restore the quota database and config from a backup")
+    restore.add_argument("--from", dest="restore_from", help="backup snapshot directory")
+    restore.add_argument("--latest", action="store_true", help="restore the newest snapshot")
+    restore.add_argument("--i-am-owner", action="store_true",
+                         help="required: confirm the owner is restoring interactively")
+    sub.add_parser("verify", help="restore the latest backup to a temp directory and check it")
+    crash = sub.add_parser("record-crash", help="append the last unit crash reason to the persistent log")
+    crash.add_argument("--unit", required=True)
+    alert = sub.add_parser("alert", help="raise or clear a deduplicated local alert")
+    alert.add_argument("--unit", required=True)
+    alert.add_argument("--reason", default="failed")
+    alert.add_argument("--clear", action="store_true")
+    enable = sub.add_parser("enable-provider", help="clear a hard-disable after the owner has checked the account")
+    enable.add_argument("provider")
+    sg = sub.add_parser("secgate", help="run the gpt-oss security gate over a checkpoint artifact")
+    sg.add_argument("--kind", default="checkpoint",
+                    help="merge | code | config | secrets | install | command | checkpoint")
+    sg.add_argument("--text", help="artifact text")
+    sg.add_argument("--file", action="append", default=[], help="artifact file (repeatable)")
     # Accept --config before or after the subcommand.
     args_in = list(sys.argv[1:] if argv is None else argv)
     for i, value in enumerate(list(args_in)):
@@ -60,26 +95,87 @@ def main(argv=None):
     args = parser.parse_args(args_in)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
+        if args.command == "secgate":
+            # Advisory gate: needs no router config, only the free gpt-oss route.
+            from pathlib import Path
+            from .secgate import run_cli
+            chunks = []
+            if args.text:
+                chunks.append(args.text)
+            for path in args.file:
+                try:
+                    chunks.append(f"### FILE {path}\n" + Path(path).read_text(encoding="utf-8", errors="replace"))
+                except OSError as e:
+                    print(f"megacook: cannot read {path}: {e}", file=sys.stderr)
+                    return 30
+            if not chunks:
+                chunks.append(sys.stdin.read())
+            return run_cli(args.kind, "\n".join(chunks))
         cfg = load(args.config)
         if args.command == "check-config":
+            if cfg.get("heartbeat", {}).get("takeover_command"):
+                from .heartbeat import SPLIT_BRAIN_WARNING
+                print(SPLIT_BRAIN_WARNING)
             print("configuration OK")
             return 0
+        if args.command == "record-crash":
+            from .crashlog import record_crash
+            path = record_crash(cfg, args.unit)
+            print(path)
+            return 0
+        if args.command == "alert":
+            from .alert import clear_alert, raise_alert
+            key = f"unit-failed:{args.unit}"
+            if args.clear:
+                clear_alert(cfg, key)
+                return 0
+            raise_alert(cfg, key, f"{args.unit} entered the failed state ({args.reason})")
+            return 0
+        if args.command == "backup":
+            from .backup import backup
+            snap = backup(cfg, config_path(args.config))
+            print(snap)
+            return 0
+        if args.command == "restore":
+            from .backup import BackupError, assert_owner_restore, list_backups, restore
+            assert_owner_restore(cfg, args.i_am_owner, require_tty=True)
+            snap = args.restore_from
+            if args.latest or not snap:
+                snaps = list_backups(cfg)
+                if not snaps:
+                    raise BackupError("no backups available to restore")
+                snap = snaps[-1]
+            restore(cfg, snap, config_path(args.config))
+            print(f"restored {snap}")
+            return 0
+        if args.command == "verify":
+            from .backup import verify
+            report = verify(cfg)
+            print(json.dumps(report, indent=2))
+            return 0 if report.get("ok") else 1
         from .router import Router
         from .store import Store
         store = Store(cfg)
         router = Router(cfg, store)
+        router.config_path = str(config_path(args.config))
         if args.command == "router":
+            from .health import check_router
             from .server import serve
+            from .watchdog import start_watchdog
+            start_watchdog(lambda: check_router(cfg)["ok"],
+                           interval=cfg["health"]["watchdog_interval_seconds"])
             serve(router)
         elif args.command == "autoscaler":
             from .autoscaler import Autoscaler, AdapterNotConfigured
+            from .health import check_autoscaler
+            from .watchdog import start_watchdog
             lock = open(state_dir(cfg) / "autoscaler.lock", "w")
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print("another megacook autoscaler is running", file=sys.stderr)
                 return 2
-            scaler = Autoscaler(cfg, store)
+            scaler = Autoscaler(cfg, store, ramp_on_start=not args.once)
             if args.once:
                 try:
                     print(json.dumps(scaler.tick(), indent=2))
@@ -87,7 +183,35 @@ def main(argv=None):
                     print(str(e), file=sys.stderr)
                     return 2
             else:
+                start_watchdog(lambda: check_autoscaler(cfg, store)["ok"],
+                               interval=cfg["health"]["watchdog_interval_seconds"])
                 scaler.run()
+        elif args.command == "heartbeat":
+            from .heartbeat import Heartbeat, HeartbeatError
+            from .watchdog import start_watchdog
+            try:
+                node = Heartbeat(cfg, health=lambda: _service_health(cfg, store))
+            except HeartbeatError as e:
+                print(f"megacook: {e}", file=sys.stderr)
+                return 2
+            if args.once:
+                print(json.dumps(node.tick(), indent=2))
+            else:
+                stale = max(30.0, cfg["heartbeat"]["interval_seconds"] * 3)
+                start_watchdog(
+                    lambda: node.last_tick is not None and (node.clock() - node.last_tick) <= stale,
+                    interval=cfg["health"]["watchdog_interval_seconds"])
+                node.run()
+        elif args.command == "health":
+            from .health import local_health
+            report = local_health(cfg, store)
+            print(json.dumps(report, indent=2))
+            return 0 if report["ok"] else 1
+        elif args.command == "enable-provider":
+            if args.provider not in cfg["providers"]:
+                raise ConfigError(f"unknown provider {args.provider}")
+            store.set_state(f"hard_disabled:{args.provider}", "")
+            print(f"{args.provider} hard-disable cleared")
         elif args.command == "stats":
             print(json.dumps(live_or_local(cfg, router), indent=2))
         elif args.command == "rank":
@@ -103,6 +227,45 @@ def main(argv=None):
                     print(f"{r['model']:55} {fmt(r['score']):>6} {fmt(r['success_rate']):>7} "
                           f"{fmt(r['p50_latency_seconds']):>7} {fmt(r['p95_latency_seconds']):>7} "
                           f"{r['requests']:4d}  {('?' if r['available'] is None else str(r['available'])):9s}  {err}")
+        elif args.command == "usage":
+            live = live_or_local(cfg, router)
+            data = live.get("usage") or {}
+            tasks = live.get("tasks") or {}
+            if args.json:
+                print(json.dumps({"usage": data, "tasks": tasks}, indent=2))
+            else:
+                empty = {**{k: 0 for k in ("requests", "successful", "total_tokens", "prompt_tokens",
+                                           "completion_tokens", "reasoning_tokens", "cached_tokens")},
+                         "tokens_per_success": None}
+
+                def line(name, row):
+                    r = {**empty, **(row or {})}
+                    tps = "-" if r["tokens_per_success"] is None else f"{float(r['tokens_per_success']):.1f}"
+                    print(f"{name:55} {r['requests']:7d} {r['successful']:7d} {r['total_tokens']:11d} "
+                          f"{tps:>8} {r['prompt_tokens']:10d} {r['completion_tokens']:8d} "
+                          f"{r['reasoning_tokens']:8d} {r['cached_tokens']:8d}")
+
+                print(f"{'MODEL':55} {'REQUESTS':>7} {'OK':>7} {'TOKENS':>11} {'TOK/OK':>8} "
+                      f"{'PROMPT':>10} {'COMPLETION':>8} {'REASON':>8} {'CACHED':>8}")
+                line("TOTAL", data)
+                for name, row in sorted((data.get("by_model") or {}).items()):
+                    line(name, row)
+                if tasks:
+                    print()
+                    print(f"{'TASKS':55} {'TASKS':>7} {'OK':>7} {'REQS':>7} {'REQ/OK':>8} "
+                          f"{'RETRY/OK':>8} {'TOKENS':>11}")
+
+                    def trow(name, row):
+                        def f(v):
+                            return "-" if v is None else f"{v:.2f}"
+                        print(f"{name:55} {row.get('tasks', 0):7d} {row.get('successful', 0):7d} "
+                              f"{row.get('requests', 0):7d} {f(row.get('requests_per_successful_task')):>8} "
+                              f"{f(row.get('retries_per_successful_task')):>8} "
+                              f"{row.get('total_tokens', 0):11d}")
+
+                    trow("ALL", tasks)
+                    for name, row in sorted((tasks.get("by_role") or {}).items()):
+                        trow(name, row)
         return 0
     except (ConfigError, OSError, ValueError) as e:
         print(f"megacook: {e}", file=sys.stderr)
@@ -113,3 +276,9 @@ def main(argv=None):
         print(f"megacook: quota database error ({type(e).__name__}: {e}); refusing to start",
               file=sys.stderr)
         return 2
+    except Exception as e:
+        from .backup import BackupError
+        if isinstance(e, BackupError):
+            print(f"megacook: {e}", file=sys.stderr)
+            return 2
+        raise

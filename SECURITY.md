@@ -1,5 +1,89 @@
 # Security policy
 
+## What megacook enforces
+
+These controls are implemented in this repository. Anything not listed here is **not**
+enforced by the router.
+
+- **Loopback only.** The HTTP server binds `127.0.0.1` and rejects unexpected Host and
+  Origin headers.
+- **Free-only models.** Every model must be listed with `free = true`. OpenRouter and Nous
+  IDs must end in `:free`. Request fields that could select another provider or model are
+  refused.
+- **Untrusted content wrapping.** Tool-role message content is wrapped as delimited data
+  before it is forwarded. Delimiter sequences in that content are stripped so the wrapper
+  cannot be closed from inside. Call `megacook.untrusted.wrap_untrusted` for any other
+  fetched, tool or web content that is injected into a prompt.
+- **Send-type tool enforcement.** On every upstream response, including streams, the
+  router parses model `tool_calls`. Streamed tool-call deltas are buffered until the call
+  is complete and are not released before that check. A call whose name matches
+  `security.send_tool_patterns` is checked with the sendguard address normaliser against
+  the single owner address from `MEGACOOK_OWNER_EMAIL` or `sendguard.owner_email`.
+  Recipient fields are read from `security.send_recipient_paths`. If any recipient is not
+  the owner, arguments cannot be parsed, or no recognisable recipient field is present,
+  the router fails closed: it replaces that tool call with an assistant refusal and writes
+  one deduplicated log alert. The kill switch blocks these send-type tool calls as part of
+  refusing external model calls. `security.send_tool_strict` (default off) also refuses a
+  request whose tool definitions include a send tool.
+- **No-personal-context gate.** Cohere and Z.ai have `no_personal_context = true`. Those providers receive a request only when the caller labels the content source as `code`, `technical` or `public_doc`, sets no email/messages/memory/person/contact marker, the request passes the denylist, and it is not private-tagged. Missing or unknown labels fail closed. There is no fallback onto these providers. The gate relies on honest caller labels.
+- **Private request routing.** A request tagged private (`X-Megacook-Trust: private`,
+  `X-Megacook-Private`, metadata, or a content match against the redaction denylist or
+  `private_markers`) is sent only to `security.private_providers`. If that list is empty
+  or none of those providers can serve the request, the router refuses. It does not fall
+  back to a provider outside the list.
+- **Private-pattern denylist.** The default `security.private_patterns` list matches UK
+  National Insurance number shapes, UK postcodes, phone numbers, email addresses, and
+  generic health and benefits terms. It contains no personal data. A hit on an untagged
+  request marks that request private: it goes only to `security.private_providers`, or it
+  is refused. Integrations must tag memory-derived context as private.
+- **Optional redaction.** Denylist terms and private patterns are replaced with
+  `[REDACTED]` in outbound prompts. Do not put real personal data in the repository.
+- **Kill switch.** Default path `/etc/megacook/kill-switch`. If that file exists, or
+  `MEGACOOK_KILL_SWITCH` is set, the router refuses every external model call.
+  `megacook.sendguard` uses the same `privacy.kill_switch_on` check, including the
+  environment flag and the default `/etc/megacook/kill-switch` path.
+- **Config permissions.** Default config path `/etc/megacook/config.toml`. The loader
+  refuses to start unless the config file, its directory, and the kill-switch directory
+  are owned by root and have no write bits set. A missing kill-switch directory also
+  refuses to start. `MEGACOOK_DEV_CONFIG=1` is the explicit development override for
+  those ownership and missing-directory checks. Adapter `command` values run via
+  `/bin/sh -c`.
+
+## What megacook does not enforce
+
+- **The router does not send mail.** It only inspects send-type tool calls that a model
+  proposes through this chat-completions endpoint. Fixed-target deliveries such as cron
+  jobs and notification daemons, and browser form submits, are outside this check. A
+  client that ignores the rewritten response can still attempt a send; the sending
+  process must also call `megacook.sendguard`.
+- **`megacook.sendguard` is a library.** A sending process must call `vet()` (or
+  `SendGuard.vet`) inside its single send function and then send the returned
+  `VettedMessage` directly. Enforcement exists only where that integration is done.
+  The guard normalises addresses (case, whitespace, display names, IDNA, and the
+  explicit plus-addressing policy), checks To/CC/BCC/Reply-To against a one-address
+  owner allowlist, and persists a caller-supplied idempotency key. The key must be
+  derived from the task id. Do not generate a fresh UUID for each attempt. sendguard is
+  **at-most-once**: a reserved key is not released after a crash. The caller must send
+  the `VettedMessage` verbatim and must not add headers. If MIME is built, CR/LF in the
+  subject or any header value is rejected.
+- **Cache identity is asserted, not authenticated.** Cache and coalescing keys include
+  the caller-supplied agent identity and trust level. That is not per-agent isolation.
+- **Task labels are trusted.** Decision-class blocks rely on honest `X-Megacook-Task` or
+  metadata labels. A client that mislabels a request can avoid a class restriction.
+- **One node per provider key.** Only one node should hold any given provider key.
+  Quota is local to that node's SQLite ledger.
+- **Config ownership.** The loader checks owner uid and mode bits. A config that is not
+  root-owned, or that has any write bit set, is refused. Root-owned `/etc/megacook` is
+  the intended layout.
+- **Provider data handling.** Free providers receive prompt text that is not classified
+  private. Read each provider's terms before sending anything sensitive.
+
+## Operator rule: personal data
+
+Operator personal data (health, benefits, identity details) must never be placed in this
+repository or sent in prompts to outside model providers. Keep such data off disk in
+this project, out of issues and pull requests, and out of requests to free tiers.
+
 ## Reporting a vulnerability
 
 Report security problems privately. Do **not** open a public issue, pull request, discussion

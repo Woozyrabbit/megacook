@@ -3,35 +3,130 @@ from __future__ import annotations
 import copy
 import os
 import re
+import stat
 import tomllib
+import urllib.parse
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 DEFAULT_TEMPLATE = Path(__file__).with_name("config.toml")
 
-# Only the documented official endpoints may receive provider credentials.
+# Built-in providers: only these documented official endpoints may receive provider credentials.
 OFFICIAL = {
     "openrouter": "https://openrouter.ai/api/v1",
-    "nous": "https://inference-api.nousresearch.com/v1",
     "groq": "https://api.groq.com/openai/v1",
     "cloudflare": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "cohere": "https://api.cohere.ai/compatibility/v1",
+    "zai": "https://api.z.ai/api/paas/v4",
 }
+
+# Exact free model ids. A paid or unlisted id is refused even if marked free = true.
+FREE_IDS = {
+    "cohere": frozenset({"command-a-03-2025", "command-r7b-12-2024", "north-mini-code-1.0"}),
+    "zai": frozenset({"glm-4.7-flash", "glm-4.6v-flash"}),
+}
+
+EXTRA_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
+
+# Hard paid deny: a provider refused even when a ":free"-named model is declared.
+# "upstage/solar-mini-4-5:free" billed Nous's paid balance on 29 Dec, so a
+# ":free" name is not proof. [extra_providers] cannot declare these either.
+PAID_PROVIDERS = frozenset({"nous"})
+
+
+def provider_allowed(name: str, extra=()) -> bool:
+    """The hard free allowlist: a built-in or configured extra endpoint that is not paid."""
+    return name not in PAID_PROVIDERS and (name in OFFICIAL or name in extra)
 
 
 class ConfigError(ValueError):
     pass
 
 
-def check_free(provider: str, model: dict) -> None:
+NODE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+
+OPTIONAL_DEFAULTS = {
+    "heartbeat": {
+        "enabled": False,
+        "node_id": "sentinel",
+        "peer_id": "bigz",
+        "transport": "file",
+        "shared_dir": "~/.local/state/megacook/heartbeat",
+        "bind": "127.0.0.1",
+        "port": 8788,
+        "peer_url": "http://bigz.local:8788",
+        "interval_seconds": 15,
+        "miss_threshold": 3,
+        "down_threshold": 6,
+        "max_skew_seconds": 60,
+        "secret_env": "MEGACOOK_HEARTBEAT_SECRET",
+        "on_peer_down": "",
+        "takeover_command": "",
+        "takeover_priority": "secondary",
+        "hook_timeout_seconds": 15,
+    },
+    "backup": {
+        "dir": "~/.local/state/megacook/backups",
+        "keep": 14,
+    },
+    "health": {
+        "router_timeout_seconds": 2,
+        "autoscaler_stale_seconds": 180,
+        "watchdog_interval_seconds": 10,
+    },
+    "alert": {
+        "hook": "",
+        "timeout_seconds": 15,
+    },
+}
+
+
+def apply_defaults(cfg: dict) -> dict:
+    for section, defaults in OPTIONAL_DEFAULTS.items():
+        current = cfg.get(section)
+        if current is None:
+            cfg[section] = copy.deepcopy(defaults)
+        elif isinstance(current, dict):
+            for key, value in defaults.items():
+                current.setdefault(key, copy.deepcopy(value))
+        else:
+            raise ConfigError(f"{section} must be a table")
+    return cfg
+
+
+def _command(value, key):
+    if value in ("", None):
+        return
+    if isinstance(value, str):
+        return
+    if isinstance(value, list) and value and all(isinstance(x, str) and x for x in value):
+        return
+    raise ConfigError(f"{key} must be empty, a shell string, or an argument array")
+
+
+def _peer_url(url: str) -> None:
+    parsed = urlsplit(url)
+    if parsed.username or parsed.password or parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ConfigError("heartbeat.peer_url must be an http(s) URL without credentials")
+
+
+def check_free(provider: str, model: dict, extra=()) -> None:
+    if not provider_allowed(provider, extra):
+        raise ConfigError(f"{provider}: provider is not on the free allowlist")
     mid = model.get("id")
     if not isinstance(mid, str) or not mid or mid != mid.strip() or any(c.isspace() for c in mid):
         raise ConfigError(f"{provider}: invalid model id")
     if model.get("free") is not True:
         raise ConfigError(f"{provider}/{mid}: model must be explicitly marked free = true")
-    if provider in ("openrouter", "nous"):
+    if provider == "openrouter":
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:free", mid):
             raise ConfigError(f"{provider}/{mid}: refused; only model ids ending in :free are allowed")
+    allowed = FREE_IDS.get(provider)
+    if allowed is not None and mid not in allowed:
+        raise ConfigError(f"{provider}/{mid}: refused; not an allowlisted free model id")
 
 
 def _int(d, key, minimum=0, maximum=None):
@@ -48,8 +143,74 @@ def _num(d, key, minimum=0, strict=False):
         raise ConfigError(f"invalid value for {key}")
 
 
+def dev_config_override() -> bool:
+    return os.environ.get("MEGACOOK_DEV_CONFIG", "").strip().lower() in {"1", "true", "yes"}
+
+
+def check_not_writable(path: Path, what: str) -> None:
+    if not path.exists():
+        raise ConfigError(f"{what} is missing")
+    st = path.stat()
+    if st.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+        raise ConfigError(f"{what} must not be writable")
+
+
+def check_config_permissions(path, kill_switch_path=None) -> Path:
+    p = Path(path).expanduser()
+    check_not_writable(p, f"config file {p}")
+    check_not_writable(p.parent, f"config directory {p.parent}")
+    if kill_switch_path:
+        switch_dir = Path(kill_switch_path).expanduser().parent
+        if not switch_dir.exists():
+            if not dev_config_override():
+                raise ConfigError(f"kill-switch directory {switch_dir} is missing")
+        else:
+            check_not_writable(switch_dir, f"kill-switch directory {switch_dir}")
+    if not dev_config_override():
+        for item, what in ((p, f"config file {p}"), (p.parent, f"config directory {p.parent}")):
+            if item.stat().st_uid != 0:
+                raise ConfigError(f"{what} must be owned by root")
+        if kill_switch_path:
+            switch_dir = Path(kill_switch_path).expanduser().parent
+            if switch_dir.exists() and switch_dir.stat().st_uid != 0:
+                raise ConfigError(f"kill-switch directory {switch_dir} must be owned by root")
+    return p
+
+
+def _string_list(value, key):
+    if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() or x != x.strip() for x in value):
+        raise ConfigError(f"{key} must be an array of non-empty strings")
+
+
+def _extra_providers(cfg: dict) -> dict:
+    """Read the optional [extra_providers] table: provider name -> https base URL."""
+    extra = cfg.get("extra_providers", {})
+    if not isinstance(extra, dict):
+        raise ConfigError("extra_providers must be a table of provider name = base_url")
+    out = {}
+    for name, base in extra.items():
+        if not isinstance(name, str) or not EXTRA_NAME.fullmatch(name):
+            raise ConfigError(f"extra_providers: invalid provider name {name!r}")
+        if name in PAID_PROVIDERS:
+            raise ConfigError(f"extra_providers: {name} is a paid provider and is refused")
+        if name in OFFICIAL:
+            raise ConfigError(f"extra_providers: {name} is a built-in provider and cannot be redefined")
+        if not isinstance(base, str):
+            raise ConfigError(f"extra_providers.{name} must be an https base URL string")
+        base = base.rstrip("/")
+        parts = urllib.parse.urlsplit(base)
+        if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+                or parts.query or parts.fragment or "@" in base or "\\" in base
+                or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in base)):
+            raise ConfigError(
+                f"extra_providers.{name} must be an https base URL with no credentials, query or fragment"
+            )
+        out[name] = base
+    return out
+
+
 def validate(cfg: dict) -> dict:
-    cfg = copy.deepcopy(cfg)
+    cfg = apply_defaults(copy.deepcopy(cfg))
     try:
         s = cfg["server"]
         if s.get("host") != "127.0.0.1":
@@ -67,17 +228,83 @@ def validate(cfg: dict) -> dict:
         if r["latency_penalty"] >= 1:
             raise ConfigError("latency_penalty must be < 1")
 
+        lim = cfg.get("limits")
+        if lim is None:
+            lim = {}
+        if not isinstance(lim, dict):
+            raise ConfigError("limits must be a table")
+        lim.setdefault("max_attempts_per_task", 6)
+        lim.setdefault("max_identical_requests_per_task", 3)
+        _int(lim, "max_attempts_per_task", 1, 1000)
+        _int(lim, "max_identical_requests_per_task", 1, 1000)
+        cfg["limits"] = lim
+
+        tr = cfg.get("tool_results")
+        if tr is None:
+            tr = {}
+        if not isinstance(tr, dict):
+            raise ConfigError("tool_results must be a table")
+        tr.setdefault("enabled", False)
+        tr.setdefault("compact_over_chars", 4000)
+        tr.setdefault("keep_fields", [])
+        if not isinstance(tr["enabled"], bool):
+            raise ConfigError("tool_results.enabled must be boolean")
+        _int(tr, "compact_over_chars", 1, 10_000_000)
+        kf = tr["keep_fields"]
+        if not isinstance(kf, list) or any(not isinstance(x, str) or not x for x in kf):
+            raise ConfigError("tool_results.keep_fields must be a list of field names")
+        cfg["tool_results"] = tr
+
+        pg = cfg.get("prefix_guard")
+        if pg is None:
+            pg = {}
+        if not isinstance(pg, dict):
+            raise ConfigError("prefix_guard must be a table")
+        pg.setdefault("enabled", True)
+        if not isinstance(pg["enabled"], bool):
+            raise ConfigError("prefix_guard.enabled must be boolean")
+        cfg["prefix_guard"] = pg
+
+        roles = cfg.get("roles")
+        if roles is None:
+            roles = {}
+        if not isinstance(roles, dict):
+            raise ConfigError("roles must be a table")
+        for name, rc in roles.items():
+            if not re.match(r"^[A-Za-z0-9._-]{1,32}$", name):
+                raise ConfigError(f"roles.{name}: invalid role name")
+            if not isinstance(rc, dict):
+                raise ConfigError(f"roles.{name} must be a table")
+            if "max_output_tokens" in rc:
+                _int(rc, "max_output_tokens", 1, 10_000_000)
+            if "model" in rc and (not isinstance(rc["model"], str) or not rc["model"].strip()):
+                raise ConfigError(f"roles.{name}.model must be a model id string")
+            if "reasoning_effort" in rc and rc["reasoning_effort"] not in (
+                    "low", "medium", "high", "minimal", "none"):
+                raise ConfigError(f"roles.{name}.reasoning_effort must be low/medium/high/none")
+        cfg["roles"] = roles
+
+        allowed = {**OFFICIAL, **_extra_providers(cfg)}
         providers = cfg["providers"]
         if not isinstance(providers, dict):
             raise ConfigError("providers must be a table")
         for name, p in providers.items():
-            if name not in OFFICIAL:
+            if name in PAID_PROVIDERS:
+                if not isinstance(p, dict):
+                    raise ConfigError(f"providers.{name} must be a table")
+                if p.get("enabled", True):
+                    raise ConfigError(f"{name}: paid provider refused — not on the free allowlist")
+                continue  # disabled stanza: kept for reference, never routed
+            if name not in allowed:
                 raise ConfigError(f"unknown provider {name}; allowed: {', '.join(OFFICIAL)}")
             if not isinstance(p.get("enabled", True), bool):
                 raise ConfigError(f"{name}.enabled must be boolean")
-            base = str(p.get("base_url", "")).rstrip("/")
-            if base != OFFICIAL[name]:
-                raise ConfigError(f"{name}: base_url must be the verified endpoint {OFFICIAL[name]}")
+            raw_base = p.get("base_url")
+            if not isinstance(raw_base, str):
+                raise ConfigError(f"{name}.base_url must be a string")
+            base = raw_base.rstrip("/")
+            if base != allowed[name]:
+                raise ConfigError(f"{name}: base_url must be the verified endpoint {allowed[name]}")
             p["base_url"] = base
             for k in ("api_key_env", "account_id_env"):
                 if k == "account_id_env" and name != "cloudflare":
@@ -92,7 +319,7 @@ def validate(cfg: dict) -> dict:
                 raise ConfigError(f"{name}: reset_time must be HH:MM")
             seen = set()
             for m in p.get("models", []):
-                check_free(name, m)
+                check_free(name, m, extra=allowed)
                 if m["id"] in seen:
                     raise ConfigError(f"{name}: duplicate model {m['id']}")
                 seen.add(m["id"])
@@ -103,10 +330,30 @@ def validate(cfg: dict) -> dict:
                 _int({"max_output_tokens": m.setdefault("max_output_tokens", 2048)}, "max_output_tokens", 1)
                 if "max_request_bytes" in m:
                     _int(m, "max_request_bytes", 1)
+            if "allowed_classes" in p:
+                _string_list(p["allowed_classes"], f"{name}.allowed_classes")
+            if name in ("cohere", "zai"):
+                p.setdefault("no_personal_context", True)
+            if "no_personal_context" in p and not isinstance(p["no_personal_context"], bool):
+                raise ConfigError(f"{name}.no_personal_context must be boolean")
+            if "max_concurrency" in p:
+                _int(p, "max_concurrency", 1, 8)
+            if "monthly" in p:
+                _int(p, "monthly", 0)
+            if name == "zai" and p.get("max_concurrency", 1) != 1:
+                raise ConfigError("zai: max_concurrency must be 1")
             active = [m for m in p.get("models", []) if m.get("enabled", True)]
             for k in ("rpm", "daily"):
                 p.setdefault(k, sum(m[k] for m in active))
                 _int(p, k)
+            if name == "cohere":
+                if "monthly" not in p:
+                    raise ConfigError("cohere: monthly limit is required")
+                if p.get("monthly", 0) > 500 or p.get("rpm", 0) > 10:
+                    raise ConfigError("cohere: monthly cap cannot exceed 500 and rpm cannot exceed 10")
+                for m in p.get("models", []):
+                    if m.get("rpm", 0) > 10:
+                        raise ConfigError("cohere: model rpm cannot exceed 10")
             if name == "cloudflare":
                 _int(p, "neurons_daily", 0, 10000)
                 for m in p.get("models", []):
@@ -118,8 +365,17 @@ def validate(cfg: dict) -> dict:
         a = cfg["autoscaler"]
         if not isinstance(a.get("dry_run"), bool):
             raise ConfigError("autoscaler.dry_run must be true or false")
-        _int(a, "max_workers", 1, 8)
+        _int(a, "max_workers", 1, 32)
         _int(a, "min_workers", 0, a["max_workers"])
+        # Optional back-off brakes: absent = disabled.
+        for k in ("ram_brake_fraction", "max_load"):
+            if k in a:
+                _num(a, k, 0, True)
+        if a.get("ram_brake_fraction", 0) > 1:
+            raise ConfigError("ram_brake_fraction must be <= 1")
+        for k in ("rate_limit_brake", "rate_limit_window_seconds"):
+            if k in a:
+                _int(a, k, 1)
         for k in ("interval_seconds", "tasks_per_worker", "worker_mb", "requests_per_task",
                   "scale_up_cycles", "scale_down_cycles"):
             _int(a, k, 1)
@@ -133,6 +389,150 @@ def validate(cfg: dict) -> dict:
         ad = a["adapter"]
         if ad.get("type") not in ("command", "http", "plugin"):
             raise ConfigError("autoscaler.adapter.type must be command, http or plugin")
+
+        h = cfg["heartbeat"]
+        if not isinstance(h.get("enabled"), bool):
+            raise ConfigError("heartbeat.enabled must be true or false")
+        for key in ("node_id", "peer_id"):
+            if not isinstance(h.get(key), str) or not NODE_ID.fullmatch(h[key]):
+                raise ConfigError(f"heartbeat.{key} must be a short identifier")
+        if h["node_id"] == h["peer_id"]:
+            raise ConfigError("heartbeat.node_id and peer_id must differ")
+        if h.get("transport") not in ("file", "http"):
+            raise ConfigError("heartbeat.transport must be file or http")
+        if not isinstance(h.get("shared_dir"), str) or not h["shared_dir"]:
+            raise ConfigError("heartbeat.shared_dir must be a directory path")
+        if not isinstance(h.get("bind"), str) or not h["bind"]:
+            raise ConfigError("heartbeat.bind must be an address")
+        _int(h, "port", 0, 65535)
+        if not isinstance(h.get("peer_url"), str):
+            raise ConfigError("heartbeat.peer_url must be a string")
+        _peer_url(h["peer_url"])
+        _int(h, "interval_seconds", 1)
+        _int(h, "max_skew_seconds", 1)
+        _int(h, "hook_timeout_seconds", 1)
+        for key in ("miss_threshold", "down_threshold"):
+            if isinstance(h.get(key), bool) or not isinstance(h.get(key), int) or h[key] < 3:
+                raise ConfigError(f"heartbeat.{key} must be an integer >= 3")
+        if h["down_threshold"] < h["miss_threshold"]:
+            raise ConfigError("heartbeat.down_threshold must be >= miss_threshold")
+        if h.get("takeover_priority") not in ("primary", "secondary"):
+            raise ConfigError("heartbeat.takeover_priority must be primary or secondary")
+        if not isinstance(h.get("secret_env"), str) or not ENV_NAME.fullmatch(h["secret_env"]):
+            raise ConfigError("heartbeat.secret_env must name one environment variable")
+        _command(h.get("on_peer_down"), "heartbeat.on_peer_down")
+        _command(h.get("takeover_command"), "heartbeat.takeover_command")
+
+        b = cfg["backup"]
+        if not isinstance(b.get("dir"), str) or not b["dir"]:
+            raise ConfigError("backup.dir must be a directory path")
+        _int(b, "keep", 1, 365)
+
+        health = cfg["health"]
+        _num(health, "router_timeout_seconds", 0, True)
+        _num(health, "autoscaler_stale_seconds", 0, True)
+        _num(health, "watchdog_interval_seconds", 0, True)
+
+        alert = cfg["alert"]
+        _command(alert.get("hook"), "alert.hook")
+        _num(alert, "timeout_seconds", 0, True)
+
+        sec = cfg.setdefault("security", {})
+        if not isinstance(sec, dict):
+            raise ConfigError("security must be a table")
+        sec.setdefault("kill_switch_path", "/etc/megacook/kill-switch")
+        if not isinstance(sec["kill_switch_path"], str) or not sec["kill_switch_path"].strip():
+            raise ConfigError("security.kill_switch_path must be a non-empty path")
+        sec.setdefault("send_tool_policy", "enforce")
+        if sec["send_tool_policy"] not in ("off", "flag", "block", "enforce"):
+            raise ConfigError("security.send_tool_policy must be off, flag, block or enforce")
+        sec.setdefault("send_tool_patterns", [
+            "GMAIL_SEND_EMAIL", "GMAIL_REPLY*", "GMAIL_CREATE_DRAFT",
+            "gmail_send", "gmail_reply", "*send_email*", "*share*",
+            "send_email", "send_mail", "email_send", "smtp_send", "mail_send",
+            "send_message", "post_message", "send_sms", "publish_post",
+        ])
+        _string_list(sec["send_tool_patterns"], "security.send_tool_patterns")
+        sec.setdefault("send_tool_names", list(sec["send_tool_patterns"]))
+        _string_list(sec["send_tool_names"], "security.send_tool_names")
+        sec.setdefault("send_tool_strict", False)
+        if not isinstance(sec["send_tool_strict"], bool):
+            raise ConfigError("security.send_tool_strict must be boolean")
+        paths = sec.setdefault("send_recipient_paths", {
+            "*": ["to", "cc", "bcc", "reply_to", "replyTo", "recipient_email",
+                  "email", "recipient", "recipients", "to_email", "share_with"],
+        })
+        if not isinstance(paths, dict):
+            raise ConfigError("security.send_recipient_paths must be a table")
+        for key, value in paths.items():
+            if not isinstance(key, str) or not key:
+                raise ConfigError("security.send_recipient_paths keys must be tool patterns")
+            _string_list(value, f"security.send_recipient_paths.{key}")
+        sec.setdefault("private_providers", [])
+        _string_list(sec["private_providers"], "security.private_providers")
+        for name in sec["private_providers"]:
+            if name not in providers:
+                raise ConfigError(f"security.private_providers: unknown provider {name}")
+            if name in ("cohere", "zai"):
+                raise ConfigError(f"security.private_providers: {name} cannot receive private requests")
+        sec.setdefault("private_patterns", [
+            r"\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b",
+            r"\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b",
+            r"(?:\+?\d[\d\s().-]{8,}\d)",
+            r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+            r"\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b",
+        ])
+        if not isinstance(sec["private_patterns"], list) or any(not isinstance(x, str) or not x for x in sec["private_patterns"]):
+            raise ConfigError("security.private_patterns must be an array of non-empty regex strings")
+        sec.setdefault("redact_denylist", [])
+        if not isinstance(sec["redact_denylist"], list) or any(not isinstance(x, str) for x in sec["redact_denylist"]):
+            raise ConfigError("security.redact_denylist must be an array of strings")
+        sec.setdefault("redact_denylist_file", "")
+        if not isinstance(sec["redact_denylist_file"], str):
+            raise ConfigError("security.redact_denylist_file must be a string")
+        sec.setdefault("private_markers", [])
+        if not isinstance(sec["private_markers"], list) or any(not isinstance(x, str) for x in sec["private_markers"]):
+            raise ConfigError("security.private_markers must be an array of strings")
+
+        routing = cfg.setdefault("routing", {})
+        if not isinstance(routing, dict):
+            raise ConfigError("routing must be a table")
+        routing.setdefault("enabled", True)
+        if not isinstance(routing["enabled"], bool):
+            raise ConfigError("routing.enabled must be boolean")
+        routing.setdefault("long_context_chars", 12000)
+        _int(routing, "long_context_chars", 1)
+        prefer = routing.setdefault("prefer", {})
+        if not isinstance(prefer, dict):
+            raise ConfigError("routing.prefer must be a table")
+        for task, keys in prefer.items():
+            _string_list(keys, f"routing.prefer.{task}")
+
+        cache = cfg.setdefault("cache", {})
+        if not isinstance(cache, dict):
+            raise ConfigError("cache must be a table")
+        cache.setdefault("enabled", True)
+        if not isinstance(cache["enabled"], bool):
+            raise ConfigError("cache.enabled must be boolean")
+        cache.setdefault("ttl_seconds", 300)
+        _num(cache, "ttl_seconds", 0, True)
+        cache.setdefault("max_entries", 256)
+        _int(cache, "max_entries", 1)
+        cache.setdefault("max_bytes", 8 * 1024 * 1024)
+        _int(cache, "max_bytes", 1)
+
+        sg = cfg.setdefault("sendguard", {})
+        if not isinstance(sg, dict):
+            raise ConfigError("sendguard must be a table")
+        sg.setdefault("owner_email", "")
+        sg.setdefault("owner_email_env", "MEGACOOK_OWNER_EMAIL")
+        sg.setdefault("plus_addressing", "exact")
+        if sg["plus_addressing"] not in ("exact", "strip"):
+            raise ConfigError("sendguard.plus_addressing must be exact or strip")
+        if not isinstance(sg["owner_email"], str):
+            raise ConfigError("sendguard.owner_email must be a string")
+        if not isinstance(sg["owner_email_env"], str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", sg["owner_email_env"]):
+            raise ConfigError("sendguard.owner_email_env must name one environment variable")
     except ConfigError:
         raise
     except (KeyError, TypeError, AttributeError, ValueError) as e:
@@ -141,13 +541,20 @@ def validate(cfg: dict) -> dict:
 
 
 def config_path(path=None) -> Path:
-    return Path(path or os.environ.get("MEGACOOK_CONFIG") or "~/.config/megacook/config.toml").expanduser()
+    return Path(path or os.environ.get("MEGACOOK_CONFIG") or "/etc/megacook/config.toml").expanduser()
 
 
 def load(path=None) -> dict:
     p = config_path(path)
+    check_not_writable(p, f"config file {p}")
+    check_not_writable(p.parent, f"config directory {p.parent}")
     with p.open("rb") as f:
-        return validate(tomllib.load(f))
+        cfg = validate(tomllib.load(f))
+    check_config_permissions(p, cfg["security"]["kill_switch_path"])
+    denylist = cfg["security"].get("redact_denylist_file") or ""
+    if denylist and not Path(denylist).expanduser().is_file():
+        raise ConfigError(f"denylist file {denylist} is missing")
+    return cfg
 
 
 def state_dir(cfg) -> Path:

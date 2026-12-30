@@ -1,0 +1,357 @@
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .config import config_path, state_dir
+from .store import MARKER
+
+
+class BackupError(RuntimeError):
+    pass
+
+
+SYSTEMD_MARKERS = ("INVOCATION_ID", "JOURNAL_STREAM", "NOTIFY_SOCKET")
+TABLES = ("buckets", "minute_events", "cooldowns", "events", "state")
+
+
+def _owned_by(path: Path, uid: int) -> bool:
+    return path.exists() and path.stat().st_uid == uid
+
+
+def _restore_owner_uids(uid: int, euid: int, env) -> set[int]:
+    """Owners allowed for a live restore.
+
+    sudo sets both uid and euid to 0, while the backups directory stays owned
+    by the invoking user in SUDO_UID. Accept that user or root.
+    """
+    allowed = {uid}
+    if euid == 0:
+        allowed.add(0)
+        raw = env.get("SUDO_UID", "")
+        if str(raw).isdigit():
+            allowed.add(int(raw))
+    return allowed
+
+
+def assert_owner_restore(cfg, i_am_owner=True, env=None, uid=None, require_tty=False, euid=None) -> None:
+    """Refuse live restore unless the owner runs it as root.
+
+    Restore rolls quota counters back to an earlier snapshot. An agent can fake
+    a TTY, so the security boundary is euid 0 (sudo). Agent and systemd markers
+    are checked first. verify stays unprivileged and restores only to temp.
+    """
+    env = os.environ if env is None else env
+    uid = os.getuid() if uid is None else uid
+    euid = os.geteuid() if euid is None else euid
+    if env.get("MEGACOOK_AGENT"):
+        raise BackupError("restore refused: MEGACOOK_AGENT is set")
+    if any(env.get(name) for name in SYSTEMD_MARKERS):
+        raise BackupError("restore refused: systemd or agent context")
+    if not i_am_owner:
+        raise BackupError(
+            "restore rolls back quota counters; re-run as root with --i-am-owner")
+    if euid != 0:
+        raise BackupError("restore refused: live restore requires euid 0 (sudo)")
+    if require_tty and not sys.stdin.isatty():
+        raise BackupError("restore refused: interactive TTY required")
+    owners = _restore_owner_uids(uid, euid, env)
+    root = backup_dir(cfg)
+    if not root.exists() or root.stat().st_uid not in owners:
+        raise BackupError("restore refused: backups directory is missing or not owned by the running user")
+    state = state_dir(cfg)
+    db = state / "megacook.sqlite3"
+    target = db if db.exists() else state
+    if target.exists() and target.stat().st_uid not in owners:
+        raise BackupError("restore refused: quota database is not owned by the running user")
+
+
+def backup_dir(cfg) -> Path:
+    return Path(cfg["backup"]["dir"]).expanduser()
+
+
+def _regular_file(path: Path) -> bool:
+    return path.exists() and not path.is_symlink() and path.is_file()
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_manifest(snap: Path) -> None:
+    lines = []
+    for name in ("megacook.sqlite3", "config.toml"):
+        path = snap / name
+        if _regular_file(path):
+            lines.append(f"{_digest(path)}  {name}")
+    manifest = snap / "SHA256SUMS"
+    manifest.write_text("\n".join(lines) + "\n")
+    _chmod_file(manifest)
+
+
+def _check_manifest(snap: Path) -> None:
+    manifest = snap / "SHA256SUMS"
+    if not _regular_file(manifest):
+        raise BackupError("backup manifest is missing")
+    expected = {}
+    for line in manifest.read_text().splitlines():
+        digest, _, name = line.partition("  ")
+        if digest and name:
+            expected[name] = digest
+    for name in ("megacook.sqlite3", "config.toml"):
+        path = snap / name
+        if not _regular_file(path):
+            raise BackupError(f"backup member {name} is missing or a symlink")
+        if expected.get(name) != _digest(path):
+            raise BackupError(f"backup member {name} failed integrity check")
+
+
+def _is_good_snapshot(path: Path) -> bool:
+    if path.is_symlink() or not path.is_dir():
+        return False
+    db = path / "megacook.sqlite3"
+    cfg = path / "config.toml"
+    if not _regular_file(db) or db.stat().st_size <= 0 or not _regular_file(cfg):
+        return False
+    try:
+        conn = sqlite3.connect(db, timeout=5)
+        try:
+            row = conn.execute("PRAGMA integrity_check").fetchone()
+        finally:
+            conn.close()
+        if not row or row[0] != "ok":
+            return False
+        if (path / "SHA256SUMS").exists():
+            _check_manifest(path)
+        return True
+    except (BackupError, OSError, sqlite3.Error):
+        return False
+
+
+def list_backups(cfg) -> list[Path]:
+    root = backup_dir(cfg)
+    if not root.exists():
+        return []
+    snaps = [p for p in root.iterdir() if _is_good_snapshot(p)]
+    return sorted(snaps, key=lambda p: p.name)
+
+
+def _chmod_file(path: Path) -> None:
+    os.chmod(path, 0o600)
+
+
+def sqlite_backup(src: Path, dest: Path) -> None:
+    if src.is_symlink() or not src.is_file():
+        raise BackupError(f"refusing to back up non-regular database {src}")
+    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if dest.exists():
+        dest.unlink()
+    source = sqlite3.connect(src, timeout=30)
+    target = sqlite3.connect(dest, timeout=30)
+    try:
+        source.backup(target)
+        target.commit()
+    finally:
+        target.close()
+        source.close()
+    _chmod_file(dest)
+
+
+def _stamp(clock) -> str:
+    return datetime.fromtimestamp(clock(), timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def prune(cfg) -> None:
+    keep = cfg["backup"]["keep"]
+    snaps = list_backups(cfg)
+    if len(snaps) <= 1:
+        return
+    for old in snaps[:-max(keep, 1)]:
+        if len(list_backups(cfg)) <= 1:
+            break
+        shutil.rmtree(old)
+
+
+def backup(cfg, config_file=None, clock=time.time) -> Path:
+    state = state_dir(cfg)
+    live = state / "megacook.sqlite3"
+    if live.is_symlink() or not live.exists() or live.stat().st_size <= 0:
+        raise BackupError(f"quota database {live} is missing or empty")
+    root = backup_dir(cfg)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(root, 0o700)
+    snap = root / _stamp(clock)
+    if snap.exists():
+        snap = root / f"{_stamp(clock)}-{int(clock() * 1000) % 1000:03d}"
+    snap.mkdir(mode=0o700)
+    os.chmod(snap, 0o700)
+    sqlite_backup(live, snap / "megacook.sqlite3")
+    marker = state / MARKER
+    if marker.exists() and not marker.is_symlink():
+        shutil.copy2(marker, snap / MARKER, follow_symlinks=False)
+        _chmod_file(snap / MARKER)
+    src_cfg = Path(config_file) if config_file else config_path()
+    dest_cfg = snap / "config.toml"
+    if src_cfg.is_symlink():
+        # Never follow a config symlink onto the env file or any other secret.
+        dest_cfg.write_text("# backup refused to follow a config symlink\n")
+        _chmod_file(dest_cfg)
+    elif not src_cfg.is_file():
+        raise BackupError(f"configuration file {src_cfg} is missing")
+    else:
+        shutil.copy2(src_cfg, dest_cfg, follow_symlinks=False)
+        _chmod_file(dest_cfg)
+    _write_manifest(snap)
+    prune(cfg)
+    return snap
+
+
+def _open_checked(path: Path) -> sqlite3.Connection:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size <= 0:
+        raise BackupError(f"backup database {path} is missing, empty or a symlink")
+    db = sqlite3.connect(path, timeout=30)
+    try:
+        row = db.execute("PRAGMA integrity_check").fetchone()
+    except sqlite3.Error as e:
+        db.close()
+        raise BackupError(f"backup database is unreadable: {e}") from e
+    if not row or row[0] != "ok":
+        db.close()
+        raise BackupError("backup database failed integrity_check")
+    return db
+
+
+def table_rows(path: Path) -> dict:
+    db = sqlite3.connect(path)
+    try:
+        names = [r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        return {name: list(db.execute(f"SELECT * FROM {name} ORDER BY rowid")) for name in names}
+    finally:
+        db.close()
+
+
+def _resolve(path) -> Path:
+    return Path(path).expanduser().resolve()
+
+
+def _restore_files(cfg, snap, config_dest=None, state_dest=None) -> Path:
+    snap = Path(snap)
+    src_db = snap / "megacook.sqlite3"
+    src_cfg = snap / "config.toml"
+    if src_db.is_symlink() or src_cfg.is_symlink():
+        raise BackupError("restore refused: backup member is a symlink")
+    if (snap / "SHA256SUMS").exists() or state_dest is None:
+        _check_manifest(snap)
+    db = _open_checked(src_db)
+    db.close()
+    if not _regular_file(src_cfg):
+        raise BackupError(f"backup config {src_cfg} is missing or a symlink")
+    state = _resolve(state_dest) if state_dest else _resolve(state_dir(cfg))
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(state, 0o700)
+    live = state / "megacook.sqlite3"
+    sqlite_backup(src_db, live)
+    marker_src = snap / MARKER
+    marker = state / MARKER
+    if marker_src.exists() and not marker_src.is_symlink():
+        shutil.copy2(marker_src, marker, follow_symlinks=False)
+    else:
+        fd = os.open(marker, os.O_CREAT | os.O_WRONLY, 0o600)
+        os.close(fd)
+    _chmod_file(marker)
+    if config_dest is not None:
+        dest = Path(config_dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_cfg, dest, follow_symlinks=False)
+        _chmod_file(dest)
+    return live
+
+
+def _invoking_owner(env):
+    """(uid, gid) of the sudo caller, or None outside a real sudo restore.
+
+    sudo runs with euid 0; without this the files a restore writes are created
+    root-owned and the user units can no longer open them.
+    """
+    if os.geteuid() != 0:
+        return None
+    ids = []
+    for name in ("SUDO_UID", "SUDO_GID"):
+        raw = str(env.get(name, ""))
+        if not raw.isascii() or not raw.isdigit():
+            return None
+        ids.append(int(raw))
+    return ids[0], ids[1]
+
+
+def _chown_restored(paths, env) -> None:
+    owner = _invoking_owner(env)
+    if owner is None:
+        return
+    for path in paths:
+        if path is None:
+            continue
+        p = Path(path)
+        if p.exists() and not p.is_symlink():
+            os.chown(p, owner[0], owner[1])
+
+
+def restore(cfg, snap, config_dest=None, state_dest=None, env=None) -> Path:
+    assert_owner_restore(cfg, True, env=env)
+    live_state = _resolve(state_dir(cfg))
+    dest_state = _resolve(state_dest) if state_dest is not None else live_state
+    live_db = live_state / "megacook.sqlite3"
+    if dest_state == live_state and live_db.exists():
+        raise BackupError("restore refused: stop services and move the live quota database first")
+    live = _restore_files(cfg, snap, config_dest=config_dest, state_dest=dest_state)
+    env = os.environ if env is None else env
+    _chown_restored([dest_state, live, dest_state / MARKER, config_dest], env)
+    return live
+
+
+def verify(cfg, snap=None, dest_dir=None) -> dict:
+    snaps = list_backups(cfg)
+    if snap is None:
+        if not snaps:
+            raise BackupError("no backups available to verify")
+        snap = snaps[-1]
+    snap = Path(snap)
+    src_db = snap / "megacook.sqlite3"
+    db = _open_checked(src_db)
+    integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+    db.close()
+    cleanup = dest_dir is None
+    dest = Path(dest_dir) if dest_dir else Path(tempfile.mkdtemp(prefix="megacook-verify-"))
+    try:
+        dest_real = _resolve(dest)
+        live_real = _resolve(state_dir(cfg))
+        if dest_real == live_real:
+            raise BackupError("verify refused: temporary restore path resolved to the live state directory")
+        _restore_files(cfg, snap, config_dest=dest_real / "config.toml", state_dest=dest_real)
+        restored = dest / "megacook.sqlite3"
+        check = sqlite3.connect(restored)
+        try:
+            restored_integrity = check.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            check.close()
+        if restored_integrity != "ok":
+            raise BackupError("restored database failed integrity_check")
+        if table_rows(src_db) != table_rows(restored):
+            raise BackupError("restored rows do not match the backup")
+        return {
+            "ok": True,
+            "integrity": integrity,
+            "snapshot": str(snap),
+            "restored": str(restored),
+        }
+    finally:
+        if cleanup:
+            shutil.rmtree(dest, ignore_errors=True)

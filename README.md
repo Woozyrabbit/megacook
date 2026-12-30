@@ -5,14 +5,25 @@ It puts one OpenAI-compatible endpoint on `127.0.0.1:8787` in front of several f
 provider tiers and decides how many local agent workers the machine can afford to run.
 
 - **Free only by design.** Every configured model must be declared `free = true`, and
-  OpenRouter and Nous model IDs must end in `:free`. There is no paid-model fallback.
+  OpenRouter model IDs must end in `:free`. Providers outside the built-in free
+  allowlist (e.g. Nous, whose `:free` ids still bill a paid balance) are refused
+  outright — enabling one is a config error and the router never lists or routes it.
 - **Quota aware.** Per-provider requests-per-minute and daily limits, persistent token
   buckets, reset timezones and a local SQLite ledger. Failed upstream attempts count.
+- **Rate-limit aware.** A 429 puts only that model on a jittered exponential cooldown
+  (honouring `Retry-After`) and the request rotates to the next free model on the same
+  provider; counts and last-hit times appear in `/stats` under `rate_limits`.
 - **Measured routing.** `auto` picks the best-ranked model from observed success rate and
   latency, and fails over before a stream starts. You can also pin one explicit model.
 - **Autoscaler.** Sizes a worker pool from queue depth, available RAM, swap pressure and
   remaining free quota. Starts in **dry run** and changes nothing until you configure an
-  adapter (command, HTTP or Python plugin).
+  adapter (command, HTTP or Python plugin). After a service restart it starts at
+  `min_workers` and ramps up, so a restart storm cannot immediately restore a large pool.
+- **Two-machine reliability.** Optional mutual heartbeats (shared directory or LAN HTTP,
+  HMAC from the env file), local health checks, systemd watchdogs, crash logs, deduplicated
+  failure alerts, and rotated SQLite/config backups. A node never kills or restarts its peer.
+  Keep `takeover_command` off: a partition can make both nodes take over. Only one node
+  should hold any given provider key.
 - **No runtime dependencies.** Python 3.11+ standard library only; installation downloads
   no packages.
 
@@ -29,12 +40,12 @@ provider tiers and decides how many local agent workers the machine can afford t
    install -d -m 700 ~/.config/megacook
    (umask 077; touch ~/.config/megacook/env)   # add your free-tier keys, chmod 600
    bash install.sh
-   ~/.local/bin/megacook check-config
+   ~/.local/bin/megacook --config /etc/megacook/config.toml check-config
    ```
 
-   `install.sh` creates a private venv under `~/.local/share/megacook`, installs two
-   systemd **user** services (`megacook-router`, `megacook-autoscaler`), and writes
-   `~/.config/megacook/config.toml` if one does not already exist.
+   `install.sh` creates a private venv under `~/.local/share/megacook`, installs the
+   systemd **user** services and backup timer. Runtime configuration is the
+   root-owned `/etc/megacook/config.toml` described in INSTALL.md.
 4. Point your OpenAI-compatible client at `http://127.0.0.1:8787/v1` with model `auto`.
 5. Keep every provider account on its free or unbilled plan. megacook enforces its own
    request limits but cannot see usage from other clients or change provider billing.
@@ -43,6 +54,37 @@ provider tiers and decides how many local agent workers the machine can afford t
 database in `~/.local/state/megacook`.
 
 See [PROVIDERS.md](PROVIDERS.md) for the configured providers, endpoints and limits.
+Cohere and Z.ai ship disabled. SambaNova is excluded because it requires payment.
+
+## Adding another free provider
+
+The five built-in providers are validated against fixed endpoints. To add another
+OpenAI-compatible free tier without changing code, declare its base URL in the optional
+`[extra_providers]` table and configure it under `[providers.<name>]`:
+
+```toml
+[extra_providers]
+zai = "https://api.z.ai/api/paas/v4"
+
+[providers.zai]
+enabled = true
+base_url = "https://api.z.ai/api/paas/v4"
+api_key_env = "ZAI_API_KEY"
+
+[[providers.zai.models]]
+id = "glm-4.7-flash"
+free = true
+rpm = 5
+daily = 20
+```
+
+The extra provider's `base_url` must match the declared URL exactly (trailing slash
+ignored), and the URL must be `https` with no credentials, query or fragment. Extra
+providers cannot reuse a built-in name. The hard paid deny applies here too: a paid
+provider (Nous today) is refused whether it is declared as a built-in or under
+`[extra_providers]`. Every model still needs `free = true`; the `:free` model-id suffix
+rule remains specific to OpenRouter and Nous. Only declare endpoints you trust with the
+key in `api_key_env` — megacook sends that key with every request to the URL you name.
 
 ## Development
 

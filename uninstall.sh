@@ -10,10 +10,14 @@ SHARE="$HOME/.local/share/megacook"
 UNITS="$HOME/.config/systemd/user"
 BIN="$HOME/.local/bin/megacook"
 
-systemctl --user disable --now megacook-autoscaler.service megacook-router.service 2>/dev/null || true
-rm -f "$UNITS/megacook-router.service" "$UNITS/megacook-autoscaler.service"
+systemctl --user disable --now megacook-backup.timer megacook-heartbeat.service \
+  megacook-autoscaler.service megacook-router.service 2>/dev/null || true
+rm -f "$UNITS/megacook-router.service" "$UNITS/megacook-autoscaler.service" \
+  "$UNITS/megacook-heartbeat.service" "$UNITS/megacook-backup.service" \
+  "$UNITS/megacook-backup.timer" "$UNITS/megacook-alert@.service"
 systemctl --user daemon-reload || true
-systemctl --user reset-failed megacook-autoscaler.service megacook-router.service 2>/dev/null || true
+systemctl --user reset-failed megacook-autoscaler.service megacook-router.service \
+  megacook-heartbeat.service 2>/dev/null || true
 
 if [[ -L "$BIN" && "$(readlink "$BIN")" == "$SHARE/venv/bin/megacook" ]]; then
   rm -f "$BIN"

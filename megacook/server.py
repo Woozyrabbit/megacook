@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import signal
 import socket
 import threading
@@ -11,6 +13,10 @@ from urllib.parse import urlsplit
 from .router import RequestError, Stream
 
 log = logging.getLogger("megacook")
+
+# Client-supplied task correlation headers (X-Megacook-Task-Id / X-Megacook-Task).
+TASK_ID_RE = re.compile(r"[A-Za-z0-9._:@-]{1,128}")
+ROLE_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")
 
 
 # Upper bound on simultaneously open client connections (each is a thread).
@@ -63,6 +69,48 @@ class Server(ThreadingHTTPServer):
             self.slots.release()
 
 
+class ConfigWatcher(threading.Thread):
+    """Poll the config file and hot-reload the router when it changes.
+
+    A valid change is swapped in without a restart. An invalid change leaves the
+    last known-good settings in place but marks the router as failed
+    (``router.cfg_error``) so requests are refused until the file is fixed —
+    the router does not keep serving on a stale config.
+    """
+
+    def __init__(self, router, path, interval=2.0):
+        super().__init__(name="megacook-config-reload", daemon=True)
+        self.router = router
+        self.path = path
+        self.interval = interval
+        self.stop_event = threading.Event()
+        self.signature = self._stat()
+
+    def _stat(self):
+        try:
+            st = os.stat(self.path)
+            return (st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    def check_once(self):
+        sig = self._stat()
+        if sig == self.signature:
+            return
+        self.signature = sig
+        if sig is None:
+            self.router.cfg_error = f"config file missing: {self.path}"
+            return
+        self.router.reload_config(self.path)
+
+    def run(self):
+        while not self.stop_event.wait(self.interval):
+            try:
+                self.check_once()
+            except Exception as e:  # never let the watcher thread die
+                log.error("config watcher failed (%s)", type(e).__name__)
+
+
 def make_server(router, port=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "megacook"
@@ -81,6 +129,13 @@ def make_server(router, port=None):
             self.send_header("Cache-Control", "no-store")
             if selected:
                 self.send_header("X-Megacook-Model", selected)
+            flags = getattr(router, "last_flags", {}) or {}
+            if flags.get("send_tools"):
+                self.send_header("X-Megacook-Send-Tool", "flagged")
+            if flags.get("trust"):
+                self.send_header("X-Megacook-Trust", flags["trust"])
+            if flags.get("cache"):
+                self.send_header("X-Megacook-Cache", flags["cache"])
             self.end_headers()
             self.wfile.write(data)
 
@@ -101,14 +156,23 @@ def make_server(router, port=None):
                 self.guard()
                 path = urlsplit(self.path).path
                 if path == "/health":
-                    configured = [p for p, c in router.cfg["providers"].items()
-                                  if c.get("enabled", True) and router.credentials(p)[0]]
-                    self.send_json(200, {"status": "ok", "free_only": True,
-                                         "configured_providers": configured})
+                    if router.cfg_error:
+                        self.send_json(503, {"status": "config_error", "free_only": True,
+                                             "configured_providers": [],
+                                             "error": router.cfg_error})
+                    else:
+                        configured = [p for p, c in router.cfg["providers"].items()
+                                      if c.get("enabled", True) and router.credentials(p)[0]]
+                        self.send_json(200, {"status": "ok", "free_only": True,
+                                             "configured_providers": configured})
                 elif path == "/v1/models":
+                    if router.cfg_error:
+                        raise RequestError(503, f"configuration invalid: {router.cfg_error}", "config_error")
                     self.send_json(200, router.list_models())
                 elif path == "/stats":
                     self.send_json(200, router.stats())
+                elif path == "/v1/status":
+                    self.send_json(200, router.status_report())
                 else:
                     raise RequestError(404, "not found", "not_found")
             except RequestError as e:
@@ -119,13 +183,35 @@ def make_server(router, port=None):
                 log.error("GET failed (%s)", type(e).__name__)
                 self.error(RequestError(500, "internal error", "internal_error"))
 
+        def task_header(self, name, pattern):
+            value = (self.headers.get(name) or "").strip()
+            return value if value and pattern.fullmatch(value) else None
+
+        def task_outcome(self, body):
+            if not isinstance(body, dict):
+                raise RequestError(400, "request body must be a JSON object")
+            task_id = body.get("task_id")
+            success = body.get("success")
+            role = body.get("role")
+            if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
+                raise RequestError(400, "task_id must match [A-Za-z0-9._:@-]{1,128}")
+            if not isinstance(success, bool):
+                raise RequestError(400, "success must be boolean")
+            if role is not None and (not isinstance(role, str) or not ROLE_RE.fullmatch(role)):
+                raise RequestError(400, "role must match [A-Za-z0-9._-]{1,32}")
+            router.store.record_task(task_id, success, role)
+            self.send_json(200, {"ok": True, "task_id": task_id, "success": success})
+
         def do_POST(self):
             stream = None
             started = False
             try:
                 self.guard()
-                if urlsplit(self.path).path != "/v1/chat/completions":
+                path = urlsplit(self.path).path
+                if path not in ("/v1/chat/completions", "/v1/megacook/task"):
                     raise RequestError(404, "not found", "not_found")
+                if router.cfg_error and path == "/v1/chat/completions":
+                    raise RequestError(503, f"configuration invalid: {router.cfg_error}", "config_error")
                 if self.headers.get("Transfer-Encoding"):
                     raise RequestError(400, "transfer encoding is not supported")
                 ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -143,8 +229,16 @@ def make_server(router, port=None):
                     body = json.loads(self.rfile.read(length))
                 except (ValueError, UnicodeDecodeError):
                     raise RequestError(400, "invalid JSON") from None
-                selected, result = router.complete(body)
-                if not isinstance(result, Stream):
+                if path == "/v1/megacook/task":
+                    self.task_outcome(body)
+                    return
+                selected, result = router.complete(
+                    body,
+                    headers=self.headers,
+                    task_id=self.task_header("X-Megacook-Task-Id", TASK_ID_RE),
+                    role=self.task_header("X-Megacook-Task", ROLE_RE),
+                    session=self.task_header("X-Megacook-Session", TASK_ID_RE))
+                if isinstance(result, dict):
                     self.send_json(200, result, selected)
                     return
                 stream = result
@@ -152,6 +246,9 @@ def make_server(router, port=None):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Megacook-Model", selected)
+                flags = getattr(router, "last_flags", {}) or {}
+                if flags.get("trust"):
+                    self.send_header("X-Megacook-Trust", flags["trust"])
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.close_connection = True
@@ -168,7 +265,14 @@ def make_server(router, port=None):
                 finally:
                     iterator.close()
             except RequestError as e:
-                if not started:
+                if started:
+                    try:
+                        payload = {"error": {"message": str(e), "type": "megacook_error", "code": e.code}}
+                        self.wfile.write(b"data: " + json.dumps(payload).encode() + bytes([10, 10]))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                else:
                     self.error(e)
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -193,6 +297,11 @@ def make_server(router, port=None):
 
 def serve(router):
     server = make_server(router)
+    watcher = None
+    config_path = getattr(router, "config_path", None)
+    if config_path:
+        watcher = ConfigWatcher(router, config_path)
+        watcher.start()
 
     def stop(*_):
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -203,4 +312,6 @@ def serve(router):
     try:
         server.serve_forever()
     finally:
+        if watcher is not None:
+            watcher.stop_event.set()
         server.server_close()
