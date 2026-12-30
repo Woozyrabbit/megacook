@@ -536,7 +536,8 @@ def measure_task(task, args, suite_sha, workroot, artifacts_root, rep):
 
     # --- grade phase ---------------------------------------------------------
     gtype = task["grader"].get("type")
-    grade_artifacts = artifacts_root / task["id"]
+    # app graders append the task id themselves (EVAL_ARTIFACTS/<task_id>/*.png)
+    grade_artifacts = artifacts_root
     if gtype == "node-test":
         info = grade_node_test(task, workdir, grade_artifacts, args.grade_timeout)
     elif gtype == "node-run":
