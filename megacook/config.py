@@ -119,6 +119,7 @@ OPTIONAL_DEFAULTS = {
         "backoff_base_seconds": 30,
         "backoff_max_seconds": 600,
         "poll_seconds": 2,
+        "state_refresh_seconds": 5,
         "retry_delay_seconds": 1,
     },
 }
@@ -637,6 +638,7 @@ def validate(cfg: dict) -> dict:
         _num(ow, "backoff_base_seconds", 0, True)
         _num(ow, "backoff_max_seconds", 0, True)
         _num(ow, "poll_seconds", 0, True)
+        _num(ow, "state_refresh_seconds", 0, True)
         _num(ow, "retry_delay_seconds", 0, True)
 
         sg = cfg.setdefault("sendguard", {})
