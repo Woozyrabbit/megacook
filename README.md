@@ -224,6 +224,28 @@ An autoscaler has one adapter; a plugin adapter replaces the command/HTTP adapte
 The default `max_concurrency = 8` was measured on the rig (8 concurrent short jobs on
 8 different free models, 8/8 OK, no 429); lower it if other clients share the IP.
 
+## Shared queue across rigs (`megacook remote-queue`)
+
+A second machine can drain the same jobs as the rig. `megacook remote-queue`
+is a tiny stdlib HTTP queue with claims, time-boxed leases, heartbeats and
+global / per-node / per-worker caps. A worker on Sentinel's laptop or the
+Oracle standby box claims a job, heartbeats while the model runs, and
+finishes with the answer and token usage. Workers are plumbing, never a new
+agent.
+
+The HTTP listener is off by default: `serve` needs `--enable-listener` and the
+operator's explicit approval before it may be exposed.
+
+    megacook remote-queue serve --enable-listener --state queue.json --port 8789 --token-file tok
+    megacook remote-queue submit --url http://HUB:8789 --token-file tok 'the job'
+    megacook remote-queue status --url http://HUB:8789 --token-file tok
+    megacook remote-queue work --url http://HUB:8789 --token-file tok \
+        --node laptop --worker-id laptop-1 --llm-url http://127.0.0.1:8787/v1 --once
+
+See [docs/multi-rig-queue.md](docs/multi-rig-queue.md) for the API, lease and
+cap rules, and how an existing authenticated listener (the standby gateway)
+can host the queue without opening another port once the operator approves it.
+
 ## Adding another free provider
 
 The five built-in providers are validated against fixed endpoints. To add another

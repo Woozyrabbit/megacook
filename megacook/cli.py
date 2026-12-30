@@ -153,6 +153,10 @@ def main(argv=None):
     oc_submit.add_argument("--workdir")
     oc_submit.add_argument("--out")
     osub.add_parser("status", help="show the opencode worker pool state")
+    rq = sub.add_parser("remote-queue",
+                        help="shared lease-based queue for workers on several rigs (serve | submit | status | job | work)")
+    rq.add_argument("remote_queue_args", nargs=argparse.REMAINDER,
+                    help="arguments for `megacook remote-queue` (try: megacook remote-queue --help)")
     sb = sub.add_parser("selfbuild",
                         help="self-build service: build megacook from a plain request (run | serve | submit | status)")
     sb.add_argument("selfbuild_args", nargs=argparse.REMAINDER,
@@ -214,6 +218,19 @@ def main(argv=None):
             # `vibe check` is pure file inspection; `vibe plan` loads config itself.
             from .vibe.cli import vibe_command
             return vibe_command(args)
+        if args.command == "remote-queue":
+            # Shared multi-rig queue: needs no router config, only a URL/token.
+            from .remote_queue import main as remote_queue_main
+            if not args.remote_queue_args:
+                try:
+                    remote_queue_main(["--help"])
+                except SystemExit:
+                    pass
+                return 2
+            try:
+                return remote_queue_main(args.remote_queue_args)
+            except SystemExit as e:  # argparse --help / usage errors
+                return e.code if isinstance(e.code, int) else 2
         if args.command == "doctor":
             # Read-only diagnosis: reports a broken config instead of failing on it.
             from .doctor import run_cli
