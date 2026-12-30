@@ -368,7 +368,7 @@ def test_tampered_unsigned_and_forged_entries_are_flagged_not_blocked(zcenv, mon
     assert zc._verify_entry(d, jl(d / "timeline.jsonl")[0]) == "unsigned"
 
     capsys.readouterr()
-    assert zc.main(["--dir", str(d), "verify", "--json"]) == 0   # advisory: rc 0 despite BAD-SIG
+    assert zc.main(["--dir", str(d), "verify", "--json"]) == 1   # BAD-SIG fails verify
     counts = json.loads(capsys.readouterr().out)["counts"]
     assert counts == {"signed-ok": 0, "unsigned": 1, "BAD-SIG": 2}
     tl2 = jl(d / "timeline.jsonl")
@@ -376,8 +376,11 @@ def test_tampered_unsigned_and_forged_entries_are_flagged_not_blocked(zcenv, mon
     assert len(flags) == 1 and "BAD-SIG" in flags[0]["text"]
     # tool-authored audit line is unsigned, not sealed under whichever bot holds a key
     assert flags[0]["bot"] == "zc-verify" and "sig" not in flags[0] and "key" not in flags[0]
-    # same state again: no duplicate flag line
-    assert zc.main(["--dir", str(d), "verify"]) == 0
+    # explicit --advisory restores report-only rc 0 (no duplicate flag line)
+    assert zc.main(["--dir", str(d), "verify", "--advisory", "--json"]) == 0
+    capsys.readouterr()
+    # same state again: no duplicate flag line and still non-zero on BAD-SIG
+    assert zc.main(["--dir", str(d), "verify"]) == 1
     assert len([e for e in jl(d / "timeline.jsonl") if e.get("kind") == "verify"]) == 1
     # bad entries do not block new work
     assert zc.main(["--dir", str(d), "claim", "fresh-item", "ok"]) == 0
@@ -421,7 +424,10 @@ def test_explicit_remote_signature_and_rotation(zcenv, monkeypatch):
     board = json.loads((d / "board.json").read_text())["keys"]["atlas"]
     new_fp = board["fingerprint"]
     assert new_fp != fp
-    assert board["retired"] == [{"fingerprint": fp, "at": isot(T0)}]
+    assert board["retired"][0]["fingerprint"] == fp
+    assert board["retired"][0]["pub"] == base64.b64encode(pub).decode()
+    assert board["rotation"]["old_fingerprint"] == fp
+    assert board["rotation"]["new_fingerprint"] == new_fp and board["rotation"]["sig"]
     assert (d / "keys" / f"atlas.{fp}.pub").exists()
     assert os.path.exists(os.path.join(kdir, f"atlas.{fp}.ed25519"))
     assert zc._verify_entry(d, got) == "signed-ok"
@@ -598,3 +604,323 @@ def test_append_signed_ts_must_be_within_5_min_of_clock(zcenv, monkeypatch, caps
         skew = json.loads(capsys.readouterr().out)
         assert zc.main(["--dir", str(d), "append-signed", json.dumps(skew)]) == 12
         assert (d / "timeline.jsonl").read_text() == before
+
+
+# ---------------------------------------------------------------- review fixes (p15-7)
+
+
+def _seed_from_file(bot):
+    raw = open(os.path.join(os.environ["ZC_KEY_DIR"], bot + ".ed25519")).read().strip()
+    return bytes.fromhex(raw)
+
+
+def _b64(raw):
+    return base64.b64encode(raw).decode()
+
+
+def test_retired_key_rejected_for_new_appends_but_history_verifies(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "atlas")
+    assert zc.main(["--dir", str(d), "keygen", "atlas"]) == 0
+    seed_old = _seed_from_file("atlas")
+    pub_old = zc.ed_public(seed_old)
+    fp_old = _fp(pub_old)
+
+    old_entry = {"ts": isot(T0), "bot": "atlas", "kind": "event", "text": "before rotation",
+                 "key": fp_old}
+    old_entry["sig"] = _b64(zc.ed_sign(seed_old, zc.canonical(old_entry)))
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(old_entry)]) == 0
+    capsys.readouterr()
+
+    assert zc.main(["--dir", str(d), "rotate-key", "atlas"]) == 0
+    assert json.loads((d / "board.json").read_text())["keys"]["atlas"]["fingerprint"] != fp_old
+    capsys.readouterr()
+
+    # history still verifies with the retired key; verify has no BAD-SIG
+    assert zc._verify_entry(d, old_entry) == "signed-ok"
+    assert zc._verify_entry(d, old_entry, allow_retired=False) == "RETIRED-KEY"
+    assert zc.main(["--dir", str(d), "verify"]) == 0
+    capsys.readouterr()
+
+    # a NEW append signed by the retired key is refused rc 12, nothing written
+    new_old = {"ts": isot(T0), "bot": "atlas", "kind": "event",
+               "text": "signed by retired key", "key": fp_old}
+    new_old["sig"] = _b64(zc.ed_sign(seed_old, zc.canonical(new_old)))
+    assert zc._verify_entry(d, new_old) == "signed-ok"  # history view of that entry
+    before = (d / "timeline.jsonl").read_text()
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(new_old)]) == 12
+    assert (d / "timeline.jsonl").read_text() == before
+    capsys.readouterr()
+
+    # explicit --key-id/--sig with the retired key is refused at write too
+    exp = {"ts": isot(T0), "bot": "atlas", "kind": "event", "text": "retired explicit",
+           "key": fp_old}
+    exp_sig = _b64(zc.ed_sign(seed_old, zc.canonical(exp)))
+    assert zc.main(["--dir", str(d), "event", "--ts", isot(T0), "--key-id", fp_old,
+                    "--sig", exp_sig, "retired explicit"]) == 12
+    assert (d / "timeline.jsonl").read_text() == before
+    capsys.readouterr()
+
+    # the current key still appends
+    assert zc.main(["--dir", str(d), "event", "after rotation"]) == 0
+    last = jl(d / "timeline.jsonl")[-1]
+    assert zc._verify_entry(d, last) == "signed-ok" and last["key"] != fp_old
+
+
+def test_register_key_requires_proof_and_refuses_reused_or_bare_keys(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "keygen", "bigz"]) == 0
+    seed_bigz = _seed_from_file("bigz")
+    pub_bigz = zc.ed_public(seed_bigz)
+    fp_bigz = _fp(pub_bigz)
+
+    # unproven registration is rejected: no file, no board entry
+    assert zc.main(["--dir", str(d), "register-key", "atlas", pub_bigz.hex()]) == 2
+    assert not (d / "keys" / "atlas.pub").exists()
+    assert "atlas" not in json.loads((d / "board.json").read_text()).get("keys", {})
+    capsys.readouterr()
+
+    # reusing bigz's key as atlas is rejected even with a valid bigz proof
+    msg = zc._registration_message("atlas", fp_bigz)
+    sig = _b64(zc.ed_sign(seed_bigz, msg.encode()))
+    assert zc.main(["--dir", str(d), "register-key", "atlas", pub_bigz.hex(),
+                    "--sig", sig]) == 12
+    assert "atlas" not in json.loads((d / "board.json").read_text()).get("keys", {})
+    capsys.readouterr()
+
+    # fresh key: wrong signer or missing proof rejected, valid proof accepted + recorded
+    seed_atlas = os.urandom(32)
+    pub_atlas = zc.ed_public(seed_atlas)
+    fp_atlas = _fp(pub_atlas)
+    msg = zc._registration_message("atlas", fp_atlas, "nonce-1")
+    wrong = _b64(zc.ed_sign(seed_bigz, msg.encode()))
+    assert zc.main(["--dir", str(d), "register-key", "atlas", pub_atlas.hex(),
+                    "--challenge", "nonce-1", "--sig", wrong]) == 12
+    assert zc.main(["--dir", str(d), "register-key", "atlas", pub_atlas.hex(),
+                    "--challenge", "nonce-1"]) == 2
+    good = _b64(zc.ed_sign(seed_atlas, msg.encode()))
+    assert zc.main(["--dir", str(d), "register-key", "atlas", pub_atlas.hex(),
+                    "--challenge", "nonce-1", "--sig", good]) == 0
+    entry = json.loads((d / "board.json").read_text())["keys"]["atlas"]
+    assert entry["fingerprint"] == fp_atlas
+    assert entry["registration"]["challenge"] == "nonce-1"
+    assert entry["registration"]["sig"] == good
+    capsys.readouterr()
+
+    # atlas can append with its key; someone else holding another key cannot
+    ev = {"ts": isot(T0), "bot": "atlas", "kind": "event", "text": "from atlas",
+          "key": fp_atlas}
+    ev["sig"] = _b64(zc.ed_sign(seed_atlas, zc.canonical(ev)))
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(ev)]) == 0
+    capsys.readouterr()
+    forged = {"ts": isot(T0), "bot": "atlas", "kind": "event", "text": "forged",
+              "key": fp_atlas}
+    forged["sig"] = _b64(zc.ed_sign(seed_bigz, zc.canonical(forged)))
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(forged)]) == 12
+    capsys.readouterr()
+
+    # a bare file dropped into keys/ is not trusted
+    seed_evil = os.urandom(32)
+    pub_evil = zc.ed_public(seed_evil)
+    fp_evil = _fp(pub_evil)
+    (d / "keys" / "sentinel.pub").write_text(base64.b64encode(pub_evil).decode() + "\n")
+    sneaky = {"ts": isot(T0), "bot": "sentinel", "kind": "event", "text": "bare file",
+              "key": fp_evil}
+    sneaky["sig"] = _b64(zc.ed_sign(seed_evil, zc.canonical(sneaky)))
+    assert zc._verify_entry(d, sneaky) == "BAD-SIG"
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(sneaky)]) == 12
+    capsys.readouterr()
+
+    # overwriting a registered bot's pub file does not change trust either
+    (d / "keys" / "atlas.pub").write_text(base64.b64encode(pub_evil).decode() + "\n")
+    tampered = {"ts": isot(T0), "bot": "atlas", "kind": "event", "text": "replacement file",
+                "key": fp_evil}
+    tampered["sig"] = _b64(zc.ed_sign(seed_evil, zc.canonical(tampered)))
+    assert zc._verify_entry(d, tampered) == "BAD-SIG"
+
+
+def test_rotate_key_requires_current_key_signature(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "atlas")
+    assert zc.main(["--dir", str(d), "keygen", "atlas"]) == 0
+    seed_old = _seed_from_file("atlas")
+    fp_old = _fp(zc.ed_public(seed_old))
+    seed_new = os.urandom(32)
+    pub_new = zc.ed_public(seed_new)
+    fp_new = _fp(pub_new)
+    msg = zc._rotation_message("atlas", fp_old, fp_new).encode()
+
+    # no old-key signature -> rejected, nothing rotates
+    assert zc.main(["--dir", str(d), "rotate-key", "atlas", "--new-pub", pub_new.hex()]) == 2
+    board = json.loads((d / "board.json").read_text())["keys"]["atlas"]
+    assert board["fingerprint"] == fp_old and not board.get("retired")
+    capsys.readouterr()
+
+    # signed by the NEW key (wrong signer) -> rejected
+    bad_sig = _b64(zc.ed_sign(seed_new, msg))
+    assert zc.main(["--dir", str(d), "rotate-key", "atlas", "--new-pub", pub_new.hex(),
+                    "--sig", bad_sig]) == 12
+    assert json.loads((d / "board.json").read_text())["keys"]["atlas"]["fingerprint"] == fp_old
+    capsys.readouterr()
+
+    # local rotation with missing or mismatched old private key is rejected
+    priv = os.path.join(os.environ["ZC_KEY_DIR"], "atlas.ed25519")
+    saved = open(priv, "rb").read()
+    os.remove(priv)
+    assert zc.main(["--dir", str(d), "rotate-key", "atlas"]) == 12
+    with open(priv, "w") as f:
+        f.write(os.urandom(32).hex() + "\n")
+    assert zc.main(["--dir", str(d), "rotate-key", "atlas"]) == 12
+    with open(priv, "wb") as f:
+        f.write(saved)
+    capsys.readouterr()
+    assert json.loads((d / "board.json").read_text())["keys"]["atlas"]["fingerprint"] == fp_old
+
+    # valid signature by the current key over the new key rotates
+    good_sig = _b64(zc.ed_sign(seed_old, msg))
+    assert zc.main(["--dir", str(d), "rotate-key", "atlas", "--new-pub", pub_new.hex(),
+                    "--sig", good_sig]) == 0
+    board = json.loads((d / "board.json").read_text())["keys"]["atlas"]
+    assert board["fingerprint"] == fp_new
+    assert board["retired"][-1]["fingerprint"] == fp_old
+    assert board["rotation"]["sig"] == good_sig
+    assert not os.path.exists(priv)  # old private moved aside; new key is held elsewhere
+    assert os.path.exists(os.path.join(os.environ["ZC_KEY_DIR"], f"atlas.{fp_old}.ed25519"))
+    assert any("key rotated for atlas" in (e.get("text") or "")
+               for e in jl(d / "timeline.jsonl"))
+
+
+def test_explicit_signature_verified_and_unsigned_refused_for_registered_bot(
+        zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "atlas")
+    assert zc.main(["--dir", str(d), "keygen", "atlas"]) == 0
+    seed = _seed_from_file("atlas")
+    fp = _fp(zc.ed_public(seed))
+    capsys.readouterr()
+
+    # bogus explicit signature: refused, nothing stored
+    bogus = _b64(os.urandom(64))
+    assert zc.main(["--dir", str(d), "claim", "--ts", isot(T0), "--key-id", fp,
+                    "--sig", bogus, "item-a", "note"]) == 12
+    assert not (d / "claims.jsonl").exists()
+    capsys.readouterr()
+
+    # a valid signature over different text: refused
+    other = {"ts": isot(T0), "bot": "atlas", "item": "item-a", "status": "claimed",
+             "note": "different", "key": fp}
+    sig = _b64(zc.ed_sign(seed, zc.canonical(other)))
+    assert zc.main(["--dir", str(d), "claim", "--ts", isot(T0), "--key-id", fp,
+                    "--sig", sig, "item-a", "note"]) == 12
+    assert not (d / "claims.jsonl").exists()
+    capsys.readouterr()
+
+    # half a pair is a usage error
+    assert zc.main(["--dir", str(d), "event", "--key-id", fp, "hi"]) == 2
+    capsys.readouterr()
+
+    # a valid explicit signature is accepted and stored verbatim
+    ev = {"ts": isot(T0), "bot": "atlas", "kind": "event", "text": "explicit ok", "key": fp}
+    ev["sig"] = _b64(zc.ed_sign(seed, zc.canonical(ev)))
+    assert zc.main(["--dir", str(d), "event", "--ts", isot(T0), "--key-id", fp,
+                    "--sig", ev["sig"], "explicit ok"]) == 0
+    assert jl(d / "timeline.jsonl")[-1] == ev
+    capsys.readouterr()
+
+    # once a bot has a registered key, an unsigned write is refused rc 12
+    os.remove(os.path.join(os.environ["ZC_KEY_DIR"], "atlas.ed25519"))
+    before = (d / "timeline.jsonl").read_text()
+    assert zc.main(["--dir", str(d), "event", "unsigned now"]) == 12
+    assert (d / "timeline.jsonl").read_text() == before
+    capsys.readouterr()
+
+    # a bot with NO registered key may still write unsigned (bootstrap grace)
+    monkeypatch.setenv("ZC_BOT", "sentinel")
+    assert zc.main(["--dir", str(d), "event", "bootstrap unsigned"]) == 0
+    assert "sig" not in jl(d / "timeline.jsonl")[-1]
+
+
+def test_lone_surrogate_does_not_crash_verify_or_brief(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "keygen", "bigz"]) == 0
+    assert zc.main(["--dir", str(d), "event", "good event"]) == 0
+    capsys.readouterr()
+
+    # writes refuse a lone surrogate up front
+    assert zc.main(["--dir", str(d), "event", "bad \ud800 text"]) == 2
+    capsys.readouterr()
+
+    # an adversarial ledger line with a lone surrogate must not crash verify/brief
+    tl = jl(d / "timeline.jsonl")
+    tl[0]["text"] = "tampered \ud800 text"
+    with open(d / "timeline.jsonl", "w", encoding="utf-8") as f:
+        for e in tl:
+            f.write(json.dumps(e, ensure_ascii=True) + "\n")
+    b = json.loads((d / "board.json").read_text())
+    b["bots"].setdefault("bigz", {})["doing"] = "doing \ud800 work"
+    (d / "board.json").write_text(json.dumps(b, ensure_ascii=True))
+
+    assert zc._verify_entry(d, tl[0]) == "BAD-SIG"
+    assert zc.main(["--dir", str(d), "verify", "--json"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["counts"]["BAD-SIG"] == 1
+    assert zc.main(["--dir", str(d), "brief"]) == 0
+    text = capsys.readouterr().out
+    assert "Jarvis brief" in text and "\ud800" not in text
+
+
+def test_small_order_ed25519_keys_are_rejected(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    ident = b"\x01" + b"\x00" * 31
+    assert not zc._valid_pub(ident)
+    forged_sig = ident + b"\x00" * 32
+    # A = R = identity, S = 0 would previously verify any message
+    assert not zc.ed_verify(ident, b"any message", forged_sig)
+    assert not zc.ed_verify(ident, b"", forged_sig)
+
+    # order-2 point (y = -1 mod p) is small-order too
+    p = 2 ** 255 - 19
+    neg1 = (p - 1).to_bytes(32, "little")
+    assert zc._ed_decode(neg1) is not None
+    assert not zc._valid_pub(neg1)
+
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "keygen", "bigz"]) == 0
+    capsys.readouterr()
+    assert zc.main(["--dir", str(d), "register-key", "atlas", ident.hex(),
+                    "--sig", _b64(forged_sig)]) == 2
+    assert "atlas" not in json.loads((d / "board.json").read_text())["keys"]
+
+    # a normal key still verifies
+    seed = _seed_from_file("bigz")
+    pub = zc.ed_public(seed)
+    sig = zc.ed_sign(seed, b"msg")
+    assert zc.ed_verify(pub, b"msg", sig)
+
+
+def test_flag_verify_lock_prevents_duplicate_audit_lines(zcenv, monkeypatch):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "sentinel")
+    assert zc.main(["--dir", str(d), "event", "unsigned"]) == 0
+    results, counts = zc._verify_counts(d)
+    assert counts == {"signed-ok": 0, "unsigned": 1, "BAD-SIG": 0}
+    barrier = threading.Barrier(6)
+    errors = []
+
+    def run():
+        try:
+            barrier.wait(timeout=5)
+            zc._flag_verify(d, results, counts)
+        except Exception as e:  # pragma: no cover - failure path
+            errors.append(e)
+
+    ts = [threading.Thread(target=run) for _ in range(6)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert not errors
+    audit = [e for e in jl(d / "timeline.jsonl") if e.get("kind") == "verify"]
+    assert len(audit) == 1
