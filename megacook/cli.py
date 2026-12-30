@@ -6,6 +6,8 @@ import fcntl
 import json
 import logging
 import sys
+import uuid
+from pathlib import Path
 
 from . import __version__
 from .config import ConfigError, config_path, load, state_dir
@@ -41,6 +43,53 @@ def _service_health(cfg, store):
         "autoscaler": report["autoscaler"]["status"],
         "quota": report["quota"]["status"],
     }
+
+
+def _opencode(cfg, args):
+    """megacook opencode ... - Zen free models as `opencode run` CLI workers."""
+    from .opencode_workers import WorkerPool, discover_models, resolve_models
+    from .store import Store
+
+    oc = cfg["opencode_workers"]
+    if args.opencode_command == "models":
+        models = resolve_models(oc["models"], discover_models(oc["bin"]))
+        for name in models:
+            print(name)
+        return 0
+    pool = WorkerPool(cfg, Store(cfg))
+    if args.opencode_command == "run":
+        if args.timeout:
+            pool.job_timeout = float(args.timeout)
+        job = {"id": "cli-" + uuid.uuid4().hex[:10], "prompt": args.prompt}
+        for key in ("model", "workdir"):
+            value = getattr(args, key, None)
+            if value:
+                job[key] = value
+        record = pool.run_job(job)
+        if args.json:
+            print(json.dumps(record, indent=2))
+        elif record.get("success"):
+            print(Path(record["answer_file"]).read_text(encoding="utf-8"))
+        else:
+            print(f"megacook: opencode worker failed: {record.get('error')}", file=sys.stderr)
+        return 0 if record.get("success") else 1
+    if args.opencode_command == "submit":
+        fields = {"prompt": args.prompt, "id": args.id, "model": args.model,
+                  "workdir": args.workdir, "out": args.out}
+        print(pool.enqueue({k: v for k, v in fields.items() if v})["id"])
+        return 0
+    if args.opencode_command == "pool":
+        if args.queue:
+            pool.queue_file = Path(args.queue).expanduser()
+        if args.once:
+            print(json.dumps(pool.run_once(max_jobs=args.max_jobs, desired=args.workers), indent=2))
+            return 0
+        pool.run_forever(max_jobs=args.max_jobs)
+        return 0
+    if args.opencode_command == "status":
+        print(json.dumps(pool.summary(), indent=2))
+        return 0
+    return 2
 
 
 def main(argv=None):
@@ -80,6 +129,27 @@ def main(argv=None):
                     help="merge | code | config | secrets | install | command | checkpoint")
     sg.add_argument("--text", help="artifact text")
     sg.add_argument("--file", action="append", default=[], help="artifact file (repeatable)")
+    oc = sub.add_parser("opencode", help="run opencode CLI workers on Zen free models")
+    osub = oc.add_subparsers(dest="opencode_command", required=True)
+    osub.add_parser("models", help="list the live opencode/* Zen free models the adapter can use")
+    oc_run = osub.add_parser("run", help="run one prompt as an opencode worker")
+    oc_run.add_argument("prompt")
+    oc_run.add_argument("--model", help="opencode/<id> (default: next Zen free model in rotation)")
+    oc_run.add_argument("--workdir", help="working directory for the worker")
+    oc_run.add_argument("--timeout", type=float, help="seconds before the worker is killed")
+    oc_run.add_argument("--json", action="store_true", help="print the JSON result record")
+    oc_pool = osub.add_parser("pool", help="drain the opencode job queue with concurrent workers")
+    oc_pool.add_argument("--once", action="store_true", help="drain the queue once and exit")
+    oc_pool.add_argument("--workers", type=int, help="concurrency for this run")
+    oc_pool.add_argument("--queue", help="queue JSONL file override")
+    oc_pool.add_argument("--max-jobs", type=int, help="stop after this many jobs")
+    oc_submit = osub.add_parser("submit", help="append a job to the opencode queue")
+    oc_submit.add_argument("prompt")
+    oc_submit.add_argument("--id")
+    oc_submit.add_argument("--model")
+    oc_submit.add_argument("--workdir")
+    oc_submit.add_argument("--out")
+    osub.add_parser("status", help="show the opencode worker pool state")
     # Accept --config before or after the subcommand.
     args_in = list(sys.argv[1:] if argv is None else argv)
     for i, value in enumerate(list(args_in)):
@@ -118,6 +188,8 @@ def main(argv=None):
                 print(SPLIT_BRAIN_WARNING)
             print("configuration OK")
             return 0
+        if args.command == "opencode":
+            return _opencode(cfg, args)
         if args.command == "record-crash":
             from .crashlog import record_crash
             path = record_crash(cfg, args.unit)

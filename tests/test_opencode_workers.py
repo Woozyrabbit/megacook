@@ -1,0 +1,348 @@
+"""Tests for the OpenCode CLI worker adapter (Zen free models, opencode run)."""
+
+import json
+import threading
+import time
+import tomllib
+
+import pytest
+
+from megacook import cli
+from megacook.autoscaler import make_adapter
+from megacook.config import DEFAULT_TEMPLATE, ConfigError, validate
+from megacook.opencode_workers import (
+    STATE_FILE, DESIRED_FILE, OpenCodeWorkerAdapter, WorkerPool, WorkerResult,
+    discover_models, parse_events, resolve_models, run_worker,
+)
+
+
+def fake_bin(tmp_path, body, name="fake-opencode"):
+    path = tmp_path / name
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+    return str(path)
+
+
+MODELS_OUT = (
+    "printf '%s\\n' 'opencode/big-pickle' 'opencode/deepseek-v4.1-flash-free' "
+    "'opencode-go/beam-contributor' 'openrouter/z-ai/glm-5.3:free' 'opencode/iceman-free'\n"
+)
+
+EVENTS_OUT = (
+    "printf '%s\\n' "
+    "'{\"type\":\"step_start\",\"sessionID\":\"ses_1\"}' "
+    "'{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"ZEN_OK\"}}' "
+    "'{\"type\":\"step_finish\",\"sessionID\":\"ses_1\",\"part\":{\"reason\":\"stop\","
+    "\"tokens\":{\"total\":30,\"input\":20,\"output\":5,\"reasoning\":0,\"cache\":{\"write\":0,\"read\":5}},"
+    "\"cost\":0}}'\n"
+)
+
+
+def test_discover_models_reads_only_opencode_prefix(tmp_path):
+    b = fake_bin(tmp_path, MODELS_OUT)
+    assert discover_models(b) == ["big-pickle", "deepseek-v4.1-flash-free", "iceman-free"]
+
+
+def test_discover_models_missing_binary_is_an_error(tmp_path):
+    with pytest.raises(ValueError, match="opencode binary not found"):
+        discover_models(str(tmp_path / "nope"))
+
+
+def test_resolve_models_default_priority_then_rest():
+    discovered = ["iceman-free", "muse-ember-1.1-free", "big-pickle", "deepseek-v4.1-flash-free"]
+    models = resolve_models((), discovered)
+    assert models == [
+        "opencode/deepseek-v4.1-flash-free", "opencode/big-pickle", "opencode/iceman-free",
+        "opencode/muse-ember-1.1-free",
+    ]
+
+
+def test_resolve_models_refuses_metered_and_unknown_ids():
+    discovered = ["big-pickle"]
+    with pytest.raises(ValueError, match="Zen free model id"):
+        resolve_models(["opencode-go/beam-contributor"], discovered)
+    with pytest.raises(ValueError, match="Zen free model id"):
+        resolve_models(["openrouter/z-ai/glm-5.3:free"], discovered)
+    with pytest.raises(ValueError, match="not in the live"):
+        resolve_models(["opencode/gone-free"], discovered)
+    with pytest.raises(ValueError, match="no opencode/\\*"):
+        resolve_models((), [])
+
+
+def test_resolve_models_configured_order_and_dedupe():
+    discovered = ["big-pickle", "iceman-free"]
+    assert resolve_models(["opencode/iceman-free", "opencode/big-pickle",
+                           "opencode/iceman-free"], discovered) == [
+        "opencode/iceman-free", "opencode/big-pickle"]
+
+
+def test_parse_events_sums_tokens_and_text():
+    lines = [
+        {"type": "text", "part": {"type": "text", "text": "first"}},
+        {"type": "step_finish", "sessionID": "ses_a", "part": {
+            "tokens": {"total": 10, "input": 7, "output": 3, "reasoning": 0,
+                       "cache": {"write": 0, "read": 2}}, "cost": 0}},
+        {"type": "text", "part": {"type": "text", "text": "second"}},
+        {"type": "step_finish", "sessionID": "ses_a", "part": {
+            "tokens": {"total": 5, "input": 4, "output": 1, "reasoning": 1,
+                       "cache": {"write": 1, "read": 0}}, "cost": 0}},
+    ]
+    parsed = parse_events("\n".join(json.dumps(x) for x in lines) + "\nnot json\n")
+    assert parsed["text"] == "first\nsecond"
+    assert parsed["tokens"] == {"total": 15, "input": 11, "output": 4, "reasoning": 1,
+                                "cache_read": 2, "cache_write": 1}
+    assert parsed["session_id"] == "ses_a" and parsed["steps"] == 2
+
+
+def test_run_worker_parses_success_and_writes_answer(tmp_path):
+    b = fake_bin(tmp_path, EVENTS_OUT)
+    answer = tmp_path / "answer.md"
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, answer_file=str(answer))
+    assert result.success and result.rc == 0 and result.text == "ZEN_OK"
+    assert result.tokens["total"] == 30 and result.cost == 0.0
+    assert result.session_id == "ses_1" and result.error is None
+    assert answer.read_text() == "ZEN_OK"
+
+
+def test_run_worker_detects_rate_limit_and_retry_after(tmp_path):
+    b = fake_bin(tmp_path, "echo 'Error: 429 rate limit exceeded; retry-after: 45' >&2\nexit 1\n")
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work", opencode_bin=b)
+    assert not result.success and result.rate_limited and result.retry_after == 45.0
+    assert "429" in (result.error or "")
+
+
+def test_run_worker_timeout_kills_process_group(tmp_path):
+    b = fake_bin(tmp_path, "sleep 30\n")
+    started = time.monotonic()
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=0.4)
+    assert result.timed_out and not result.success and result.rc == -9
+    assert time.monotonic() - started < 10
+
+
+def test_run_worker_refuses_non_free_model():
+    with pytest.raises(ValueError, match="Zen free model id"):
+        run_worker("opencode-go/beam-contributor", "hi", "/tmp", opencode_bin="/bin/false")
+
+
+class FakeRunner:
+    def __init__(self, tokens=30, fail_models=(), rate_limited=False, sleep=0.0):
+        self.tokens = tokens
+        self.fail_models = set(fail_models)
+        self.rate_limited = rate_limited
+        self.sleep = sleep
+        self.calls = []
+        self.active = 0
+        self.peak = 0
+        self.lock = threading.Lock()
+
+    def __call__(self, model, prompt, workdir, **kw):
+        with self.lock:
+            self.calls.append((model, prompt, workdir))
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        if self.sleep:
+            time.sleep(self.sleep)
+        with self.lock:
+            self.active -= 1
+        toks = {"total": self.tokens, "input": self.tokens - 10, "output": 10,
+                "reasoning": 0, "cache_read": 0, "cache_write": 0}
+        if self.rate_limited:
+            return WorkerResult(model=model, success=False, rc=1, seconds=0.1,
+                                error="HTTP 429 rate limit", rate_limited=True,
+                                retry_after=45.0, tokens=toks)
+        if model in self.fail_models:
+            return WorkerResult(model=model, success=False, rc=1, seconds=0.1,
+                                error="upstream exploded", tokens=toks)
+        return WorkerResult(model=model, success=True, rc=0, seconds=0.1,
+                            text="ANSWER:" + prompt, tokens=toks)
+
+
+DISCOVERED = ["deepseek-v4.1-flash-free", "big-pickle", "flint-v1.1-free"]
+
+
+def make_pool(cfg, store=None, runner=None, clock=time.time, sleep=None):
+    pool = WorkerPool(cfg, store, runner=runner, discover=lambda b: list(DISCOVERED),
+                      sleep=sleep or (lambda s: None), clock=clock)
+    return pool
+
+
+def test_pool_drains_queue_concurrently_and_records_usage(cfg, store):
+    runner = FakeRunner(tokens=30, sleep=0.05)
+    pool = make_pool(cfg, store, runner)
+    for i in range(6):
+        pool.enqueue({"id": f"job-{i}", "prompt": f"prompt {i}"})
+    assert pool.queue_depth() == 6
+    summary = pool.run_once(desired=3)
+    assert summary["ran"] == 6 and summary["succeeded"] == 6
+    assert runner.peak == 3, f"expected 3 concurrent workers, peaked at {runner.peak}"
+    assert pool.queue_depth() == 0
+    # every attempt is a usage row under opencode/<id> so megacook usage / stats see them
+    usage = store.usage_summary()
+    assert usage["requests"] == 6 and usage["successful"] == 6
+    assert usage["total_tokens"] == 180 and usage["prompt_tokens"] == 120
+    assert usage["completion_tokens"] == 60
+    ok_rows = {k: v for k, v in usage["by_model"].items() if k.startswith("opencode/")}
+    assert sum(v["requests"] for v in ok_rows.values()) == 6
+    state = json.loads((pool.state_dir / STATE_FILE).read_text())
+    assert state["jobs"] == {"done": 6, "failed": 0}
+    assert state["tokens"]["total"] == 180 and state["running"] == 0
+    assert len((pool.state_dir / "opencode_jobs.jsonl").read_text().splitlines()) == 6
+    # answer file lands in the job workdir
+    answer = pool.state_dir / "opencode-jobs" / "job-0" / "opencode-answer.md"
+    assert answer.read_text() == "ANSWER:prompt 0"
+
+
+def test_pool_rotates_models_and_retries_on_next_model(cfg, store):
+    # the first scheduled model fails once, the retry must use a different model
+    runner = FakeRunner(tokens=11, fail_models={"opencode/deepseek-v4.1-flash-free"})
+    pool = make_pool(cfg, store, runner)
+    pool.enqueue({"id": "j1", "prompt": "hello"})
+    record = pool.run_job(pool.claim_job())
+    assert record["success"] is True
+    models = [a["model"] for a in record["attempts"]]
+    assert models == ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle"]
+    assert [a["success"] for a in record["attempts"]] == [False, True]
+    usage = store.usage_summary()
+    assert usage["requests"] == 2 and usage["successful"] == 1
+
+
+def test_pool_backs_off_shared_bucket_on_429_and_leaves_queue(cfg, store):
+    now = [1000.0]
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(round(seconds, 1))
+        now[0] += seconds
+
+    runner = FakeRunner(rate_limited=True)
+    pool = make_pool(cfg, store, runner, clock=lambda: now[0], sleep=sleep)
+    for i in range(4):
+        pool.enqueue({"id": f"b-{i}", "prompt": "p"})
+    summary = pool.run_once(max_jobs=2, desired=1)
+    # the first job's two attempts both hit 429; the pool then stops claiming and
+    # leaves the rest queued rather than hammering the per-IP limit
+    assert summary["ran"] == 1 and summary["succeeded"] == 0
+    assert pool.queue_depth() == 3
+    state = json.loads((pool.state_dir / STATE_FILE).read_text())
+    assert state["backoff_until"] > now[0]
+    assert state["rate_limit_streak"] >= 1
+    assert pool._backoff_remaining() > 0
+    assert any(s >= 30 for s in sleeps), sleeps  # waited out the backoff between attempts
+    # the rate limit is recorded in megacook's own store, keyed to the shared provider
+    assert store.rate_limit_summary()["total"] >= 1
+    assert "opencode/" in "".join(store.rate_limit_summary()["by_model"])
+    # after the backoff passes, the same pool drains the rest
+    now[0] = state["backoff_until"] + 1
+    runner.rate_limited = False
+    done = pool.run_once(max_jobs=2, desired=1)
+    assert done["succeeded"] == 2 and pool.queue_depth() == 1
+    rest = pool.run_once(desired=1)
+    assert rest["succeeded"] == 1 and pool.queue_depth() == 0
+
+
+def test_pool_honours_desired_file_from_adapter(cfg, store):
+    runner = FakeRunner(tokens=7, sleep=0.05)
+    pool = make_pool(cfg, store, runner)
+    (pool.state_dir / DESIRED_FILE).write_text(json.dumps({"desired": 2, "ts": time.time()}))
+    for i in range(5):
+        pool.enqueue({"id": f"d-{i}", "prompt": "p"})
+    summary = pool.run_once()
+    assert summary["ran"] == 5 and summary["desired"] == 2
+    assert runner.peak <= 2
+
+
+def test_pool_records_invalid_queue_line_as_failed_job(cfg, store):
+    runner = FakeRunner()
+    pool = make_pool(cfg, store, runner)
+    pool.queue_file.parent.mkdir(parents=True, exist_ok=True)
+    pool.queue_file.write_text("not json at all\n")
+    summary = pool.run_once(desired=1)
+    assert summary["ran"] == 1 and summary["succeeded"] == 0
+    assert summary["jobs"]["failed"] == 1 and runner.calls == []
+
+
+def test_pool_parallel_claims_and_state_writes_do_not_race(cfg, store):
+    # regression: concurrent jobs used to collide on the shared snapshot tmp file
+    # and one worker crashed before it ever ran (live smoke: 8 launched, 7 records)
+    runner = FakeRunner(tokens=5, sleep=0.02)
+    pool = make_pool(cfg, store, runner)
+    for i in range(24):
+        pool.enqueue({"id": f"p-{i}", "prompt": f"task {i}"})
+    summary = pool.run_once(desired=8)
+    assert summary["ran"] == 24 and summary["succeeded"] == 24
+    assert summary["jobs"] == {"done": 24, "failed": 0}
+    lines = (pool.state_dir / "opencode_jobs.jsonl").read_text().splitlines()
+    assert len(lines) == 24
+    assert runner.peak == 8
+
+
+def test_adapter_protocol_reads_queue_state_and_sets_desired(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    adapter = OpenCodeWorkerAdapter({"state_dir": str(state), "max_workers": 6})
+    assert adapter.queue_depth() == 0 and adapter.current_workers() == 0
+    (state / "opencode_queue.jsonl").write_text('{"prompt":"a"}\n\n{"prompt":"b"}\n{"prompt":"c"}\n')
+    assert adapter.queue_depth() == 3
+    (state / STATE_FILE).write_text(json.dumps({"updated": time.time(), "running": 4}))
+    assert adapter.current_workers() == 4
+    (state / STATE_FILE).write_text(json.dumps({"updated": 1, "running": 4}))  # stale snapshot
+    assert adapter.current_workers() == 0
+    adapter.set_workers(5)
+    assert json.loads((state / DESIRED_FILE).read_text())["desired"] == 5
+    adapter.set_workers(99)
+    assert json.loads((state / DESIRED_FILE).read_text())["desired"] == 6
+
+
+def test_autoscaler_plugin_resolves_opencode_adapter(tmp_path, cfg):
+    cfg["autoscaler"]["adapter"] = {"type": "plugin",
+                                    "plugin": "megacook.opencode_workers:OpenCodeWorkerAdapter"}
+    cfg["autoscaler"]["state_dir"] = str(tmp_path / "adapter-state")
+    adapter = make_adapter(cfg)
+    assert isinstance(adapter, OpenCodeWorkerAdapter)
+    path = tmp_path / "adapter-state" / "opencode_queue.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"prompt":"x"}\n{"prompt":"y"}\n')
+    assert adapter.queue_depth() == 2
+    adapter.set_workers(3)
+    assert json.loads((path.parent / DESIRED_FILE).read_text())["desired"] == 3
+
+
+def test_config_defaults_and_metered_model_refusal():
+    with DEFAULT_TEMPLATE.open("rb") as fh:
+        cfg = validate(tomllib.load(fh))
+    ow = cfg["opencode_workers"]
+    assert ow["bin"] == "opencode" and ow["models"] == [] and ow["max_concurrency"] == 8
+    with DEFAULT_TEMPLATE.open("rb") as fh:
+        bad = tomllib.load(fh)
+    bad["opencode_workers"] = {"models": ["opencode-go/beam-contributor"]}
+    with pytest.raises(ConfigError, match="Zen free model id"):
+        validate(bad)
+    with DEFAULT_TEMPLATE.open("rb") as fh:
+        good = tomllib.load(fh)
+    good["opencode_workers"] = {"models": ["opencode/big-pickle", "opencode/deepseek-v4.1-flash-free"]}
+    assert validate(good)["opencode_workers"]["models"] == [
+        "opencode/big-pickle", "opencode/deepseek-v4.1-flash-free"]
+
+
+def test_cli_opencode_models_and_run(monkeypatch, capsys, cfg, store, tmp_path):
+    import megacook.store as store_mod
+    cfg["opencode_workers"]["bin"] = fake_bin(tmp_path, MODELS_OUT + "\n" + EVENTS_OUT)
+    monkeypatch.setattr(cli, "load", lambda path: cfg)
+    monkeypatch.setattr(store_mod, "Store", lambda c: store)
+    assert cli.main(["--config", "/nonexistent", "opencode", "models"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines == ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle",
+                     "opencode/iceman-free"]
+    assert cli.main(["--config", "/nonexistent", "opencode", "run", "hello"]) == 0
+    assert "ZEN_OK" in capsys.readouterr().out
+    assert cli.main(["--config", "/nonexistent", "opencode", "run", "hello", "--json"]) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert record["success"] is True and record["attempts"][0]["tokens"]["total"] == 30
+    assert store.usage_summary()["requests"] == 2
+    assert cli.main(["--config", "/nonexistent", "opencode", "submit", "queued job"]) == 0
+    job_id = capsys.readouterr().out.strip()
+    assert job_id
+    assert cli.main(["--config", "/nonexistent", "opencode", "status"]) == 0
+    assert "queue_depth" in capsys.readouterr().out

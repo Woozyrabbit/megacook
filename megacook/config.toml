@@ -367,3 +367,21 @@ watchdog_interval_seconds = 10
 [alert]
 hook = ""
 timeout_seconds = 15
+
+[opencode_workers]
+# Zen free models (`opencode/*`) run as `opencode run` CLI worker processes —
+# the raw Zen API refuses them with 403 FreeTierError, the CLI is the free route.
+# Only opencode/<id> ids are accepted here; metered opencode-go ids are refused.
+bin = "opencode"
+models = []
+queue_file = ""
+# Measured on this rig 30 Dec: 8 concurrent short jobs on 8 different free
+# models, 8/8 OK in 8.2s wall, no 429. The free tier is a per-IP limit shared
+# by every worker on the rig, so the pool cools as one bucket on the first 429.
+max_concurrency = 8
+job_timeout_seconds = 900
+max_attempts = 2
+backoff_base_seconds = 30
+backoff_max_seconds = 600
+poll_seconds = 2
+retry_delay_seconds = 1
