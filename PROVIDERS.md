@@ -14,7 +14,7 @@ Limits count megacook requests only. If other applications use the same free acc
 
 OpenRouter and Nous model IDs must end in `:free`. Every model must be explicitly listed with `free = true`. For Groq, Cloudflare and Gemini, confirm that any newly added model is available on the free plan. New Cloudflare models also need Neuron pricing in their configuration.
 
-Other OpenAI-compatible free tiers can be added in configuration with an optional `[extra_providers]` table mapping a provider name to its `https` base URL, plus a matching `[providers.<name>]` block. The provider's `base_url` must equal the declared URL (trailing slash ignored); extra providers cannot redefine a built-in name, and every model still requires `free = true`. The `:free` suffix rule applies only to OpenRouter and Nous. See the README for an example.
+Other OpenAI-compatible free tiers can be added in configuration with an optional `[extra_providers]` table mapping a provider name to its `https` base URL, plus a matching `[providers.<name>]` block. The provider's `base_url` must equal the declared URL (trailing slash ignored); extra providers cannot redefine a built-in name and the hard paid deny applies to them too (a paid provider such as Nous is refused whether declared as a built-in or as an extra), and every model still requires `free = true`. The `:free` suffix rule applies only to OpenRouter and Nous. See the README for an example.
 
 Per-provider reset settings: `reset_timezone` and `reset_time` (HH:MM). Default when omitted: UTC 00:00.
 

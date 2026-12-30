@@ -22,6 +22,11 @@ OFFICIAL = {
 
 EXTRA_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
+# Hard paid deny: a provider refused even when a ":free"-named model is declared.
+# "upstage/solar-mini-4-5:free" billed Nous's paid balance on 29 Dec, so a
+# ":free" name is not proof. [extra_providers] cannot declare these either.
+PAID_PROVIDERS = frozenset({"nous"})
+
 
 class ConfigError(ValueError):
     pass
@@ -129,6 +134,8 @@ def _extra_providers(cfg: dict) -> dict:
     for name, base in extra.items():
         if not isinstance(name, str) or not EXTRA_NAME.fullmatch(name):
             raise ConfigError(f"extra_providers: invalid provider name {name!r}")
+        if name in PAID_PROVIDERS:
+            raise ConfigError(f"extra_providers: {name} is a paid provider and is refused")
         if name in OFFICIAL:
             raise ConfigError(f"extra_providers: {name} is a built-in provider and cannot be redefined")
         if not isinstance(base, str):

@@ -318,6 +318,25 @@ def test_extra_provider_rejects_unsafe_settings(cfg, change):
         validate(cfg)
 
 
+def test_extra_provider_refuses_paid_provider_name(cfg, monkeypatch):
+    # The hard paid deny follows [extra_providers] too: even when a paid provider is
+    # not a built-in (as once the free allowlist drops Nous from OFFICIAL), declaring
+    # it as an extra must not admit it.
+    from megacook import config as config_mod
+
+    monkeypatch.delitem(config_mod.OFFICIAL, "nous")
+    extra_cfg(cfg)
+    cfg["extra_providers"]["nous"] = "https://inference-api.nousresearch.com/v1"
+    cfg["providers"]["nous"] = {
+        "enabled": True,
+        "base_url": "https://inference-api.nousresearch.com/v1",
+        "api_key_env": "NOUS_API_KEY",
+        "models": [{"id": "upstage/solar-mini-4-5:free", "free": True, "rpm": 5, "daily": 30}],
+    }
+    with pytest.raises(ConfigError, match="paid provider"):
+        validate(cfg)
+
+
 def test_extra_provider_routes_through_router(cfg, store, upstream, env):
     extra_cfg(cfg)
     only(cfg, "zai")
