@@ -199,9 +199,11 @@ def main(argv=None):
                           f"{fmt(r['p50_latency_seconds']):>7} {fmt(r['p95_latency_seconds']):>7} "
                           f"{r['requests']:4d}  {('?' if r['available'] is None else str(r['available'])):9s}  {err}")
         elif args.command == "usage":
-            data = live_or_local(cfg, router).get("usage") or {}
+            live = live_or_local(cfg, router)
+            data = live.get("usage") or {}
+            tasks = live.get("tasks") or {}
             if args.json:
-                print(json.dumps(data, indent=2))
+                print(json.dumps({"usage": data, "tasks": tasks}, indent=2))
             else:
                 empty = {**{k: 0 for k in ("requests", "successful", "total_tokens", "prompt_tokens",
                                            "completion_tokens", "reasoning_tokens", "cached_tokens")},
@@ -219,6 +221,22 @@ def main(argv=None):
                 line("TOTAL", data)
                 for name, row in sorted((data.get("by_model") or {}).items()):
                     line(name, row)
+                if tasks:
+                    print()
+                    print(f"{'TASKS':55} {'TASKS':>7} {'OK':>7} {'REQS':>7} {'REQ/OK':>8} "
+                          f"{'RETRY/OK':>8} {'TOKENS':>11}")
+
+                    def trow(name, row):
+                        def f(v):
+                            return "-" if v is None else f"{v:.2f}"
+                        print(f"{name:55} {row.get('tasks', 0):7d} {row.get('successful', 0):7d} "
+                              f"{row.get('requests', 0):7d} {f(row.get('requests_per_successful_task')):>8} "
+                              f"{f(row.get('retries_per_successful_task')):>8} "
+                              f"{row.get('total_tokens', 0):11d}")
+
+                    trow("ALL", tasks)
+                    for name, row in sorted((tasks.get("by_role") or {}).items()):
+                        trow(name, row)
         return 0
     except (ConfigError, OSError, ValueError) as e:
         print(f"megacook: {e}", file=sys.stderr)

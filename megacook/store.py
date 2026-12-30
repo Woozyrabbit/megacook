@@ -98,8 +98,24 @@ class Store:
             db.execute("""CREATE TABLE IF NOT EXISTS usage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL, ts REAL NOT NULL,
                 success INTEGER NOT NULL, prompt_tokens INTEGER, completion_tokens INTEGER,
-                total_tokens INTEGER, reasoning_tokens INTEGER, cached_tokens INTEGER)""")
+                total_tokens INTEGER, reasoning_tokens INTEGER, cached_tokens INTEGER,
+                task_id TEXT, role TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS usage_model ON usage(model, id)")
+            columns = {r[1] for r in db.execute("PRAGMA table_info(usage)")}
+            for name in ("task_id", "role"):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE usage ADD COLUMN {name} TEXT")
+            db.execute("""CREATE TABLE IF NOT EXISTS tasks (
+                task_id TEXT PRIMARY KEY, ts REAL NOT NULL, success INTEGER NOT NULL, role TEXT)
+                """)
+            db.execute("""CREATE TABLE IF NOT EXISTS task_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+                task_id TEXT NOT NULL, req_hash TEXT NOT NULL)
+                """)
+            db.execute("""CREATE TABLE IF NOT EXISTS prefix_changes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+                scope TEXT NOT NULL, reasons TEXT NOT NULL)
+                """)
             db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         if not initialised:
             self._write_marker(marker)
@@ -225,21 +241,23 @@ class Store:
                 (target, until, failures))
         return until - now
 
-    def record(self, provider, mid, success, latency, error=None, usage=None):
+    def record(self, provider, mid, success, latency, error=None, usage=None,
+               task_id=None, role=None):
         key = model_key(provider, mid)
         with self.tx() as db:
             db.execute("INSERT INTO events(model,ts,success,latency,error) VALUES(?,?,?,?,?)",
                        (key, self.clock(), int(success), max(0.0, latency), error))
             db.execute("""DELETE FROM events WHERE model=? AND id NOT IN
                 (SELECT id FROM events WHERE model=? ORDER BY id DESC LIMIT 200)""", (key, key))
-            if usage is not None:
+            if usage is not None or task_id is not None:
                 try:
                     db.execute("""INSERT INTO usage(model,ts,success,prompt_tokens,completion_tokens,
-                        total_tokens,reasoning_tokens,cached_tokens) VALUES(?,?,?,?,?,?,?,?)""",
+                        total_tokens,reasoning_tokens,cached_tokens,task_id,role)
+                        VALUES(?,?,?,?,?,?,?,?,?,?)""",
                                (key, self.clock(), int(success),
-                                usage.get("prompt_tokens"), usage.get("completion_tokens"),
-                                usage.get("total_tokens"), usage.get("reasoning_tokens"),
-                                usage.get("cached_tokens")))
+                                (usage or {}).get("prompt_tokens"), (usage or {}).get("completion_tokens"),
+                                (usage or {}).get("total_tokens"), (usage or {}).get("reasoning_tokens"),
+                                (usage or {}).get("cached_tokens"), task_id, role))
                     # Keep the table bounded; aggregates cover the retained window.
                     db.execute("DELETE FROM usage WHERE id <= (SELECT MAX(id) FROM usage) - 50000")
                 except Exception:  # noqa: BLE001 - usage is best-effort, never fails a completion
@@ -313,15 +331,25 @@ class Store:
         return result
 
     def usage_summary(self):
-        """Aggregate upstream-reported token usage (all retained rows)."""
+        """Aggregate upstream-reported token usage (all retained rows).
+
+        Rows with no usage block (a stream that did not ask for include_usage)
+        are counted in requests and no_usage, and excluded from the
+        tokens_per_success denominator so they do not silently dilute it.
+        no_usage counts every recorded row with NULL total_tokens, including
+        failed upstream attempts, not only successful calls.
+        """
         fields = ("prompt_tokens", "completion_tokens", "total_tokens",
                   "reasoning_tokens", "cached_tokens")
         sums = ", ".join(
             f"COALESCE(SUM(CASE WHEN success=1 THEN {f} ELSE 0 END),0) AS {f}" for f in fields)
+        extras = (", COALESCE(SUM(CASE WHEN total_tokens IS NULL THEN 1 ELSE 0 END),0) AS no_usage, "
+                  "COALESCE(SUM(CASE WHEN success=1 AND total_tokens IS NOT NULL THEN 1 ELSE 0 "
+                  "END),0) AS measured_success")
         query = ("SELECT COUNT(*) AS requests, COALESCE(SUM(success),0) AS successful, "
-                 + sums + " FROM usage")
+                 + sums + extras + " FROM usage")
         grouped = ("SELECT model, COUNT(*) AS requests, COALESCE(SUM(success),0) AS successful, "
-                   + sums + " FROM usage GROUP BY model ORDER BY model")
+                   + sums + extras + " FROM usage GROUP BY model ORDER BY model")
         with self.tx() as db:
             total = db.execute(query).fetchone()
             models = {}
@@ -333,12 +361,117 @@ class Store:
 
     @staticmethod
     def _usage_row(row, fields):
-        out = {"requests": int(row["requests"]), "successful": int(row["successful"])}
+        out = {"requests": int(row["requests"]), "successful": int(row["successful"]),
+               "no_usage": int(row["no_usage"])}
         for f in fields:
             out[f] = int(row[f])
-        out["tokens_per_success"] = (round(out["total_tokens"] / out["successful"], 1)
-                                     if out["successful"] else None)
+        measured = int(row["measured_success"])
+        out["tokens_per_success"] = (round(out["total_tokens"] / measured, 1)
+                                     if measured else None)
         return out
+
+    def record_task(self, task_id, success, role=None):
+        """Record a client-reported task outcome (POST /v1/megacook/task)."""
+        with self.tx() as db:
+            db.execute("""INSERT INTO tasks(task_id,ts,success,role) VALUES(?,?,?,?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    ts=excluded.ts, success=excluded.success,
+                    role=COALESCE(excluded.role, tasks.role)""",
+                       (task_id, self.clock(), int(success), role))
+            # Keep the table bounded like usage/task_requests/prefix_changes.
+            db.execute("DELETE FROM tasks WHERE rowid <= (SELECT MAX(rowid) FROM tasks) - 50000")
+
+    def task_summary(self):
+        """Success and cost per reported task, overall and by role.
+
+        Requests count every upstream attempt carrying a task id (including
+        failed attempts); retries = requests / successful tasks - 1.
+        """
+        fields = ("prompt_tokens", "completion_tokens", "total_tokens")
+        sums = ", ".join(f"COALESCE(SUM(u.{f}),0) AS {f}" for f in fields)
+
+        def merge(tasks, successful, row):
+            out = {"tasks": int(tasks), "successful": int(successful),
+                   "requests": int(row["requests"]) if row else 0}
+            for f in fields:
+                out[f] = int(row[f]) if row else 0
+            if out["successful"]:
+                out["requests_per_successful_task"] = round(out["requests"] / out["successful"], 2)
+                out["retries_per_successful_task"] = round(
+                    max(0.0, out["requests"] / out["successful"] - 1), 2)
+            else:
+                out["requests_per_successful_task"] = None
+                out["retries_per_successful_task"] = None
+            return out
+
+        with self.tx() as db:
+            total_t = db.execute(
+                "SELECT COUNT(*) AS tasks, COALESCE(SUM(success),0) AS successful FROM tasks"
+            ).fetchone()
+            total_u = db.execute(
+                "SELECT COUNT(*) AS requests, " + sums + " FROM usage u WHERE u.task_id IS NOT NULL"
+            ).fetchone()
+            merged = {}
+            for r in db.execute(
+                    "SELECT COALESCE(role,'') AS role, COUNT(*) AS tasks, "
+                    "COALESCE(SUM(success),0) AS successful FROM tasks GROUP BY 1").fetchall():
+                merged[r["role"]] = {"tasks": r["tasks"], "successful": r["successful"]}
+            for r in db.execute(
+                    "SELECT COALESCE(t.role,'') AS role, COUNT(*) AS requests, " + sums +
+                    " FROM usage u JOIN tasks t ON t.task_id = u.task_id GROUP BY 1").fetchall():
+                merged.setdefault(r["role"], {"tasks": 0, "successful": 0})["usage"] = r
+        out = merge(total_t["tasks"], total_t["successful"], total_u)
+        out["by_role"] = {name or "(none)": merge(m["tasks"], m["successful"], m.get("usage"))
+                          for name, m in sorted(merged.items())}
+        return out
+
+    def task_attempts(self, task_id):
+        """Failed upstream attempts recorded so far for a task id.
+
+        Only rows with success=0 count: successful calls are not attempts
+        against the breaker, otherwise a task doing N good calls would trip
+        max_attempts_per_task on call N+1.
+        """
+        with self.tx() as db:
+            return int(db.execute("SELECT COUNT(*) FROM usage WHERE task_id=? AND success=0",
+                                  (task_id,)).fetchone()[0])
+
+    def record_task_request(self, task_id, req_hash):
+        """Remember one client request (one hash per /v1/chat/completions call)."""
+        with self.tx() as db:
+            db.execute("INSERT INTO task_requests(ts,task_id,req_hash) VALUES(?,?,?)",
+                       (self.clock(), task_id, req_hash))
+            db.execute("DELETE FROM task_requests WHERE task_id=? AND id NOT IN "
+                       "(SELECT id FROM task_requests WHERE task_id=? ORDER BY id DESC LIMIT 500)",
+                       (task_id, task_id))
+
+    def task_identical(self, task_id, req_hash):
+        """Times this exact client request hash has been sent under the task id."""
+        with self.tx() as db:
+            return int(db.execute("SELECT COUNT(*) FROM task_requests WHERE task_id=? AND req_hash=?",
+                                  (task_id, req_hash)).fetchone()[0])
+
+    def record_prefix_change(self, scope, reasons):
+        """Log a change of the cacheable prefix (system message + tools) for a scope."""
+        with self.tx() as db:
+            db.execute("INSERT INTO prefix_changes(ts,scope,reasons) VALUES(?,?,?)",
+                       (self.clock(), scope, ",".join(reasons)))
+            db.execute("DELETE FROM prefix_changes WHERE id <= "
+                       "(SELECT MAX(id) FROM prefix_changes) - 1000")
+
+    def prefix_summary(self, recent=10):
+        """Prefix-change report: total, counts by reason, latest rows."""
+        with self.tx() as db:
+            total = db.execute("SELECT COUNT(*) FROM prefix_changes").fetchone()[0]
+            by_reason = {}
+            for r in db.execute("SELECT reasons FROM prefix_changes").fetchall():
+                for reason in r["reasons"].split(","):
+                    by_reason[reason] = by_reason.get(reason, 0) + 1
+            rows = db.execute("SELECT ts, scope, reasons FROM prefix_changes "
+                              "ORDER BY id DESC LIMIT ?", (recent,)).fetchall()
+        return {"changes": int(total), "by_reason": by_reason,
+                "recent": [{"ts": r["ts"], "scope": r["scope"],
+                            "reasons": r["reasons"].split(",")} for r in rows]}
 
     def set_state(self, key, value):
         with self.tx() as db:

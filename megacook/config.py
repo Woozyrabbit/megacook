@@ -136,6 +136,62 @@ def validate(cfg: dict) -> dict:
         if r["latency_penalty"] >= 1:
             raise ConfigError("latency_penalty must be < 1")
 
+        lim = cfg.get("limits")
+        if lim is None:
+            lim = {}
+        if not isinstance(lim, dict):
+            raise ConfigError("limits must be a table")
+        lim.setdefault("max_attempts_per_task", 6)
+        lim.setdefault("max_identical_requests_per_task", 3)
+        _int(lim, "max_attempts_per_task", 1, 1000)
+        _int(lim, "max_identical_requests_per_task", 1, 1000)
+        cfg["limits"] = lim
+
+        tr = cfg.get("tool_results")
+        if tr is None:
+            tr = {}
+        if not isinstance(tr, dict):
+            raise ConfigError("tool_results must be a table")
+        tr.setdefault("enabled", False)
+        tr.setdefault("compact_over_chars", 4000)
+        tr.setdefault("keep_fields", [])
+        if not isinstance(tr["enabled"], bool):
+            raise ConfigError("tool_results.enabled must be boolean")
+        _int(tr, "compact_over_chars", 1, 10_000_000)
+        kf = tr["keep_fields"]
+        if not isinstance(kf, list) or any(not isinstance(x, str) or not x for x in kf):
+            raise ConfigError("tool_results.keep_fields must be a list of field names")
+        cfg["tool_results"] = tr
+
+        pg = cfg.get("prefix_guard")
+        if pg is None:
+            pg = {}
+        if not isinstance(pg, dict):
+            raise ConfigError("prefix_guard must be a table")
+        pg.setdefault("enabled", True)
+        if not isinstance(pg["enabled"], bool):
+            raise ConfigError("prefix_guard.enabled must be boolean")
+        cfg["prefix_guard"] = pg
+
+        roles = cfg.get("roles")
+        if roles is None:
+            roles = {}
+        if not isinstance(roles, dict):
+            raise ConfigError("roles must be a table")
+        for name, rc in roles.items():
+            if not re.match(r"^[A-Za-z0-9._-]{1,32}$", name):
+                raise ConfigError(f"roles.{name}: invalid role name")
+            if not isinstance(rc, dict):
+                raise ConfigError(f"roles.{name} must be a table")
+            if "max_output_tokens" in rc:
+                _int(rc, "max_output_tokens", 1, 10_000_000)
+            if "model" in rc and (not isinstance(rc["model"], str) or not rc["model"].strip()):
+                raise ConfigError(f"roles.{name}.model must be a model id string")
+            if "reasoning_effort" in rc and rc["reasoning_effort"] not in (
+                    "low", "medium", "high", "minimal", "none"):
+                raise ConfigError(f"roles.{name}.reasoning_effort must be low/medium/high/none")
+        cfg["roles"] = roles
+
         providers = cfg["providers"]
         if not isinstance(providers, dict):
             raise ConfigError("providers must be a table")

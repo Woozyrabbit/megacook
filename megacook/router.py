@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -174,6 +175,94 @@ def event_usage(event):
         return None
 
 
+def task_hash(body):
+    """Stable hash of a client request for repeated-call detection (ignores stream fields)."""
+    probe = {k: v for k, v in body.items() if k not in ("stream", "stream_options")}
+    encoded = json.dumps(probe, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()[:24]
+
+
+NORMALISED_MARKER = "[megacook: tool result compacted"
+
+
+def normalise_tool_result(content, opts):
+    """Deterministic, idempotent tool-result compaction with optional field projection.
+
+    Only JSON strings over compact_over_chars are touched: they are re-serialised
+    compactly, optionally projected to keep_fields, and a note is appended. A result
+    already normalised on an earlier turn is returned unchanged (byte-identical prefix).
+    The appended note means the rewritten content is no longer strict JSON.
+    """
+    if not isinstance(content, str) or NORMALISED_MARKER in content:
+        return content
+    limit = opts.get("compact_over_chars", 4000)
+    if len(content) <= limit:
+        return content
+    try:
+        obj = json.loads(content.strip())
+    except ValueError:
+        return content
+    if not isinstance(obj, (dict, list)):
+        return content
+    fields = opts.get("keep_fields") or []
+    if fields:
+        if isinstance(obj, dict):
+            projected = {k: obj[k] for k in fields if k in obj}
+            if projected:
+                obj = projected
+        elif obj and all(isinstance(x, dict) for x in obj):
+            obj = [{k: x[k] for k in fields if k in x} for x in obj]
+    compact = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+    if len(compact) >= len(content):
+        return content
+    return f"{compact}\n{NORMALISED_MARKER} JSON {len(content)}->{len(compact)} chars]"
+
+
+def normalise_messages(messages, opts):
+    """Apply normalise_tool_result to role=tool messages; returns a new list only if changed."""
+    out = None
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict) or m.get("role") != "tool":
+            continue
+        content = m.get("content")
+        new = normalise_tool_result(content, opts)
+        if new != content:
+            if out is None:
+                out = list(messages)
+            out[i] = {**m, "content": new}
+    return messages if out is None else out
+
+
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
+
+
+def prefix_fingerprint(body):
+    """Fingerprint the cacheable prefix: leading system/developer messages + tools."""
+    messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+    head = []
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") in ("system", "developer"):
+            head.append(m)
+        else:
+            break
+    tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+    raw = json.dumps({"system": head, "tools": tools}, ensure_ascii=False)
+    canonical = json.dumps({"system": head, "tools": tools}, sort_keys=True,
+                           ensure_ascii=False, separators=(",", ":"))
+    text = json.dumps(head, ensure_ascii=False)
+    volatile = []
+    if TIMESTAMP_RE.search(text):
+        volatile.append("system_timestamp")
+    if UUID_RE.search(text):
+        volatile.append("system_uuid")
+    names = [(t.get("function", {}).get("name") if isinstance(t.get("function"), dict) else None)
+             if isinstance(t, dict) else None for t in tools]
+    return {"hash": hashlib.sha256(raw.encode()).hexdigest()[:24],
+            "canonical": hashlib.sha256(canonical.encode()).hexdigest()[:24],
+            "tool_names": names, "volatile": volatile}
+
+
 def raise_embedded(obj):
     if obj.get("error"):
         err = obj["error"]
@@ -283,7 +372,7 @@ class Router:
              "owned_by": "megacook" if x == "auto" else x.split("/", 1)[0]} for x in ids
         ]}
 
-    def prepare(self, body, provider, mid):
+    def prepare(self, body, provider, mid, role=None):
         p = self.cfg["providers"][provider]
         m = next((m for m in p.get("models", []) if m["id"] == mid), None)
         if m is None or (provider, mid) not in self.models():
@@ -297,8 +386,19 @@ class Router:
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
                 raise RequestError(400, "token limits must be positive integers")
         output = min([cap] + requested)
+        role_cfg = (self.cfg.get("roles") or {}).get(role) if role else None
+        if isinstance(role_cfg, dict):
+            role_cap = role_cfg.get("max_output_tokens")
+            if isinstance(role_cap, int) and role_cap > 0:
+                output = min(output, role_cap)
+            effort = role_cfg.get("reasoning_effort")
+            if effort and "reasoning_effort" not in payload:
+                payload["reasoning_effort"] = effort
         payload.pop("max_completion_tokens", None)
         payload["max_tokens"] = output
+        opts = self.cfg.get("tool_results") or {}
+        if opts.get("enabled") and isinstance(payload.get("messages"), list):
+            payload["messages"] = normalise_messages(payload["messages"], opts)
         encoded = json.dumps(payload, ensure_ascii=False).encode()
         if m.get("max_request_bytes") and len(encoded) > m["max_request_bytes"]:
             return None
@@ -312,11 +412,20 @@ class Router:
             )
         return payload, neurons
 
-    def complete(self, body):
+    def complete(self, body, task_id=None, role=None, session=None):
         if not isinstance(body, dict):
             raise RequestError(400, "request body must be a JSON object")
         requested = body.get("model", "auto")
         candidates = self.resolve(requested)
+        if requested == "auto" and role:
+            role_model = ((self.cfg.get("roles") or {}).get(role) or {}).get("model")
+            if role_model:
+                try:
+                    preferred = self.resolve(role_model)
+                except RequestError:
+                    preferred = []
+                if preferred:
+                    candidates = preferred + [c for c in candidates if c not in preferred]
         if not isinstance(body.get("messages"), list) or not body["messages"]:
             raise RequestError(400, "messages must be a non-empty array")
         unknown = set(body) - ALLOWED - IGNORED
@@ -333,13 +442,33 @@ class Router:
             ):
                 raise RequestError(400, "only client-side function tools are allowed")
 
+        if (self.cfg.get("prefix_guard") or {}).get("enabled", True):
+            scope = session or task_id
+            if scope:  # unscoped requests have no conversation to compare against
+                self._check_prefix(body, scope)
+
+        limits = self.cfg.get("limits") or {}
+        max_attempts = int(limits.get("max_attempts_per_task", 6))
+        max_identical = int(limits.get("max_identical_requests_per_task", 3))
+        req_hash = task_hash(body) if task_id else None
+        if task_id:
+            if self.store.task_identical(task_id, req_hash) >= max_identical:
+                raise RequestError(429, f"task {task_id}: identical request repeated {max_identical} "
+                                        "times; stopping to protect quota", "task_identical_loop")
+            self.store.record_task_request(task_id, req_hash)
+
         streaming = body.get("stream", False)
         errors = []
         for provider, mid in candidates:
+            if task_id and self.store.task_attempts(task_id) >= max_attempts:
+                last = ("; last error: " + errors[-1]) if errors else ""
+                raise RequestError(429, f"task {task_id}: attempt budget exhausted "
+                                        f"({max_attempts} failed upstream attempts){last}",
+                                   "task_attempt_limit")
             key, base = self.credentials(provider)
             if not key:
                 continue
-            prepared = self.prepare(body, provider, mid)
+            prepared = self.prepare(body, provider, mid, role=role)
             if prepared is None:
                 errors.append(f"{model_key(provider, mid)}: request too large")
                 continue
@@ -364,15 +493,17 @@ class Router:
                 record_state = {"done": False}
 
                 def finish(success, error, provider=provider, mid=mid, started=started,
-                           record_state=record_state, usage=None):
+                           record_state=record_state, usage=None,
+                           task_id=task_id, role=role):
                     if record_state["done"]:
                         return
                     record_state["done"] = True
                     latency = time.monotonic() - started
                     if success:
-                        self.store.record(provider, mid, True, latency, usage=usage)
+                        self.store.record(provider, mid, True, latency, usage=usage,
+                                          task_id=task_id, role=role)
                     else:
-                        self._failure(provider, mid, latency, error)
+                        self._failure(provider, mid, latency, error, task_id=task_id, role=role)
 
                 if not streaming:
                     raw = resp.read(16 * 1024 * 1024 + 1)
@@ -419,7 +550,7 @@ class Router:
                 if resp is not None:
                     resp.close()
                 latency = time.monotonic() - started
-                errors.append(f"{model_key(provider, mid)}: {self._failure(provider, mid, latency, e)}")
+                errors.append(f"{model_key(provider, mid)}: {self._failure(provider, mid, latency, e, task_id=task_id, role=role)}")
 
         status = 503
         message = "no free model is currently available (missing credentials, quota, cooldown, or upstream failure)"
@@ -427,7 +558,35 @@ class Router:
             message += "; " + "; ".join(errors)
         raise RequestError(status, message, "no_free_model_available")
 
-    def _failure(self, provider, mid, latency, error):
+    def _check_prefix(self, body, scope):
+        """Report-only stable-prefix guard: log when system+tools prefix changes per scope."""
+        cur = prefix_fingerprint(body)
+        key = f"prefix:{scope}"
+        prev_raw = self.store.get_state(key)
+        if prev_raw:
+            try:
+                prev = json.loads(prev_raw)
+            except ValueError:
+                prev = None
+            if isinstance(prev, dict) and prev.get("hash") != cur["hash"]:
+                reasons = []
+                if prev.get("canonical") != cur["canonical"]:
+                    if prev.get("tool_names") != cur["tool_names"]:
+                        same = sorted(prev.get("tool_names") or []) == sorted(cur["tool_names"])
+                        reasons.append("tool_order_change" if same else "tools_changed")
+                    else:
+                        reasons.append("system_changed")
+                    reasons.extend(cur["volatile"])
+                else:
+                    reasons.append("whitespace_or_key_order")
+                if not reasons:
+                    reasons = ["prefix_changed"]
+                self.store.record_prefix_change(scope, reasons)
+                log.info("prefix change scope=%s reasons=%s", scope, ",".join(reasons))
+        self.store.set_state(key, json.dumps({"hash": cur["hash"], "canonical": cur["canonical"],
+                                              "tool_names": cur["tool_names"]}))
+
+    def _failure(self, provider, mid, latency, error, task_id=None, role=None):
         if isinstance(error, UpstreamError):
             status = error.status
             message = str(error)
@@ -436,7 +595,7 @@ class Router:
             status, message, retry = 502, "invalid upstream response", None
         else:
             status, message, retry = 0, f"upstream connection error ({type(error).__name__})", None
-        self.store.record(provider, mid, False, latency, message)
+        self.store.record(provider, mid, False, latency, message, task_id=task_id, role=role)
         target = provider
         minimum = 0
         if status in (401, 402, 403):
@@ -465,6 +624,8 @@ class Router:
             "providers": self.store.quota_snapshot(),
             "autoscaler": json.loads(auto) if auto else None,
             "usage": self.store.usage_summary(),
+            "tasks": self.store.task_summary(),
+            "prefix": self.store.prefix_summary(),
         }
 
 
