@@ -262,6 +262,33 @@ def test_rollup_uses_latest_row_per_task():
     assert r["rows_total"] == 2
 
 
+def test_rollup_voids_a_substituted_served_by_mismatch_round():
+    good = _row("t1", "bug", 0.5, 1.0, "council", changed=True, fals="FLAWED", prop=0.5)
+    bad = _row("t2", "bug", 1.0, 0.0, "solo")
+    bad["served_by_mismatches"] = {
+        "falsifier": {"configured": "go/model-b", "served_by": "go/model-a"}}
+    r = rollup.build_rollup([good, bad])
+    assert r["tasks_scored"] == 1
+    assert r["tasks_voided"] == 1
+    assert r["voided"] == [{"task_id": "t2", "served_by_mismatches": bad["served_by_mismatches"]}]
+    assert (r["totals"]["council_wins"], r["totals"]["solo_wins"]) == (1, 0)
+    assert [b["task_id"] for b in r["by_task"]] == ["t1"]
+    assert "t2" not in r["models"]["B"] and r["models"]["B"]["tasks"] == 1  # falsifier stats
+    md = rollup.render_md(r)
+    assert "voided" in md and "t2" in md
+
+
+def test_rollup_voids_when_the_latest_row_has_a_mismatch():
+    clean = _row("t1", "bug", 0.0, 1.0, "council")
+    substituted = dict(_row("t1", "bug", 1.0, 0.0, "solo"), ts="2026-12-31T00:00:00Z",
+                       served_by_mismatches={"arbiter": {
+                           "configured": "go/model-c", "served_by": "go/model-a"}})
+    r = rollup.build_rollup([clean, substituted])
+    assert r["tasks_scored"] == 0 and r["tasks_voided"] == 1
+    assert r["totals"]["solo_wins"] == 0 and r["totals"]["council_wins"] == 0
+    assert r["totals"]["council_win_rate_all_tasks"] is None
+
+
 # --------------------------------------------------------------------------
 # repo hygiene: tasks and scoreboard carry no personal data
 

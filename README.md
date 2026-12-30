@@ -81,6 +81,12 @@ check maps to a test and no two tasks in a wave write the same file
 - **Rate-limit aware.** A 429 puts only that model on a jittered exponential cooldown
   (honouring `Retry-After`) and the request rotates to the next free model on the same
   provider; counts and last-hit times appear in `/stats` under `rate_limits`.
+- **Retry or fail over per call.** When a model call gets HTTP 429 or 503 the router
+  waits out a short cooldown (at most `retry.max_wait_seconds`) and walks the free chain
+  again, and an explicitly requested model fails over to the next free model in the
+  normal order instead of failing the call. Other error answers (400, 404, no key, out
+  of local budget) are reported as before, and failover targets pass the same policy
+  gates as an `auto` request. `[retry]` (below) tunes or switches it off.
 - **Key-gated free providers.** Groq, Gemini, Cloudflare, NVIDIA and OpenRouter are only listed
   and routed when their key is present; a provider with no key is skipped (never called,
   absent from `/v1/models` and `auto`). Missing environment values are read from
@@ -324,6 +330,45 @@ provider (Nous today) is refused whether it is declared as a built-in or under
 `[extra_providers]`. Every model still needs `free = true`; the `:free` model-id suffix
 rule remains specific to OpenRouter and Nous. Only declare endpoints you trust with the
 key in `api_key_env` — megacook sends that key with every request to the URL you name.
+
+## Retry or fail over on 429/503 (per call)
+
+A model call that hits HTTP 429 (rate limit) or 503 (overloaded / temporarily
+unavailable) no longer fails on the first answer. `[retry]` (optional; the defaults are
+in the shipped template):
+
+```toml
+[retry]
+enabled = true
+max_retries = 2          # extra passes over the candidate chain after a 429/503-only pass
+max_wait_seconds = 8.0   # never wait longer than this inside one request (max 60)
+```
+
+- **Explicitly requested model.** It is tried first. On 429/503 the router fails over to
+  the next free model in the order `auto` would use (task class, ranking, adaptive
+  health), never to cohere (its trial terms forbid rotating through the provider), and it
+  skips a model that is already cooling from an earlier 429/503 in favour of the next
+  free one. Any other answer from the requested model — 400, 404 / model-not-found, a
+  hard-disabled provider, no key, or a locally exhausted quota or budget — is reported
+  as before; the call does not quietly drift to a different model. Failover targets pass
+  the same policy gates as an `auto` request (privacy, `no_personal_context`, training,
+  task class, private allowlist), so a refused private request is never rescued by a
+  fallback.
+- **Backoff.** A pass in which every upstream failure was a 429/503 — or in which every
+  candidate was skipped because it was cooling — waits out the shortest cooldown in the
+  chain (the jittered `backoff_base_seconds` ladder from `[server]`, or the upstream
+  `Retry-After`, whichever is longer) and walks the chain again, up to `max_retries`
+  times. A cooldown longer than `max_wait_seconds` is not waited: the call fails with
+  the same `no_free_model_available` 503 as before instead of holding the request open.
+  Cohere is never a failover target; a pinned cohere model may still be retried once its
+  cooldown expires (Retry-After honoured), because that does not rotate the provider.
+- **Per-task budget.** Retried attempts count against `limits.max_attempts_per_task`:
+  the retry loop never starts a pass it has no budget for and stops cleanly when the
+  budget is spent, so the call fails with the same 503 as with retry off rather than a
+  mid-pass `task_attempt_limit`. A call that starts with the budget already exhausted
+  still gets the `task_attempt_limit` breaker.
+- `enabled = false` restores the previous behaviour exactly (no wait, no failover for an
+  explicitly requested model).
 
 ## Adaptive provider routing
 

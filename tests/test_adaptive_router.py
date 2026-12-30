@@ -243,6 +243,8 @@ def test_auto_route_without_adaptive_still_probes_every_model_during_a_storm(
 def test_demoted_provider_still_serves_when_it_is_the_only_option(
         cfg, router, store, upstream, clock):
     only(cfg, "openrouter")
+    # Retry off: this pins demotion/cooldown state, not the per-call retry path.
+    cfg["retry"]["enabled"] = False
     upstream.responses["openrouter"] = [{"status": 429, "headers": {"Retry-After": "1"}}] * 2
     with pytest.raises(RequestError):
         router.complete(request())

@@ -343,6 +343,22 @@ def validate(cfg: dict) -> dict:
         _int(lim, "max_identical_requests_per_task", 1, 1000)
         cfg["limits"] = lim
 
+        rt = cfg.get("retry")
+        if rt is None:
+            rt = {}
+        if not isinstance(rt, dict):
+            raise ConfigError("retry must be a table")
+        rt.setdefault("enabled", True)
+        rt.setdefault("max_retries", 2)
+        rt.setdefault("max_wait_seconds", 8.0)
+        if not isinstance(rt["enabled"], bool):
+            raise ConfigError("retry.enabled must be boolean")
+        _int(rt, "max_retries", 0, 10)
+        _num(rt, "max_wait_seconds", 0)
+        if rt["max_wait_seconds"] > 60:
+            raise ConfigError("retry.max_wait_seconds must be <= 60")
+        cfg["retry"] = rt
+
         tr = cfg.get("tool_results")
         if tr is None:
             tr = {}
