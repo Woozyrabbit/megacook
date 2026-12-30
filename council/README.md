@@ -41,15 +41,23 @@ One append-only JSON line per scored task, no personal data:
   grader's value.
 - `council` — proposer answer, falsifier verdict/issues, whether the arbiter changed
   the proposal
-- Rows 1–5 predate `call_meta`/`served_by` and carry `legacy: true` plus a
-  `legacy_reason`; they were written by an earlier working copy and are not
-  reproducible by the committed runner. Rows with `call_meta` are reproducible.
+- Rows 1–8 predate the full per-role provenance schema and carry `legacy: true`
+  plus a `legacy_reason`: rows 1–5 have no `call_meta`, and rows 6–8 have a
+  `call_meta` without `model`/`served_by`/`transport`. They were written by
+  earlier working copies and are not reproducible by the committed runner. Rows
+  without `legacy` carry complete `call_meta` provenance.
 
-Grading isolation: the answer's repaired Python function is executed in a
-child process (`python -I`) with a minimal cwd and a scrubbed environment
-(no inherited provider keys; `HOME`/`TMPDIR` point at a throwaway directory).
-The Node grade runs use the same scrubbed environment in a temporary workdir.
-Before scoring, `scoreboard.jsonl`, `rollup.json` and `rollup.md` are
+Grading isolation: untrusted answer code runs in a bubblewrap sandbox
+(`bwrap --unshare-all --die-with-parent --new-session`). Only `/usr`, `/bin`,
+`/lib`, `/lib64` are bind-mounted read-only; the sandbox gets a fresh empty
+`/home` (so the host home — including `~/.hermes/.env` and the council repo —
+is absent), a throwaway writable workdir with `HOME`/`TMPDIR` inside it, and
+unshared network/PID/IPC/UTS/user namespaces. Binaries stored under `$HOME`
+(such as `node`) are bind-mounted individually into `/council-bin`, never
+their parent directory. If `bwrap` is missing or fails to start, the verifier
+raises `VerifyError` and refuses to execute the answer (`ok: false`); there is
+no in-process or unsandboxed fallback. Before scoring, `scoreboard.jsonl`,
+`rollup.json`, `rollup.md` and the run's `--out` scoreboard path are
 snapshotted; if an answer changes any of them (or a verifier crashes / returns
 `ok: false`), the files are restored and the row is refused rather than
 recorded as a wrong answer.

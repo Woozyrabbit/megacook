@@ -47,10 +47,24 @@ PROTECTED_PATHS = (
 )
 
 
-def snapshot_protected(paths=None):
+def protected_paths(extra=()):
+    """PROTECTED_PATHS plus caller-supplied artifacts (e.g. --out)."""
+    out = []
+    seen = set()
+    for p in tuple(PROTECTED_PATHS) + tuple(extra or ()):
+        if p is None:
+            continue
+        p = Path(p)
+        if str(p) not in seen:
+            seen.add(str(p))
+            out.append(p)
+    return tuple(out)
+
+
+def snapshot_protected(paths=None, extra=()):
     """Capture the bytes of scoreboard/rollup files before running an answer."""
     snap = {}
-    for p in (PROTECTED_PATHS if paths is None else paths):
+    for p in (protected_paths(extra) if paths is None else paths):
         p = Path(p)
         try:
             snap[str(p)] = p.read_bytes()
@@ -104,6 +118,81 @@ def _scrubbed_env(home, extra=None, path_extra=None):
     for k, v in (extra or {}).items():
         env[str(k)] = str(v)
     return env
+
+
+# --------------------------------------------------------------------------
+# sandboxed execution of untrusted answer code
+
+_SANDBOX_RO_DIRS = ("/usr", "/bin", "/lib", "/lib64")
+_SANDBOX_WORKDIR = "/work"
+
+
+def _find_bwrap():
+    """Path to bubblewrap, or None when unavailable (callers fail closed)."""
+    return shutil.which("bwrap")
+
+
+def _sandbox_executable(argv, args):
+    """Bind an executable living outside /usr,/bin,/lib into the sandbox.
+
+    Only the single resolved binary is bind-mounted, never its parent
+    directory, so a binary stored under $HOME does not expose $HOME.
+    """
+    src = Path(argv[0]).resolve()
+    src_s = str(src)
+    if any(src_s == d or src_s.startswith(d + "/") for d in _SANDBOX_RO_DIRS):
+        return list(argv), args
+    dest = f"/council-bin/{Path(argv[0]).name}"
+    args += ["--ro-bind", src_s, dest]
+    return [dest] + list(argv[1:]), args
+
+
+def _sandbox_argv(host_root, argv, sandbox_cwd, env_home):
+    """Build a bubblewrap command that exposes only system dirs + workdir.
+
+    The network, PID, IPC, UTS, cgroup and user namespaces are unshared; the
+    host home directory is absent (only an empty /home directory exists) so
+    /home/<user>/.hermes/.env and the council repo's secrets are unreachable.
+    """
+    bwrap = _find_bwrap()
+    if not bwrap:
+        raise VerifyError(
+            "sandbox unavailable: bubblewrap (bwrap) not found; refusing to "
+            "execute untrusted answer code without real isolation")
+    args = [bwrap, "--unshare-all", "--die-with-parent", "--new-session"]
+    for d in _SANDBOX_RO_DIRS:
+        if Path(d).exists():
+            args += ["--ro-bind", d, d]
+    if Path("/etc/ld.so.cache").exists():
+        args += ["--dir", "/etc", "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache"]
+    args += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+             "--dir", "/home", "--dir", "/council-bin"]
+    child_argv, args = _sandbox_executable(argv, args)
+    args += ["--bind", str(host_root), _SANDBOX_WORKDIR,
+             "--chdir", sandbox_cwd,
+             "--setenv", "HOME", env_home,
+             "--setenv", "TMPDIR", env_home]
+    return args + child_argv
+
+
+def _run_sandboxed(host_root, argv, *, sandbox_cwd=_SANDBOX_WORKDIR, env=None, timeout=30):
+    """Run argv inside bwrap; any sandbox-creation failure raises VerifyError."""
+    cmd = _sandbox_argv(host_root, argv, sandbox_cwd=sandbox_cwd,
+                        env_home=env["HOME"] if env else "/work/home")
+    proc = subprocess.run(cmd, cwd=str(host_root), env=env, capture_output=True,
+                          text=True, timeout=timeout)
+    # bubblewrap reports setup/exec failures with its own "bwrap:" prefix on
+    # stderr. Never score those as a wrong answer: refuse to grade instead.
+    if (proc.stderr or "").lstrip().startswith("bwrap:"):
+        raise VerifyError("sandbox failed to start: " + proc.stderr.strip()[:400])
+    return proc
+
+
+def _sandbox_python():
+    """Stdlib interpreter visible inside the sandbox (system python preferred)."""
+    if Path("/usr/bin/python3").exists():
+        return "/usr/bin/python3"
+    return sys.executable
 
 
 # --------------------------------------------------------------------------
@@ -171,7 +260,9 @@ def verify_bug_js_tests(task, answer):
         raise VerifyError(f"missing fixture ({fixture}) or grade test ({grade})")
 
     with tempfile.TemporaryDirectory(prefix="council-b01-") as tmp:
-        wd = Path(tmp) / "habit-lib"
+        root = Path(tmp)
+        (root / "home").mkdir()
+        wd = root / "habit-lib"
         shutil.copytree(fixture, wd)
         src = wd / "src" / "habits.js"
         lines = src.read_text(encoding="utf-8").splitlines()
@@ -183,16 +274,27 @@ def verify_bug_js_tests(task, answer):
             return _result(claims, f"edit rejected: {e}")
         src.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
-        env = _scrubbed_env(tmp, extra=p.get("env"), path_extra=Path(node).parent)
-        env["EVAL_WORKDIR"] = str(wd)
+        # Stage the hidden grade test and its helper inside the temp root: the
+        # sandbox cannot see the repo under $HOME.
+        grade_rel = Path(p["grade_test"])
+        staged_grade = root / grade_rel
+        staged_grade.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(grade, staged_grade)
+        eval_lib = common.REPO_ROOT / "eval" / "lib"
+        if eval_lib.is_dir():
+            shutil.copytree(eval_lib, root / "eval" / "lib")
 
-        base = subprocess.run([node, "--test", "--test-reporter=tap", "tests"], cwd=wd, env=env,
-                              capture_output=True, text=True, timeout=120)
+        env = _scrubbed_env("/work/home", extra=p.get("env"))
+        env["EVAL_WORKDIR"] = "/work/habit-lib"
+        grade_sandbox_path = "/work/" + grade_rel.as_posix()
+
+        base = _run_sandboxed(root, [node, "--test", "--test-reporter=tap", "tests"],
+                              sandbox_cwd="/work/habit-lib", env=env, timeout=120)
         _bt, bok, bbad = _tap_summary(base.stdout + "\n" + base.stderr)
         baseline_ok = base.returncode == 0 and not bbad and bool(bok)
 
-        gr = subprocess.run([node, "--test", "--test-reporter=tap", str(grade)], cwd=wd, env=env,
-                            capture_output=True, text=True, timeout=120)
+        gr = _run_sandboxed(root, [node, "--test", "--test-reporter=tap", grade_sandbox_path],
+                            sandbox_cwd="/work/habit-lib", env=env, timeout=120)
         gtests, gok, gbad = _tap_summary(gr.stdout + "\n" + gr.stderr)
         passed = set(gok)
 
@@ -318,9 +420,10 @@ main()
 
 
 def _run_b02_subprocess(new_lines, checks):
-    """Execute the candidate function in an isolated child with a scrubbed env."""
+    """Execute the candidate function in a sandboxed child (bwrap + scrubbed env)."""
     with tempfile.TemporaryDirectory(prefix="council-b02-") as tmp:
         d = Path(tmp)
+        (d / "home").mkdir()
         src = d / "candidate.py"
         checks_path = d / "checks.json"
         runner = d / "runner.py"
@@ -328,9 +431,11 @@ def _run_b02_subprocess(new_lines, checks):
         src.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
         checks_path.write_text(json.dumps(checks), encoding="utf-8")
         runner.write_text(_B02_RUNNER, encoding="utf-8")
-        proc = subprocess.run(
-            [sys.executable, "-I", "-B", str(runner), str(src), str(checks_path), str(out)],
-            cwd=d, env=_scrubbed_env(d), capture_output=True, text=True, timeout=30)
+        proc = _run_sandboxed(
+            d,
+            [_sandbox_python(), "-I", "-B", "/work/runner.py", "/work/candidate.py",
+             "/work/checks.json", "/work/result.json"],
+            sandbox_cwd="/work", env=_scrubbed_env("/work/home"), timeout=30)
         try:
             data = json.loads(out.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -614,16 +719,18 @@ def _result(claims, summary):
     }
 
 
-def verify(task, answer):
+def verify(task, answer, extra_protected=()):
     """Run the task's programmatic verifier. Never raises for a bad answer.
 
-    Protected artifacts (scoreboard/rollup) are snapshotted before the verifier
-    runs and restored if the untrusted answer changed them; any change turns the
-    result into ok=False so the harness refuses to record it.
+    Protected artifacts (scoreboard/rollup, plus any extra_protected path such
+    as --out) are snapshotted before the verifier runs and restored if the
+    untrusted answer changed them; any change turns the result into ok=False so
+    the harness refuses to record it. An unknown verifier kind is caught by the
+    same try/except and reported as ok=False rather than escaping as KeyError.
     """
-    fn = VERIFIERS[task["verify"]["kind"]]
-    snap = snapshot_protected()
+    snap = snapshot_protected(extra=extra_protected)
     try:
+        fn = VERIFIERS[task["verify"]["kind"]]
         # for an empty answer still run the verifier: each claim fails against {}
         res = fn(task, {} if answer is None else answer)
     except VerifyError as e:

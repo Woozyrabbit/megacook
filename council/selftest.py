@@ -108,6 +108,29 @@ def main():
     check("b02: boundary-flip mutant loses exactly the boundary claim",
           0.0 < r["score"] < 1.0, str(r["score"]))
 
+    # ---- 1b. sandbox controls: host secrets unreachable, fail closed
+    host_env = Path.home() / ".hermes" / ".env"
+    probe = {
+        "line": 9,
+        "new": ('    if __import__("pathlib").Path(' + repr(str(host_env)) + ').exists() '
+                'or __import__("pathlib").Path(' + repr(str(common.REPO_ROOT)) + ').exists(): '
+                'raise RuntimeError("SECRET LEAKED")\n'
+                '    if now < boundary(today):'),
+    }
+    pr = verify.verify(b02, probe)
+    check("sandbox: child cannot read host ~/.hermes/.env or the council repo",
+          pr["ok"] is True and pr["score"] == 1.0 and "SECRET LEAKED" not in json.dumps(pr),
+          pr.get("error") or str(pr.get("score")))
+    orig_find = verify._find_bwrap
+    verify._find_bwrap = lambda: None
+    try:
+        fr = verify.verify(b02, b02["oracle"])
+    finally:
+        verify._find_bwrap = orig_find
+    check("sandbox: verifier fails closed when bwrap is unavailable",
+          fr["ok"] is False and fr["score"] == 0.0 and "sandbox" in (fr.get("error") or "").lower(),
+          str(fr.get("error")))
+
     # ---- 2. blind map
     m1 = run_council.blind_map("runA", "b02-day-window-flipped-guard")
     m2 = run_council.blind_map("runA", "b02-day-window-flipped-guard")

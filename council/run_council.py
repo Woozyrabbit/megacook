@@ -227,8 +227,15 @@ def run_task(task, client, models=None, run_id="run", scorer=verify.verify,
 
     # ---- programmatic evidence (authoritative)
     # Snapshot protected artifacts first: no answer (or code it injects) may
-    # rewrite the scoreboard or roll-up while it is being graded.
-    snap = verify.snapshot_protected()
+    # rewrite the scoreboard/roll-up (including a custom --out) while graded.
+    extra_protected = (scoreboard_path,) if scoreboard_path is not None else ()
+    snap = verify.snapshot_protected(extra=extra_protected)
+
+    def _score(ans):
+        if scorer is verify.verify:
+            return verify.verify(task, ans, extra_protected=extra_protected)
+        return scorer(task, ans)
+
     ver = {}
     for arm, ans, err in (("solo", solo_answer, solo_err), ("council", council_answer, council_err)):
         if ans is None:
@@ -236,9 +243,9 @@ def run_task(task, client, models=None, run_id="run", scorer=verify.verify,
                         "passed": False, "claims": [],
                         "evidence_summary": f"no usable answer: {err}"}
         else:
-            ver[arm] = scorer(task, ans)
+            ver[arm] = _score(ans)
     if proposal:
-        ver["proposal"] = scorer(task, proposal)
+        ver["proposal"] = _score(proposal)
     else:
         ver["proposal"] = {"ok": True, "error": None, "score": 0.0,
                            "passed": False, "claims": [],

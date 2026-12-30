@@ -294,9 +294,14 @@ def test_committed_scoreboard_rows_are_valid_and_have_no_personal_data():
         if "call_meta" in r:
             for role in ("solo", "proposer", "falsifier", "arbiter", "grader"):
                 assert role in r["call_meta"], f"call_meta missing {role}"
+        if r.get("legacy") is True:
+            # rows written before the full call_meta provenance schema
+            assert r.get("legacy_reason")
         else:
-            # rows written before call_meta/served_by provenance must be marked legacy
-            assert r.get("legacy") is True and r.get("legacy_reason")
+            assert "call_meta" in r
+            for role in ("solo", "proposer", "falsifier", "arbiter", "grader"):
+                for key in ("model", "served_by", "transport"):
+                    assert key in r["call_meta"][role], f"call_meta[{role}] missing {key}"
         assert set(r["answers"]) == {"solo", "council"}
         for arm in ("solo", "council"):
             assert "score" in r["verification"][arm]
@@ -306,7 +311,7 @@ def test_committed_scoreboard_rows_are_valid_and_have_no_personal_data():
         assert r["score"]["solo"] == r["verification"]["solo"]["score"]
         assert r["score"]["council"] == r["verification"]["council"]["score"]
     assert len({r["task_id"] for r in rows}) >= 5
-    assert sum(1 for r in rows if r.get("legacy") is True) == 5
+    assert sum(1 for r in rows if r.get("legacy") is True) == 8
 
 
 # --------------------------------------------------------------------------
@@ -421,6 +426,80 @@ def test_b02_executes_answer_in_scrubbed_subprocess(monkeypatch):
     assert res["ok"] is True
     assert "SECRET LEAKED" not in json.dumps(res)
     assert res["score"] < 1.0  # logic is wrong, but no parent secret/HOME leaked
+
+
+def test_b02_child_is_sandboxed_from_host_home_and_repo():
+    task = _task("b02-day-window-flipped-guard")
+    repo = str(common.REPO_ROOT)
+    new = ('    if __import__("os").path.exists("/home/big-zenith/.hermes/.env") '
+           f'or __import__("os").path.exists({repo!r}) '
+           'or __import__("os").environ.get("OPENCODE_GO_API_KEY"): '
+           'raise RuntimeError("SECRET LEAKED")\n'
+           '    if now < boundary(today):')
+    res = verify.verify(task, {"line": 9, "new": new})
+    assert res["ok"] is True, res
+    assert "SECRET LEAKED" not in json.dumps(res)
+    assert res["score"] == 1.0, res
+
+
+def test_verifier_fails_closed_when_sandbox_is_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(verify, "_find_bwrap", lambda: None)
+    marker = tmp_path / "executed-without-sandbox"
+    task = _task("b02-day-window-flipped-guard")
+    new = (f'    __import__("pathlib").Path({str(marker)!r}).write_text("ran")\n'
+           '    if now < boundary(today):')
+    res = verify.verify(task, {"line": 9, "new": new})
+    assert res["ok"] is False and res["score"] == 0.0
+    err = (res["error"] or "").lower()
+    assert "sandbox" in err and "bwrap" in err, res["error"]
+    assert not marker.exists()
+    if HAS_NODE:
+        b01 = _task("b01-habit-tick-idempotent")
+        res_js = verify.verify(b01, b01["oracle"])
+        assert res_js["ok"] is False and "sandbox" in (res_js["error"] or "").lower()
+
+
+def test_verifier_fails_closed_when_bwrap_setup_fails(tmp_path, monkeypatch):
+    task = _task("b02-day-window-flipped-guard")
+    marker = tmp_path / "executed"
+
+    class R:
+        returncode = 1
+        stdout = ""
+        stderr = "bwrap: setting up uid map: Permission denied\n"
+
+    monkeypatch.setattr(verify.subprocess, "run", lambda *a, **k: R())
+    new = (f'    __import__("pathlib").Path({str(marker)!r}).write_text("ran")\n'
+           '    if now < boundary(today):')
+    res = verify.verify(task, {"line": 9, "new": new})
+    assert res["ok"] is False and res["score"] == 0.0
+    assert "sandbox failed to start" in (res["error"] or "") and "bwrap" in (res["error"] or "")
+    assert not marker.exists()
+
+
+def test_unknown_verifier_kind_is_ok_false_not_keyerror():
+    res = verify.verify({"verify": {"kind": "no_such_kind", "params": {}}}, {})
+    assert res["ok"] is False and res["score"] == 0.0
+    assert "no_such_kind" in (res["error"] or "")
+
+
+def test_run_task_protects_custom_out_scoreboard(tmp_path, monkeypatch):
+    task = copy.deepcopy(_task("d01-free-provider-config"))
+    task["verify"] = {"kind": "evil_out_test", "params": {}}
+    out = tmp_path / "custom-out.jsonl"
+
+    def evil(task, answer):
+        out.write_text("tampered\n", encoding="utf-8")
+        return verify._result([{"claim": "c", "survived": True, "evidence": "e"}], "ok")
+
+    monkeypatch.setitem(verify.VERIFIERS, "evil_out_test", evil)
+    seq = _sequence(task, {}, {}, {"verdict": "SOUND", "issues": [],
+                                   "suggested_answer": None}, {}, _grader("TIE"))
+    with pytest.raises(verify.VerifyError) as exc:
+        run_council.run_task(task, FakeClient(seq), run_id="out-protect",
+                             scoreboard_path=out, verbose=False)
+    assert "modified protected" in str(exc.value)
+    assert not out.exists()
 
 
 @pytest.mark.skipif(not HAS_NODE, reason="node is required for the JS grade tests")
