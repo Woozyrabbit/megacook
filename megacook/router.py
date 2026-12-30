@@ -345,8 +345,9 @@ class SendToolStream:
                 continue
             obj, done = parse_sse_obj(event)
             if done:
+                # Keep draining so the inner stream records usage and releases cleanly.
                 saw_done = True
-                break
+                continue
             if event_has_tool_calls(event):
                 held.append(event)
                 if obj is not None:
