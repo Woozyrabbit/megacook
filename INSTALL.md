@@ -122,6 +122,7 @@ The autoscaler checks every 60 seconds. Normal range is 1–8 workers. It scales
 curl -s http://127.0.0.1:8787/health
 curl -s http://127.0.0.1:8787/v1/models
 curl -s http://127.0.0.1:8787/stats
+curl -s http://127.0.0.1:8787/v1/status   # compact read-only dashboard JSON: providers, models, workers, queue, cooldowns, last errors
 ~/.local/bin/megacook rank
 journalctl --user -u megacook-router -u megacook-autoscaler -f
 loginctl show-user "$USER" -p Linger
