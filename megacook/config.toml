@@ -483,6 +483,10 @@ timeout_seconds = 15
 bin = "opencode"
 models = []
 queue_file = ""
+# Per-job checkpoints for mid-task crash resume ("" = <state_dir>/opencode-checkpoints).
+checkpoint_dir = ""
+# Event journal is rotated to <name>.1 when it exceeds this size (0600 files).
+events_max_bytes = 8388608
 # Measured on this rig 30 Dec: 8 concurrent short jobs on 8 different free
 # models, 8/8 OK in 8.2s wall, no 429. The free tier is a per-IP limit shared
 # by every worker on the rig, so the pool cools as one bucket on the first 429.
