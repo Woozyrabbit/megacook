@@ -136,6 +136,7 @@ def main(argv=None):
         from .store import Store
         store = Store(cfg)
         router = Router(cfg, store)
+        router.config_path = str(config_path(args.config))
         if args.command == "router":
             from .health import check_router
             from .server import serve

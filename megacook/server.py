@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import signal
 import socket
@@ -68,6 +69,48 @@ class Server(ThreadingHTTPServer):
             self.slots.release()
 
 
+class ConfigWatcher(threading.Thread):
+    """Poll the config file and hot-reload the router when it changes.
+
+    A valid change is swapped in without a restart. An invalid change leaves the
+    last known-good settings in place but marks the router as failed
+    (``router.cfg_error``) so requests are refused until the file is fixed —
+    the router does not keep serving on a stale config.
+    """
+
+    def __init__(self, router, path, interval=2.0):
+        super().__init__(name="megacook-config-reload", daemon=True)
+        self.router = router
+        self.path = path
+        self.interval = interval
+        self.stop_event = threading.Event()
+        self.signature = self._stat()
+
+    def _stat(self):
+        try:
+            st = os.stat(self.path)
+            return (st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    def check_once(self):
+        sig = self._stat()
+        if sig == self.signature:
+            return
+        self.signature = sig
+        if sig is None:
+            self.router.cfg_error = f"config file missing: {self.path}"
+            return
+        self.router.reload_config(self.path)
+
+    def run(self):
+        while not self.stop_event.wait(self.interval):
+            try:
+                self.check_once()
+            except Exception as e:  # never let the watcher thread die
+                log.error("config watcher failed (%s)", type(e).__name__)
+
+
 def make_server(router, port=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "megacook"
@@ -113,11 +156,18 @@ def make_server(router, port=None):
                 self.guard()
                 path = urlsplit(self.path).path
                 if path == "/health":
-                    configured = [p for p, c in router.cfg["providers"].items()
-                                  if c.get("enabled", True) and router.credentials(p)[0]]
-                    self.send_json(200, {"status": "ok", "free_only": True,
-                                         "configured_providers": configured})
+                    if router.cfg_error:
+                        self.send_json(503, {"status": "config_error", "free_only": True,
+                                             "configured_providers": [],
+                                             "error": router.cfg_error})
+                    else:
+                        configured = [p for p, c in router.cfg["providers"].items()
+                                      if c.get("enabled", True) and router.credentials(p)[0]]
+                        self.send_json(200, {"status": "ok", "free_only": True,
+                                             "configured_providers": configured})
                 elif path == "/v1/models":
+                    if router.cfg_error:
+                        raise RequestError(503, f"configuration invalid: {router.cfg_error}", "config_error")
                     self.send_json(200, router.list_models())
                 elif path == "/stats":
                     self.send_json(200, router.stats())
@@ -158,6 +208,8 @@ def make_server(router, port=None):
                 path = urlsplit(self.path).path
                 if path not in ("/v1/chat/completions", "/v1/megacook/task"):
                     raise RequestError(404, "not found", "not_found")
+                if router.cfg_error and path == "/v1/chat/completions":
+                    raise RequestError(503, f"configuration invalid: {router.cfg_error}", "config_error")
                 if self.headers.get("Transfer-Encoding"):
                     raise RequestError(400, "transfer encoding is not supported")
                 ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -243,6 +295,11 @@ def make_server(router, port=None):
 
 def serve(router):
     server = make_server(router)
+    watcher = None
+    config_path = getattr(router, "config_path", None)
+    if config_path:
+        watcher = ConfigWatcher(router, config_path)
+        watcher.start()
 
     def stop(*_):
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -253,4 +310,6 @@ def serve(router):
     try:
         server.serve_forever()
     finally:
+        if watcher is not None:
+            watcher.stop_event.set()
         server.server_close()

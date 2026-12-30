@@ -23,6 +23,7 @@ from .sendtools import (
     assemble_tool_calls, check_send_call, enforce_completion, event_has_tool_calls,
     is_send_tool, parse_sse_obj, refusal_events, request_has_send_tools,
 )
+from .config import load as load_config
 from .store import model_key
 from .untrusted import wrap_tool_messages
 
@@ -452,6 +453,9 @@ class Router:
             max_bytes=c.get("max_bytes", 8 * 1024 * 1024),
             clock=store.clock,
         )
+        self.config_path = None
+        self.cfg_error = None
+        self.config_reloads = 0
         self.inflight = Inflight()
         self.send_alerts = set()
         self._slots = {}
@@ -467,6 +471,25 @@ class Router:
     @last_flags.setter
     def last_flags(self, value):
         self._local.flags = value
+
+    def reload_config(self, path=None):
+        """Re-read the config file and swap it in, but only if it is valid.
+
+        A failed reload leaves the previous in-memory settings in place and sets
+        cfg_error, which makes the router refuse new requests until the file is
+        fixed. The router does not keep serving on a stale config.
+        """
+        path = path or self.config_path
+        try:
+            new_cfg = load_config(path)
+        except Exception as e:  # ConfigError, OSError, TOMLDecodeError
+            self.cfg_error = f"{type(e).__name__}: {e}"
+            return False
+        self.cfg = new_cfg
+        self.store.cfg = new_cfg
+        self.cfg_error = None
+        self.config_reloads += 1
+        return True
 
     def credentials(self, provider):
         return credentials(self.cfg, provider, self.env)
@@ -571,6 +594,8 @@ class Router:
         return payload, neurons
 
     def complete(self, body, headers=None, task_id=None, role=None, session=None):
+        if self.cfg_error:
+            raise RequestError(503, f"configuration invalid: {self.cfg_error}", "config_error")
         if not isinstance(body, dict):
             raise RequestError(400, "request body must be a JSON object")
         if kill_switch_on(self.cfg):
@@ -943,6 +968,7 @@ class Router:
         auto = self.store.get_state("autoscaler")
         return {
             "free_only": True,
+            "config": {"reloads": self.config_reloads, "error": self.cfg_error},
             "models": ranking,
             "providers": self.store.quota_snapshot(),
             "autoscaler": json.loads(auto) if auto else None,
