@@ -113,6 +113,8 @@ OPTIONAL_DEFAULTS = {
         "bin": "opencode",
         "models": [],
         "queue_file": "",
+        "checkpoint_dir": "",
+        "events_max_bytes": 8 * 1024 * 1024,
         "max_concurrency": 8,
         "job_timeout_seconds": 900,
         "max_attempts": 2,
@@ -659,6 +661,9 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("opencode_workers.dead_letter_file must be a path string")
         _int(ow, "max_retries", 0, 20)
         _num(ow, "retry_backoff_seconds", 0)
+        if not isinstance(ow["checkpoint_dir"], str):
+            raise ConfigError("opencode_workers.checkpoint_dir must be a path string")
+        _int(ow, "events_max_bytes", 1024)
         _int(ow, "max_concurrency", 1, 64)
         _int(ow, "job_timeout_seconds", 1)
         _int(ow, "max_attempts", 1, 10)
