@@ -229,6 +229,35 @@ parked job back onto the queue with its retry state reset via
 queue, dead-letter and jobs JSONL files are written `0600` because they carry
 prompt and error text.
 
+### Crash checkpoints and mid-task resume
+
+Long jobs survive a crash, a kill or a service restart instead of restarting from
+scratch. Every job keeps a checkpoint under `<state_dir>/opencode-checkpoints/`
+(`opencode_workers.checkpoint_dir` overrides): `<key>.json` is rewritten atomically
+as the worker streams JSON events (opencode `sessionID`, steps, tokens, child pid,
+owner pid plus its `/proc` start time), `<key>.events.jsonl` journals every stdout
+line (bounded by rotation at `events_max_bytes`, default 8 MiB), and
+`<key>.job.json` holds the job spec and prompt with env/secret keys filtered out.
+The claim checkpoint is written *before* the queue line is removed, so a crash
+between claim and start loses nothing. The checkpoint directory is `0700` and all
+checkpoint/job/journal files are `0600` (worker output and prompts are owner-only).
+
+At start (and on each `run_forever` tick) the pool scans for `claimed`/`running`
+checkpoints whose owner process is gone, puts those jobs back at the head of the
+queue flagged `_resume`, and runs them with `opencode run --session <session-id>`
+plus a short continuation prompt: the same opencode conversation continues from
+where it stopped rather than starting the task over. If the worker child is killed
+while the pool stays alive, the killed attempt has already captured the session and
+step count, so the retry also continues with `--session`. A job whose answer was
+already recorded is replayed from the checkpoint without running again. A resume
+is only allowed when the checkpoint version matches and an opencode session id was
+recorded: a checkpoint that crashed before any session id existed is failed loudly
+rather than silently re-running the prompt (which could double-apply side effects).
+A corrupt or unknown-version checkpoint is moved to `opencode-checkpoints/quarantine/`
+and the job fails loudly instead of being treated as fresh.
+`megacook opencode status` reports `checkpoints` counts and the
+`recoverable` job ids; `pool.run_once()` includes `recovered` in its summary.
+
 To let the autoscaler size the opencode pool, use the plugin adapter:
 
 ```toml
