@@ -625,7 +625,11 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     parsed = parse_events(out)
     text = parsed["text"]
     combined = f"{out or ''}\n{err or ''}"
-    rate_limited = bool(RATE_LIMIT_RE.search(combined))
+    success = (rc == 0 and not timed_out and bool(text))
+    # A completed, successful job is never rate-limited: a 429 line it logged
+    # while retrying is history, and cooling the provider over it would stall
+    # the queue for a job that already answered.
+    rate_limited = bool(not success and RATE_LIMIT_RE.search(combined))
     match = RETRY_AFTER_RE.search(combined)
     retry_after = float(match.group(1)) if match else None
     error = parsed["errors"][0] if parsed["errors"] else None
@@ -635,7 +639,6 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
         error = ((err or "").strip() or (out or "").strip() or f"exit {rc}")[-400:]
     elif rc == 0 and not text and not error:
         error = "empty answer"
-    success = (rc == 0 and not timed_out and bool(text))
     if answer_file:
         path = Path(answer_file)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1232,7 +1235,7 @@ class WorkerPool:
                 PROVIDER, result.model[len(LOCAL_PREFIX):], result.success, result.seconds,
                 error=error, usage=usage, task_id=job_id, role="opencode-worker",
             )
-            if result.rate_limited:
+            if result.rate_limited and not result.success:
                 self.store.record_rate_limit(PROVIDER, result.model[len(LOCAL_PREFIX):],
                                              result.retry_after)
                 self.store.cool(PROVIDER, retry_after=result.retry_after)
@@ -1362,14 +1365,16 @@ class WorkerPool:
             return self._fail_unresumable(job, base, error, None, settle=settle)
         same_generation = bool(
             cp is not None
-            and cp.get("prompt_sha256") in (None, prompt_sha)
+            and cp.get("prompt_sha256") == prompt_sha
             and cp.get("status") not in ("done", "failed")
         )
         if resume and cp is not None and isinstance(cp.get("record"), dict) \
-                and cp.get("prompt_sha256") in (None, prompt_sha):
+                and cp.get("prompt_sha256") == prompt_sha:
             # The crashed run had already finished and saved its result; replay
             # it once (never twice) instead of running the task again.
             saved = dict(cp["record"])
+            saved["resumed"] = True
+            saved["recovered_from_checkpoint"] = True
             if not self._recorded(job_id):
                 self._finish(saved, (saved.get("attempts") or [{}])[-1].get("tokens") or {})
             self.checkpoints.save({**cp, "status": "done", "owner": None,

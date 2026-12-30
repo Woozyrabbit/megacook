@@ -7,10 +7,12 @@ continued the SAME opencode session at step 3 instead of restarting at step 1.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -133,6 +135,11 @@ def make_pool(cfg: dict, runner=None, store=None, clock=None) -> WorkerPool:
 
 def dead_owner() -> dict:
     return {"pid": 999_998, "start": 12345, "instance": "dead-instance"}
+
+
+def prompt_hash(text: str) -> str:
+    """Same 16-hex-char prompt hash the pool writes into a checkpoint."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 def wait_for(predicate, timeout: float = 20.0, interval: float = 0.05):
@@ -511,7 +518,8 @@ def test_resume_without_session_id_fails_loud_instead_of_rerunning_prompt(tmp_pa
     assert claimed["id"] == "fresh-1"
     cp = pool.checkpoints.load("fresh-1")
     assert cp["status"] == "claimed" and cp["session_id"] is None
-    pool.checkpoints.save({**cp, "owner": dead_owner()})
+    pool.checkpoints.save({**cp, "owner": dead_owner(),
+                           "prompt_sha256": prompt_hash("original task")})
 
     pool2 = make_pool(cfg, runner=runner)
     summary = pool2.run_once(desired=1)
@@ -637,7 +645,108 @@ def test_crashed_after_answer_record_replays_without_rerunning(tmp_path):
     assert pool.checkpoints.load("done-1")["status"] == "done"
     jobs = (Path(cfg["server"]["state_dir"]) / "opencode_jobs.jsonl").read_text().splitlines()
     assert len(jobs) == 1 and json.loads(jobs[0])["job_id"] == "done-1"
+    replayed = json.loads(jobs[0])
+    assert replayed["success"] is True
+    assert replayed["resumed"] is True
+    assert replayed["recovered_from_checkpoint"] is True
     assert summary["jobs"] == {"done": 1, "failed": 0}
+
+
+def _crash_after_answer_checkpoint(tmp_path, pool, spec, *, prompt_sha, prompt="one task"):
+    cp = pool.checkpoints.claim(spec, dead_owner())
+    pool.checkpoints.save_job("done-1", spec, prompt=prompt)
+    saved_record = {"job_id": "done-1", "success": True, "model": "opencode/big-pickle",
+                    "seconds": 1.0, "error": None, "answer_file": "/tmp/x",
+                    "attempts": [{"model": "opencode/big-pickle", "success": True,
+                                  "tokens": {"total": 4}, "resumed": False}]}
+    cp = {**cp, "status": "running", "session_id": "ses_done", "steps": 4,
+          "answer": "ANSWER", "record": saved_record}
+    if prompt_sha is not None:
+        cp["prompt_sha256"] = prompt_sha
+    pool.checkpoints.save(cp)
+
+
+def test_checkpoint_without_prompt_hash_is_never_resumed(tmp_path):
+    """A checkpoint with no prompt_sha256 cannot be shown to be the same prompt."""
+    calls: list[str] = []
+
+    def runner(model, prompt, workdir, **kw):
+        calls.append(prompt)
+        return WorkerResult(model=model, success=True, rc=0, seconds=0.0, text="NEW RUN")
+
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg, runner=runner)
+    spec = {"id": "done-1", "prompt": "one task", "workdir": str(tmp_path / "w")}
+    _crash_after_answer_checkpoint(tmp_path, pool, spec, prompt_sha=None)
+    summary = pool.run_once(desired=1)
+    assert calls == [], "a checkpoint without a prompt hash was replayed/re-run"
+    assert summary["succeeded"] == 0
+    record = json.loads((Path(cfg["server"]["state_dir"]) / "opencode_jobs.jsonl")
+                        .read_text().splitlines()[-1])
+    assert record["success"] is False
+    assert "different prompt" in (record["error"] or "")
+
+
+def test_checkpoint_with_mismatched_prompt_hash_is_never_resumed(tmp_path):
+    calls: list[str] = []
+
+    def runner(model, prompt, workdir, **kw):
+        calls.append(prompt)
+        return WorkerResult(model=model, success=True, rc=0, seconds=0.0, text="NEW RUN")
+
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg, runner=runner)
+    spec = {"id": "done-1", "prompt": "one task", "workdir": str(tmp_path / "w")}
+    _crash_after_answer_checkpoint(tmp_path, pool, spec, prompt_sha="0123456789abcdef")
+    summary = pool.run_once(desired=1)
+    assert calls == [], "a checkpoint for a different prompt was resumed"
+    assert summary["succeeded"] == 0
+    record = json.loads((Path(cfg["server"]["state_dir"]) / "opencode_jobs.jsonl")
+                        .read_text().splitlines()[-1])
+    assert record["success"] is False
+    assert "different prompt" in (record["error"] or "")
+
+
+def test_completed_worker_that_logged_429_is_not_rate_limited_or_cooled(tmp_path, cfg, store):
+    """A success keeps its rate_limited=False and starts no provider cooldown.
+
+    opencode logs '429 rate limit; retrying' while it backs off by itself; the
+    job then answers and exits 0.  The pool must neither flag it rate-limited
+    nor cool the whole opencode provider (which stall the queue).
+    """
+    events = (
+        "printf '%s\\n' "
+        "'{\"type\":\"step_start\",\"sessionID\":\"ses_1\"}' "
+        "'{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"ZEN_OK\"}}' "
+        "'{\"type\":\"step_finish\",\"sessionID\":\"ses_1\",\"part\":{\"reason\":\"stop\","
+        "\"tokens\":{\"total\":30,\"input\":20,\"output\":5,\"reasoning\":0,"
+        "\"cache\":{\"write\":0,\"read\":5}},\"cost\":0}}'\n"
+    )
+    b = tmp_path / "fake-opencode-429ok"
+    b.write_text("#!/bin/sh\necho 'ERROR 429 rate limit; retrying' >&2\n" + events)
+    b.chmod(0o755)
+
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=str(b), sandbox=False, timeout=30)
+    assert result.success and result.rc == 0 and result.text == "ZEN_OK", result
+    assert result.rate_limited is False
+
+    cfg["opencode_workers"]["bin"] = str(b)
+    cfg["opencode_workers"]["max_attempts"] = 1
+    pool = make_pool(
+        cfg, store=store,
+        runner=lambda m, p, w, **k: run_worker(m, p, w, opencode_bin=str(b),
+                                               sandbox=False, timeout=30))
+    pool.enqueue({"id": "ok-with-429-log", "prompt": "p", "workdir": str(tmp_path / "w")})
+    summary = pool.run_once(desired=1)
+    assert summary["succeeded"] == 1
+    record = json.loads((Path(cfg["server"]["state_dir"]) / "opencode_jobs.jsonl")
+                        .read_text().splitlines()[-1])
+    assert record["attempts"][0]["rate_limited"] is False
+    assert store.rate_limit_summary()["total"] == 0
+    with sqlite3.connect(store.path) as db:
+        cooled = db.execute("SELECT COUNT(*) FROM cooldowns WHERE provider='opencode'").fetchone()[0]
+    assert cooled == 0
 
 
 def test_failed_job_checkpoint_is_terminal_and_not_resumed(tmp_path):
@@ -737,7 +846,7 @@ def test_recovered_queue_line_gets_resume_flag_and_continues_session(tmp_path):
     cp = store.claim(job, dead_owner())
     store.save_job("q-1", job, prompt="continue me")
     store.save({**cp, "status": "resumable", "session_id": "ses_q", "steps": 2,
-                "model": "opencode/big-pickle"})
+                "model": "opencode/big-pickle", "prompt_sha256": prompt_hash("continue me")})
     pool = make_pool(cfg, runner=runner)
     pool.enqueue(job)  # the original queue line survived the crash
     assert pool.summary()["checkpoints"]["recoverable"] == ["q-1"]
