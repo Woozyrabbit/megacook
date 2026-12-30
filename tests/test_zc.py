@@ -1,6 +1,7 @@
 """zc CLI: token, claims, board, timeline, stale detection, handoff, guard, review."""
 import json
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -373,6 +374,8 @@ def test_tampered_unsigned_and_forged_entries_are_flagged_not_blocked(zcenv, mon
     tl2 = jl(d / "timeline.jsonl")
     flags = [e for e in tl2 if e.get("kind") == "verify"]
     assert len(flags) == 1 and "BAD-SIG" in flags[0]["text"]
+    # tool-authored audit line is unsigned, not sealed under whichever bot holds a key
+    assert flags[0]["bot"] == "zc-verify" and "sig" not in flags[0] and "key" not in flags[0]
     # same state again: no duplicate flag line
     assert zc.main(["--dir", str(d), "verify"]) == 0
     assert len([e for e in jl(d / "timeline.jsonl") if e.get("kind") == "verify"]) == 1
@@ -500,3 +503,98 @@ def test_sign_and_append_signed_roundtrip_with_guards(zcenv, monkeypatch, capsys
     # force claims cannot be pre-signed
     assert zc.main(["--dir", str(d), "sign", "--bot", "atlas",
                     "claim", "--force", "remote-item", "again"]) == 2
+
+
+def test_verify_50_entries_under_1s(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "keygen", "bigz"]) == 0
+    for i in range(50):
+        assert zc.main(["--dir", str(d), "event", f"budget event {i}"]) == 0
+    capsys.readouterr()
+    t0 = time.perf_counter()
+    results, counts = zc._verify_counts(d)
+    elapsed = time.perf_counter() - t0
+    assert counts == {"signed-ok": 50, "unsigned": 0, "BAD-SIG": 0}
+    assert elapsed < 1.0, f"verify of 50 entries took {elapsed:.2f}s"
+
+
+def test_append_signed_enforces_write_path_text_invariants(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "atlas")
+    assert zc.main(["--dir", str(d), "keygen", "atlas"]) == 0
+    seed = bytes.fromhex(open(
+        os.path.join(os.environ["ZC_KEY_DIR"], "atlas.ed25519")).read().strip())
+    fp = zc._fingerprint(zc.ed_public(seed))
+
+    def signed(fields):
+        e = {"ts": isot(T0), "bot": "atlas", **fields, "key": fp}
+        e["sig"] = base64.b64encode(zc.ed_sign(seed, zc.canonical(e))).decode()
+        return e
+
+    bad_events = [
+        "line one\n" + "api_" + "key=value " + "x" * 600,  # newline + secret + overlong
+        "x" * 401,                                         # overlong
+        "line one\nline two",                              # newline would be collapsed
+        "api_" + "key=value",                              # secret
+        "two  spaces",                                     # whitespace would be rewritten
+    ]
+    for text in bad_events:
+        e = signed({"kind": "event", "text": text})
+        assert zc._verify_entry(d, e) == "signed-ok"
+        assert zc.main(["--dir", str(d), "append-signed", json.dumps(e)]) == 12
+
+    # the other write shapes run the same checks on their text fields
+    bad_review = signed({"date": "2026-12-29", "did": "did a",
+                         "failed": "api_" + "key=value",
+                         "improvement": "x" * 401})
+    assert zc._verify_entry(d, bad_review) == "signed-ok"
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(bad_review)]) == 12
+    bad_handoff = signed({"kind": "handoff",
+                          "text": "\n".join(f"line {i}" for i in range(6))})
+    assert zc._verify_entry(d, bad_handoff) == "signed-ok"
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(bad_handoff)]) == 12
+    bad_claim = signed({"item": "claim-item", "status": "claimed", "note": "two  spaces"})
+    assert zc._verify_entry(d, bad_claim) == "signed-ok"
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(bad_claim)]) == 12
+    assert not (d / "timeline.jsonl").exists()
+    assert not (d / "reviews.jsonl").exists()
+    assert not (d / "claims.jsonl").exists()
+    capsys.readouterr()
+
+    # canonical signed entries still append byte-for-byte (never rewritten)
+    ok_event = signed({"kind": "event", "text": "clean signed note"})
+    ok_handoff = signed({"kind": "handoff", "text": "handoff line one\nhandoff line two"})
+    ok_review = signed({"date": "2026-12-29", "did": "did a", "failed": "failed b",
+                        "improvement": "improve c"})
+    for e in (ok_event, ok_handoff, ok_review):
+        assert zc.main(["--dir", str(d), "append-signed", json.dumps(e)]) == 0
+    assert jl(d / "timeline.jsonl") == [ok_event, ok_handoff]
+    assert jl(d / "reviews.jsonl") == [ok_review]
+    for e in jl(d / "timeline.jsonl") + jl(d / "reviews.jsonl"):
+        assert zc._verify_entry(d, e) == "signed-ok"
+
+
+def test_append_signed_ts_must_be_within_5_min_of_clock(zcenv, monkeypatch, capsys):
+    d, clock = zcenv
+    monkeypatch.setenv("ZC_BOT", "atlas")
+    assert zc.main(["--dir", str(d), "keygen", "atlas"]) == 0
+    capsys.readouterr()
+
+    # 300s skew from the module clock is accepted (tests' fixed clock governs)
+    at_edge = isot(T0 - timedelta(seconds=300))
+    assert zc.main(["--dir", str(d), "sign", "--bot", "atlas", "event",
+                    "--ts", at_edge, "at the edge"]) == 0
+    edge = json.loads(capsys.readouterr().out)
+    assert edge["ts"] == at_edge
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(edge)]) == 0
+    capsys.readouterr()
+    before = (d / "timeline.jsonl").read_text()
+
+    # more than 300s old or in the future is refused and writes nothing
+    for delta in (timedelta(seconds=-301), timedelta(seconds=301)):
+        assert zc.main(["--dir", str(d), "sign", "--bot", "atlas", "event",
+                        "--ts", isot(T0 + delta), "outside the window"]) == 0
+        skew = json.loads(capsys.readouterr().out)
+        assert zc.main(["--dir", str(d), "append-signed", json.dumps(skew)]) == 12
+        assert (d / "timeline.jsonl").read_text() == before

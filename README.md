@@ -173,7 +173,10 @@ that moment and answers "Jarvis" until the token expires or moves.
   ledger. Pipe or pass that line to `zc append-signed [- | 'JSON']` on the machine with
   the shared directory: it requires the signature to verify against the bot's current
   registered key — a forgery, unknown key or tampered field is refused exit 12 and
-  nothing is written — then appends under the flock with the usual guard, token
+  nothing is written — re-runs the write path's text checks (`_clean_text`/`_clean_handoff`
+  on `note`/`text`/`did`/`failed`/`improvement`) and refuses exit 12 if they would reject
+  or rewrite the entry, requires the entry's `ts` to be within 5 minutes of the module
+  clock, then appends under the flock with the usual guard, token
   (`--on-behalf`, exit 11/3) rules. `sign` supports `claim`, `done`, `release`, `event`,
   `handoff`, `review`, `active` (pass `--since <existing since>` when renewing a live
   token; a new token's since must be within 5 minutes of now). `claim --force` cannot be
@@ -185,7 +188,8 @@ that moment and answers "Jarvis" until the token expires or moves.
   regardless, and appends one `verify` timeline line when the flagged set changes;
   `zc brief`/`zc status` carry a `ledger:` summary line. Unsigned writes stay accepted
   during the grace period and are flagged on the timeline and in the brief/self-review.
-  `verify` lines themselves are tool audit notes and are skipped when verifying.
+  `verify` lines themselves are tool audit notes (unsigned, bot `zc-verify`) and are
+  skipped when verifying.
   Optional builder flags (`--ts`, `--since`, `--key-id`, `--sig`) are hidden from `--help`.
 
 - `zc active <bot> [--channel C] [--handoff TEXT]` — take or renew the 20-minute token
