@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import os
 import re
+import socket
 import stat
 import tomllib
 import urllib.parse
@@ -194,8 +196,40 @@ def _string_list(value, key):
         raise ConfigError(f"{key} must be an array of non-empty strings")
 
 
+def _loopback_http_host(host: str) -> bool:
+    """Allow plain HTTP only to the local machine.
+
+    Accepted: a literal loopback IP (127.0.0.0/8 or ::1), or the literal name "localhost"
+    when every address it resolves to is loopback. Every other hostname is refused, because
+    DNS can be re-pointed after the check (rebinding) — a name is not proof that the next
+    connection still lands on the loopback interface.
+    """
+    h = host.strip("[]").lower()
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        pass
+    if h != "localhost":
+        return False
+    try:
+        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return False
+    addrs = [str(i[4][0]) for i in infos]
+    if not addrs:
+        return False
+    for a in addrs:
+        try:
+            if not ipaddress.ip_address(a.split("%", 1)[0]).is_loopback:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
 def _extra_providers(cfg: dict) -> dict:
-    """Read the optional [extra_providers] table: provider name -> https base URL."""
+    """Read the optional [extra_providers] table: provider name -> https base URL
+    (plain HTTP is allowed only for loopback)."""
     extra = cfg.get("extra_providers", {})
     if not isinstance(extra, dict):
         raise ConfigError("extra_providers must be a table of provider name = base_url")
@@ -211,11 +245,17 @@ def _extra_providers(cfg: dict) -> dict:
             raise ConfigError(f"extra_providers.{name} must be an https base URL string")
         base = base.rstrip("/")
         parts = urllib.parse.urlsplit(base)
-        if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+        if (parts.scheme not in ("http", "https") or not parts.hostname
+                or parts.username or parts.password
                 or parts.query or parts.fragment or "@" in base or "\\" in base
                 or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in base)):
             raise ConfigError(
                 f"extra_providers.{name} must be an https base URL with no credentials, query or fragment"
+            )
+        if parts.scheme == "http" and not _loopback_http_host(parts.hostname):
+            raise ConfigError(
+                f"extra_providers.{name}: plain HTTP is only allowed for loopback "
+                "(127.0.0.1 or ::1); use https or a literal loopback IP"
             )
         out[name] = base
     return out
