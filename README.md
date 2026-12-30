@@ -17,6 +17,61 @@ A small, **free-only** local LLM router and quota-aware worker autoscaler for Li
 It puts one OpenAI-compatible endpoint on `127.0.0.1:8787` in front of several free
 provider tiers and decides how many local agent workers the machine can afford to run.
 
+## Quickstart
+
+Requires Python 3.11+ and `git`. There are no runtime dependencies.
+
+```bash
+git clone https://github.com/woozyrabbit123/megacook.git
+cd megacook
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -e .
+megacook --version
+```
+
+`pip install -e .` puts `megacook` and `zc` on your PATH (it fetches only the
+setuptools build backend; the offline install is `install.sh` in [INSTALL.md](INSTALL.md)).
+This command needs no key, no model and no network:
+
+```bash
+megacook selfbuild status
+```
+
+Validate the bundled configuration locally. megacook refuses a config file or directory
+that is writable, so install it read-only; `MEGACOOK_DEV_CONFIG=1` is the development
+override that skips the root-ownership check for a checkout (a real install keeps
+`/etc/megacook/config.toml` root-owned):
+
+```bash
+install -d -m 700 ~/.config/megacook
+install -d ~/.config/megacook/dev
+install -m 444 megacook/config.toml ~/.config/megacook/dev/config.toml
+chmod 555 ~/.config/megacook/dev
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml check-config
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml usage
+```
+
+`check-config` prints `configuration OK`; `usage` prints the (empty) token-usage ledger.
+No provider is called.
+
+A `vibe` run is the shortest real job, and it needs a model. Put at least one
+**free-tier** key (no paid account; paid providers are refused) in
+`~/.config/megacook/env`, mode 600 — `OPENROUTER_API_KEY` for example — then start the
+router in one terminal and ask for a plan in another:
+
+```bash
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml router
+
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml vibe plan "a habit tracker that stores daily ticks in the browser" --out ./vibe-demo
+megacook vibe check ./vibe-demo
+```
+
+`vibe plan` writes `spec.md`, `dag.json` and run state into `./vibe-demo`, printing a JSON
+summary of acceptance checks, tests and task waves; `vibe check` confirms every acceptance
+check maps to a test and no two tasks in a wave write the same file
+(`OK: ./vibe-demo: ...`). Systemd install, keys and Hermes wiring: [INSTALL.md](INSTALL.md).
+
 - **Free only by design.** Every configured model must be declared `free = true`, and
   OpenRouter model IDs must end in `:free`. Providers outside the built-in free
   allowlist (e.g. Nous, whose `:free` ids still bill a paid balance) are refused
@@ -33,6 +88,11 @@ provider tiers and decides how many local agent workers the machine can afford t
   environment win.
 - **Measured routing.** `auto` picks the best-ranked model from observed success rate and
   latency, and fails over before a stream starts. You can also pin one explicit model.
+- **Adaptive by provider.** A per-provider ledger tracks requests, successes, 429s, tokens
+  and latency for the whole provider. `auto` moves a provider behind healthy free ones
+  after two consecutive 429s (or a sustained recent 429 share, or recent mean latency over
+  `slow_seconds`), and rots through to it again when no healthy provider can serve.
+  Demotion is an ordering hint, never a ban; the free allowlist is unchanged.
 - **Autoscaler.** Sizes a worker pool from queue depth, available RAM, swap pressure and
   remaining free quota. Starts in **dry run** and changes nothing until you configure an
   adapter (command, HTTP or Python plugin). After a service restart it starts at
@@ -79,6 +139,34 @@ database in `~/.local/state/megacook`.
 
 See [PROVIDERS.md](PROVIDERS.md) for the configured providers, endpoints and limits.
 Cohere, Z.ai and OpenCode Go ship disabled. SambaNova is excluded because it requires payment.
+
+## Diagnose with `megacook doctor`
+
+One read-only command checks the environment, credentials, providers and GPU. It never
+calls a provider, never writes state, and never prints a credential value — keys are
+reported `present`/`absent` with their source (`environment` or `env-file`), and the
+rendered text/JSON gets a final redaction sweep of every known credential value.
+
+    megacook --config /etc/megacook/config.toml doctor
+    megacook --config /etc/megacook/config.toml doctor --json
+
+    megacook doctor
+    [ok  ] env.python             3.12.3 (needs >= 3.11)
+    [ok  ] env.platform           Linux 6.8.0 (x86_64)
+    [ok  ] env.config             /etc/megacook/config.toml valid (8 provider(s))
+    [info] env.dev_config         not set (production config permission checks apply)
+    [ok  ] env.key_file           ~/.config/megacook/env mode 0600, 4 variable(s)
+    [ok  ] providers.configured   8 configured, 4 enabled, 3 routable
+    [ok  ] providers.routable     3 provider(s) routable
+    [ok  ] providers.paid_deny    paid deny active: nous refused
+    [info] gpu.nvidia             no NVIDIA GPU detected (optional; the router is cloud-only)
+
+Exit code is 0 when no check failed (warnings allowed) and 1 when any check failed. It
+reports a broken config instead of raising on it, so a live-config failure is diagnosed
+rather than hidden: an invalid file falls back to the parsed raw stanzas (or the built-in
+defaults) to still show keys and providers. The GPU check is optional — the router is
+cloud-only; `nvidia-smi` is queried when present and otherwise the driver is probed at
+`/proc/driver/nvidia/version`.
 
 ## OpenCode CLI workers (Zen free models)
 
@@ -141,6 +229,28 @@ An autoscaler has one adapter; a plugin adapter replaces the command/HTTP adapte
 The default `max_concurrency = 8` was measured on the rig (8 concurrent short jobs on
 8 different free models, 8/8 OK, no 429); lower it if other clients share the IP.
 
+## Shared queue across rigs (`megacook remote-queue`)
+
+A second machine can drain the same jobs as the rig. `megacook remote-queue`
+is a tiny stdlib HTTP queue with claims, time-boxed leases, heartbeats and
+global / per-node / per-worker caps. A worker on Sentinel's laptop or the
+Oracle standby box claims a job, heartbeats while the model runs, and
+finishes with the answer and token usage. Workers are plumbing, never a new
+agent.
+
+The HTTP listener is off by default: `serve` needs `--enable-listener` and the
+operator's explicit approval before it may be exposed.
+
+    megacook remote-queue serve --enable-listener --state queue.json --port 8789 --token-file tok
+    megacook remote-queue submit --url http://HUB:8789 --token-file tok 'the job'
+    megacook remote-queue status --url http://HUB:8789 --token-file tok
+    megacook remote-queue work --url http://HUB:8789 --token-file tok \
+        --node laptop --worker-id laptop-1 --llm-url http://127.0.0.1:8787/v1 --once
+
+See [docs/multi-rig-queue.md](docs/multi-rig-queue.md) for the API, lease and
+cap rules, and how an existing authenticated listener (the standby gateway)
+can host the queue without opening another port once the operator approves it.
+
 ## Adding another free provider
 
 The five built-in providers are validated against fixed endpoints. To add another
@@ -170,6 +280,46 @@ provider (Nous today) is refused whether it is declared as a built-in or under
 `[extra_providers]`. Every model still needs `free = true`; the `:free` model-id suffix
 rule remains specific to OpenRouter and Nous. Only declare endpoints you trust with the
 key in `api_key_env` — megacook sends that key with every request to the URL you name.
+
+## Adaptive provider routing
+
+`[adaptive]` (all values optional; the defaults are in the shipped template):
+
+```toml
+[adaptive]
+enabled = true
+half_life_seconds = 60.0       # decay of the recent-health window
+rate_limit_threshold = 0.20    # demote when the decayed recent 429 share exceeds this (0 disables)
+rate_limit_streak = 2          # consecutive 429s (no success between) that demote a provider
+slow_seconds = 10.0            # demote when decayed recent mean latency exceeds this (0 disables)
+```
+
+The per-provider ledger lives in the same SQLite store (`provider_ledger` table) and is
+written by the existing `record()` / `record_rate_limit()` calls — model-scoped 429
+cooldowns are unchanged. For each provider it keeps cumulative and per-day counters
+(requests, successes, failures, rate limits, prompt/completion/total tokens), total
+latency and a half-life-decayed recent window. `GET /v1/status` exposes it as
+`provider_usage` and `provider_health` (per provider inside `providers[*]`), and
+`megacook usage` prints a provider table (`megacook usage --json` adds `providers` and
+`provider_health`).
+
+`auto` ordering puts healthy providers first and demoted providers last, keeping the
+ranking and task preference inside each group. A provider is demoted while any of these
+hold, and never removed from the candidate list: `rate_limit_streak` consecutive 429s
+were seen and the last is at most two half-lives old; the decayed recent 429 share
+(smoothed by six pseudo-attempts) is over `rate_limit_threshold`; or the decayed recent
+mean latency (one pseudo-attempt) is over `slow_seconds`. When a provider demotes in the
+middle of a request, its remaining models are skipped for that request when another
+provider is still queued. Explicit model requests and the free-only allowlist are not
+affected.
+
+`scripts/storm_sim.py` measures the effect with a deterministic in-process fake
+transport and simulated clock (no network, no sleeps):
+
+```
+python scripts/storm_sim.py --adaptive off   # baseline ordering
+python scripts/storm_sim.py --adaptive on    # adaptive ordering
+```
 
 ## Jarvis shared awareness (`zc`)
 

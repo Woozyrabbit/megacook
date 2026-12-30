@@ -532,6 +532,10 @@ class WorkerPool:
         self.backoff_base = float(self.oc.get("backoff_base_seconds") or 30)
         self.backoff_max = float(self.oc.get("backoff_max_seconds") or 600)
         self.poll_seconds = float(self.oc.get("poll_seconds") or 2)
+        # How often the in-flight wait loop rewrites the state snapshot so its
+        # `updated` timestamp never goes stale during a long job (the adapter
+        # treats a snapshot older than 180 s as zero live workers).
+        self.state_refresh = float(self.oc.get("state_refresh_seconds") or 5.0)
         self.retry_delay = float(self.oc.get("retry_delay_seconds") or 1)
         self._runner = runner or (lambda model, prompt, workdir, **kw: run_worker(
             model, prompt, workdir, opencode_bin=self.bin, timeout=self.job_timeout,
@@ -1113,7 +1117,14 @@ class WorkerPool:
                 if not pending:
                     break
                 done, _ = concurrent.futures.wait(
-                    pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                    pending, timeout=self.state_refresh,
+                    return_when=concurrent.futures.FIRST_COMPLETED)
+                if not done:
+                    # Heartbeat: refresh the state snapshot while jobs are in
+                    # flight so `updated` never freezes and the autoscaler /
+                    # /v1/status keep seeing the live workers past 180 s.
+                    self._write_state()
+                    continue
                 for future in done:
                     pending.remove(future)
                     try:
@@ -1186,7 +1197,8 @@ class OpenCodeWorkerAdapter:
     the desired-concurrency file this adapter writes.
     """
 
-    def __init__(self, autoscaler_cfg: dict | None = None):
+    def __init__(self, autoscaler_cfg: dict | None = None, *, clock=time.time):
+        self._clock = clock
         a = autoscaler_cfg or {}
         base = (a.get("state_dir") or os.environ.get("MEGACOOK_STATE_DIR")
                 or "~/.local/state/megacook")
@@ -1211,7 +1223,7 @@ class OpenCodeWorkerAdapter:
             return 0
         if not isinstance(state, dict):
             return 0
-        if time.time() - float(state.get("updated") or 0) > self.stale_seconds:
+        if self._clock() - float(state.get("updated") or 0) > self.stale_seconds:
             return 0
         try:
             return max(0, int(state.get("running") or 0))
@@ -1222,6 +1234,6 @@ class OpenCodeWorkerAdapter:
         n = max(0, min(int(n), self.max_workers))
         self.state_dir.mkdir(parents=True, exist_ok=True)
         tmp = self.desired_file.with_suffix(".desired.tmp")
-        tmp.write_text(json.dumps({"desired": n, "ts": time.time(), "pid": os.getpid()}),
+        tmp.write_text(json.dumps({"desired": n, "ts": self._clock(), "pid": os.getpid()}),
                        encoding="utf-8")
         os.replace(tmp, self.desired_file)
