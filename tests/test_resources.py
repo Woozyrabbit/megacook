@@ -239,10 +239,17 @@ def test_detect_darwin_apple_silicon():
 
 
 def test_detect_raises_when_meminfo_missing_on_linux():
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="/proc/meminfo is not readable on Linux"):
         resources.detect(env={}, system="Linux", machine="x86_64", which=lambda n: None,
                          run=fake_run({}), read=fake_read({}), exists=lambda p: False,
                          env_file="/nonexistent/megacook-env")
+
+
+def test_detect_refuses_an_unsupported_os():
+    with pytest.raises(RuntimeError, match=r"unsupported OS 'FreeBSD'.*Linux"):
+        resources.detect(env={}, system="FreeBSD", machine="amd64", which=lambda n: None,
+                         run=fake_run({}), read=fake_read({"/proc/meminfo": MEMINFO}),
+                         exists=lambda p: False, env_file="/nonexistent/megacook-env")
 
 
 # -- plan ------------------------------------------------------------------

@@ -19,9 +19,17 @@ fi
 
 SRC="$(cd -- "$(dirname -- "$0")" && pwd)"
 
+usage() {
+  # Print the header comment block: every leading '#' line after the shebang,
+  # stopping at the first line that is not a comment (no hardcoded line range).
+  awk 'NR == 1 { next }
+       /^#/ { sub(/^# ?/, ""); print; next }
+       { exit }' "$0"
+}
+
 case "${1:-}" in
   -h|--help)
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    usage
     exit 0
     ;;
 esac

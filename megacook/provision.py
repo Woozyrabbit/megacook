@@ -475,7 +475,11 @@ class Installer:
         env = dict(self.env)
         if not self.system_mode:
             env["MEGACOOK_DEV_CONFIG"] = "1"
-        res = self.run([self.python, "-m", "megacook", "--config", cfg, "check-config"],
+        # Verify through the installed launcher, not ``python -m megacook``:
+        # in the venv-less fallback the package lives in
+        # ~/.local/share/megacook/lib, which only the launcher's runner adds
+        # to sys.path (the system python has no megacook installed).
+        res = self.run([str(self.launcher), "--config", cfg, "check-config"],
                        check=False, env=env, cwd=self.home)
         if res.returncode != 0:
             detail = (res.stderr or res.stdout or "").strip()

@@ -185,6 +185,9 @@ def detect(env=None, system=None, machine=None, which=shutil.which, run=subproce
     env = os.environ if env is None else env
     system = system or platform.system()
     machine = machine or platform.machine()
+    if system not in ("Linux", "Darwin"):
+        raise RuntimeError(f"unsupported OS {system!r}: megacook installs on Linux, "
+                           "macOS and WSL only")
     if logical is None:
         # Affinity-aware: a container pinned to 4 CPUs reports 4, not the host's count.
         try:
@@ -210,7 +213,7 @@ def detect(env=None, system=None, machine=None, which=shutil.which, run=subproce
     else:
         text = read("/proc/meminfo")
         if text is None:
-            raise RuntimeError("/proc/meminfo is not readable; cannot detect memory")
+            raise RuntimeError("/proc/meminfo is not readable on Linux; cannot detect memory")
         mem = parse_meminfo(text)
     cgroup_mb = read_cgroup_limit_mb(read=read)
     total_mb = int(mem.get("total_mb") or 0)

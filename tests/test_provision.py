@@ -222,14 +222,39 @@ def test_force_config_rewrites_an_existing_config(tmp_path):
     assert any("config: " + str(cfg) in line for line in lines2)
 
 
+def python_without_venv_or_megacook(tmp_path):
+    """A real interpreter where `-m venv` fails and `import megacook` fails.
+
+    The test venv has megacook installed (editable), so a plain
+    ``python -m megacook`` would wrongly succeed there; ``-S`` hides site
+    packages, which is exactly what a system python without megacook looks
+    like (the package is only in ~/.local/share/megacook/lib).
+    """
+    wrapper = tmp_path / "python-no-venv"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then\n'
+        '  echo "No module named venv" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        f'exec "{sys.executable}" -S "$@"\n'
+    )
+    os.chmod(wrapper, 0o755)
+    return wrapper
+
+
 def test_fallback_runtime_when_venv_is_unavailable(tmp_path):
-    """When `python -m venv` fails, install a plain site dir + sh launcher."""
+    """Real subprocesses: `python -m venv` fails, so the installer uses a plain
+    site dir + sh launcher and its own check-config step really runs against
+    it (regression: the old `python -m megacook` verify could not import the
+    package and failed with "No module named megacook")."""
     home = tmp_path / "home"
     site = home / ".local/share/megacook/lib"
-    rec = Recorder(fail=lambda args: len(args) >= 2 and args[1] == "venv")
-    installer, lines = make(tmp_path, run=rec, python=sys.executable, facts=facts(init="none"))
+    python = python_without_venv_or_megacook(tmp_path)
+    installer, lines = make(tmp_path, python=str(python), facts=facts(init="none"))
     assert installer.run_all() == 0
     assert (site / "megacook/__init__.py").exists()
+    assert not (home / ".local/share/megacook/venv/bin/python").exists()
     runner = site / "run_megacook.py"
     assert runner.exists()
     assert "sys.path.insert" in runner.read_text()
@@ -237,9 +262,11 @@ def test_fallback_runtime_when_venv_is_unavailable(tmp_path):
     assert launcher.stat().st_mode & 0o111
     assert launcher.read_text().startswith("#!/bin/sh\nexec ")
     assert (home / ".local/bin/megacook").resolve() == launcher.resolve()
-    assert any("venv unavailable" in line for line in lines)
+    text = "\n".join(lines)
+    assert "runtime: python venv unavailable, installed to" in text
+    assert "check-config: OK" in text  # the installer's own verify, a real subprocess
 
-    # And the fallback launcher actually works against the installed copy.
+    # And the fallback launcher itself works against the installed copy.
     env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
            "MEGACOOK_DEV_CONFIG": "1"}
     res = subprocess.run([str(home / ".local/bin/megacook"), "--config",
@@ -266,8 +293,9 @@ def test_systemd_layout_starts_router_and_autoscaler(tmp_path):
     assert "systemctl --user restart megacook-router.service megacook-autoscaler.service" in cmds
     assert "systemctl --user start megacook-backup.timer" in cmds
     assert "loginctl enable-linger tester" in cmds
-    # check-config ran through the venv python with the dev override
-    checks = [c for c in rec.calls if c["args"][1:3] == ["-m", "megacook"]]
+    # check-config ran through the installed launcher with the dev override
+    launcher = str(home / ".local/share/megacook/venv/bin/megacook")
+    checks = [c for c in rec.calls if c["args"][0] == launcher]
     assert checks and checks[0]["args"][-1] == "check-config"
     assert checks[0]["env"]["MEGACOOK_DEV_CONFIG"] == "1"
     assert checks[0]["cwd"] == home
@@ -352,8 +380,9 @@ def test_system_mode_installs_root_owned_config_via_sudo(tmp_path):
     assert "/etc/megacook/config.toml router" in (units / "megacook-router.service").read_text()
     assert not (units / "megacook-router.service.d/override.conf").exists()
 
-    checks = [c for c in rec.calls if c["args"][1:3] == ["-m", "megacook"]]
-    assert checks and "MEGACOOK_DEV_CONFIG" not in (checks[0]["env"] or {})
+    checks = [c for c in rec.calls if c["args"][-1] == "check-config"]
+    assert checks and checks[0]["args"][0] == str(home / ".local/share/megacook/venv/bin/megacook")
+    assert "MEGACOOK_DEV_CONFIG" not in (checks[0]["env"] or {})
     assert any("root-owned" in line for line in lines)
 
 
@@ -384,7 +413,7 @@ def test_check_config_failure_is_reported(tmp_path):
     site = home / ".local/share/megacook/venv/lib/site-packages"
     site.mkdir(parents=True)
     rec = Recorder(purelib=site,
-                   fail=lambda args: args[1:3] == ["-m", "megacook"])
+                   fail=lambda args: args[-1] == "check-config")
     installer, _ = make(tmp_path, run=rec, which=lambda n: None, facts=facts(init="none"))
     with pytest.raises(RuntimeError, match="check-config failed"):
         installer.run_all()
@@ -412,6 +441,8 @@ def test_install_sh_help_and_root_refusal(tmp_path):
                          capture_output=True, text=True, timeout=60)
     assert res.returncode == 0
     assert "--dry-run" in res.stdout and "--system" in res.stdout
+    assert "Needs Python 3.11+" in res.stdout
+    assert "#!/usr/bin/env bash" not in res.stdout
 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -422,3 +453,17 @@ def test_install_sh_help_and_root_refusal(tmp_path):
                          env={"PATH": f"{fake_bin}:{os.environ['PATH']}", "HOME": str(tmp_path)})
     assert res.returncode == 1
     assert "not root" in res.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_install_sh_help_follows_the_header_comment_not_a_line_range(tmp_path):
+    copy = tmp_path / "install.sh"
+    lines = (REPO / "install.sh").read_text(encoding="utf-8").splitlines(keepends=True)
+    lines.insert(2, "# extra header line outside the old hardcoded sed range\n")
+    copy.write_text("".join(lines), encoding="utf-8")
+    os.chmod(copy, 0o755)
+    res = subprocess.run(["bash", str(copy), "--help"], capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    assert "extra header line outside the old hardcoded sed range" in res.stdout
+    assert "covered by the test suite." in res.stdout
+    assert "#!/usr/bin/env bash" not in res.stdout
