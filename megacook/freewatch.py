@@ -16,12 +16,15 @@ proof; Nous's ``:free`` ids billed a paid balance):
   outside non-chat families are reported *unverified*;
 - ``zen``         ``type == "chat"`` AND text input/output price == 0.
 
-A proposal is a **draft** pull request that adds ids to the allowlist.  It is
-built only for ids that appeared in a catalogue since the previous snapshot
-(the first run records a baseline) and are not allowlisted already.  Nothing
-is ever merged: the branch is pushed and ``gh pr create --draft`` is called and
-a reviewer decides.  Any fetch, parse, validation or test failure fails closed:
-no proposal is opened and the report says why.
+An empty catalogue (zero extracted ids) is refused: it keeps the previous
+snapshot instead of treating every allowlisted id as gone.
+
+A proposal is a **text artifact only** (``proposal.md`` plus the proposed file
+contents under ``files/``), written into the state dir.  It is built only for
+ids that appeared in a catalogue since the previous snapshot (the first run
+records a baseline) and are not allowlisted already.  It never runs git or gh,
+never mutates the repo, never pushes a branch or opens a PR: a human reviews
+the artifact and applies it by hand.
 """
 from __future__ import annotations
 
@@ -29,7 +32,7 @@ import argparse
 import json
 import os
 import re
-import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -90,12 +93,6 @@ SOURCES = {
 # Provider name used by the config allowlist -> catalogue source name.
 PROVIDER_SOURCE = {"openrouter": "openrouter", "nvidia": "nvidia",
                    "gemini": "gemini", "zen": "zen"}
-
-DEFAULT_GIT_NAME = "woozyrabbit123"
-DEFAULT_GIT_EMAIL = "199810671+woozyrabbit123@users.noreply.github.com"
-DEFAULT_UPSTREAM = "woozyrabbit123/megacook"
-DEFAULT_HEAD_OWNER = "Woozyrabbit"
-
 
 class WatchError(RuntimeError):
     """A catalogue could not be read; that source fails closed for the run."""
@@ -271,13 +268,54 @@ def allowlist(repo_root=None, live_config=None):
 
 
 def load_state(path):
+    """Load state.json.  Missing file = first run; corrupt/unreadable fails loud."""
+    p = Path(path)
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("seen"), dict):
-            return data
-    except (OSError, ValueError):
+        raw = p.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {"schema": SCHEMA, "seen": {}}
+    except OSError as exc:
+        raise WatchError(f"state file {p} could not be read ({type(exc).__name__})") from exc
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise WatchError(f"state file {p} is corrupt: invalid JSON") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("seen"), dict):
+        raise WatchError(f"state file {p} is corrupt: missing 'seen' object")
+    for name, ids in data["seen"].items():
+        if not isinstance(ids, list) or not all(isinstance(mid, str) for mid in ids):
+            raise WatchError(f"state file {p} is corrupt: seen[{name!r}] is not a list of ids")
+    return data
+
+
+def _atomic_write(path, text, mode=0o600):
+    """Write ``text`` atomically (same-dir temp file, mode, fsync, replace)."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp",
+                               dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(path, mode)
+    except OSError:
         pass
-    return {"schema": SCHEMA, "seen": {}}
 
 
 def run(state_dir, *, env=None, live_config=None, repo_root=None, timeout=25.0, fetch=None,
@@ -307,11 +345,20 @@ def run(state_dir, *, env=None, live_config=None, repo_root=None, timeout=25.0, 
     for name, source in SOURCES.items():
         try:
             payload = fetch(name, env, timeout)
+            if not isinstance(payload, dict):
+                raise WatchError(f"{name}: catalogue is not a JSON object")
             ids, skipped = EXTRACTORS[name](payload)
         except WatchError as exc:
             report["sources"][name] = {"ok": False, "error": str(exc)}
             continue
         ids = sorted(set(ids))
+        if not ids:
+            report["sources"][name] = {
+                "ok": False,
+                "error": f"{name}: catalogue returned no free ids (refused; "
+                         "previous snapshot kept)",
+            }
+            continue
         allowed_ids = allowed[source["provider"]]
         new = sorted(set(ids) - allowed_ids)
         gone = sorted(allowed_ids - set(ids))
@@ -327,11 +374,9 @@ def run(state_dir, *, env=None, live_config=None, repo_root=None, timeout=25.0, 
         if fresh:
             report["propose"][name] = fresh
     state = {"schema": SCHEMA, "run": now, "seen": seen}
-    (sd / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n",
-                                  encoding="utf-8")
-    (sd / "last-report.json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n",
-                                         encoding="utf-8")
-    (sd / "last-report.txt").write_text(render_report(report) + "\n", encoding="utf-8")
+    _atomic_write(sd / "state.json", json.dumps(state, indent=1, sort_keys=True) + "\n")
+    _atomic_write(sd / "last-report.json", json.dumps(report, indent=1, sort_keys=True) + "\n")
+    _atomic_write(sd / "last-report.txt", render_report(report) + "\n")
     return report
 
 
@@ -489,9 +534,10 @@ def proposal_body(proposals, report):
             lines.append(f"| {provider} | `{mid}` | {row.get('verification', 'n/a')} |")
     lines += [
         "",
-        "## Review notes (fail-closed: proposal only, never auto-merged)",
+        "## Review notes (text proposal only — nothing is committed, pushed or merged)",
         "",
-        "- The watcher never merges. The owner decides.",
+        "- This is a text artifact: the watcher never runs git/gh, never mutates the repo "
+        "and opens no PR. A human reviews and applies it by hand.",
         "- New model blocks are written `enabled = false`: the id is on the allowlist "
         "(`free = true`) but not routable until a reviewer flips `enabled = true`, so "
         "the template's routing tests keep their pinned behaviour.",
@@ -506,91 +552,27 @@ def proposal_body(proposals, report):
     return "\n".join(lines) + "\n"
 
 
-def _cmd(argv, cwd, env=None, timeout=300.0):
-    return subprocess.run(argv, cwd=str(cwd), env=env, capture_output=True, text=True,
-                          timeout=timeout, stdin=subprocess.DEVNULL)
+def write_proposal(out_dir, proposals, report, *, repo_root=None):
+    """Write the allowlist proposal as text artifacts only.
 
-
-def open_proposal(repo, proposals, report, *, branch=None, base="main",
-                  upstream=DEFAULT_UPSTREAM, head_owner=DEFAULT_HEAD_OWNER,
-                  git_bin="git", gh_bin="gh", test_python=None, run_tests=True):
-    """Open a DRAFT pull request proposing the ids.  Returns (url, error).
-
-    Never merges and never pushes the base branch.  Idempotent per branch: an
-    existing PR for the branch is returned instead of opening a second one.
-    Any failure (fetch, validation, tests, push, gh) returns (None, reason).
+    Never spawns git/gh, never mutates the repo, never pushes or opens a PR.
+    Writes ``proposal.md`` and the full proposed text of each touched file under
+    ``files/<relative path>`` in ``out_dir``.  Returns (proposal_md_path, paths).
     """
-    root = Path(repo).expanduser()
-    branch = branch or "allowlist-watch-" + time.strftime("%Y%m%d", time.gmtime())
-    env = dict(os.environ)
-    env["GH_ALLOW_MUTATIONS"] = "1"  # same override the repo's crew/selfbuild PR paths use
-
-    res = _cmd([gh_bin, "pr", "list", "--repo", upstream, "--head",
-                f"{head_owner}:{branch}", "--state", "all", "--json", "url"], root, env)
-    if res.returncode == 0:
-        try:
-            rows = json.loads(res.stdout or "[]")
-        except ValueError:
-            rows = []
-        if rows:
-            return rows[0].get("url"), None
-
-    res = _cmd([git_bin, "fetch", "upstream", base], root, env)
-    if res.returncode != 0:
-        return None, "git fetch upstream failed: " + (res.stderr or "")[-200:].strip()
-    wt = Path(tempfile.mkdtemp(prefix="freewatch-wt-"))
-    try:
-        res = _cmd([git_bin, "worktree", "add", "-b", branch, str(wt), f"upstream/{base}"],
-                   root, env)
-        if res.returncode != 0:
-            return None, "git worktree add failed: " + (res.stderr or "")[-200:].strip()
-        edits = render_proposal(wt, proposals)
-        for rel, text in edits.items():
-            (wt / rel).write_text(text, encoding="utf-8")
-        res = _cmd([git_bin, "add", "-A"], wt, env)
-        if res.returncode != 0:
-            return None, "git add failed: " + (res.stderr or "")[-200:].strip()
-        total = sum(len(v) for v in proposals.values())
-        title = f"allowlist: propose {total} new free model(s) from the catalogue watch"
-        msg = (title + "\n\n" + "\n".join(
-            f"- {p}: {mid}" for p in sorted(proposals) for mid in proposals[p]) + "\n")
-        res = _cmd([git_bin, "-c", f"user.name={DEFAULT_GIT_NAME}",
-                    "-c", f"user.email={DEFAULT_GIT_EMAIL}", "commit", "-m", msg], wt, env)
-        if res.returncode != 0:
-            return None, "git commit failed: " + (res.stderr or "")[-200:].strip()
-        if run_tests:
-            py = test_python or os.environ.get("MEGACOOK_TEST_PYTHON") or ""
-            if not py:
-                return None, "withheld: no test python configured (MEGACOOK_TEST_PYTHON)"
-            run_env = {k: v for k, v in env.items() if k != "PYTHONPATH"}
-            res = _cmd([py, "-m", "pytest", "-q"], wt, run_env)
-            if res.returncode != 0:
-                tail = ((res.stdout or "") + (res.stderr or ""))[-300:].strip()
-                return None, "withheld: the proposed allowlist fails the test suite: " + tail
-        res = _cmd([git_bin, "push", "-u", "origin", f"HEAD:refs/heads/{branch}"], wt, env)
-        if res.returncode != 0:
-            return None, "git push failed: " + (res.stderr or "")[-200:].strip()
-        body_file = wt / ".pr-body.md"
-        body_file.write_text(proposal_body(proposals, report), encoding="utf-8")
-        res = _cmd([gh_bin, "pr", "create", "--repo", upstream, "--base", base,
-                    "--head", f"{head_owner}:{branch}", "--draft", "--title", title,
-                    "--body-file", str(body_file)], wt, env)
-        if res.returncode != 0:
-            return None, "gh pr create failed: " + (res.stderr or "")[-200:].strip()
-        url = None
-        for line in (res.stdout or "").splitlines():
-            line = line.strip()
-            if line.startswith("http"):
-                url = line
-        if not url:
-            return None, "gh pr create returned no URL"
-        return url, None
-    finally:
-        _cmd([git_bin, "worktree", "remove", "--force", str(wt)], root, env)
-        try:
-            wt.rmdir()
-        except OSError:
-            pass
+    root = Path(repo_root or Path(__file__).resolve().parent.parent).expanduser()
+    out = Path(out_dir).expanduser()
+    files_dir = out / "files"
+    files_dir.mkdir(parents=True, exist_ok=True)
+    edits = render_proposal(root, proposals)
+    written = []
+    for rel, text in sorted(edits.items()):
+        dest = files_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(dest, text, mode=0o644)
+        written.append(str(dest))
+    md = out / "proposal.md"
+    _atomic_write(md, proposal_body(proposals, report), mode=0o644)
+    return str(md), [str(md)] + written
 
 
 # ----------------------------------------------------------------------- CLI
@@ -609,32 +591,38 @@ def main(argv=None):
     ap.add_argument("--timeout", type=float, default=25.0)
     ap.add_argument("--json", action="store_true", help="print the JSON report")
     ap.add_argument("--propose", action="store_true",
-                    help="open a draft allowlist PR for newly appeared free ids")
+                    help="write a text allowlist proposal artifact (no git push, no PR) "
+                         "for newly appeared free ids")
     ap.add_argument("--backlog", action="store_true",
                     help="with --propose, propose every free id not yet allowlisted "
                          "(the whole current diff) instead of only newly appeared ones")
-    ap.add_argument("--test-python", default=None,
-                    help="python for the proposal's test gate (default: $MEGACOOK_TEST_PYTHON)")
-    ap.add_argument("--no-tests", action="store_true",
-                    help="skip the proposal's test gate (debug only)")
+    ap.add_argument("--proposal-dir", default=None,
+                    help="directory for the text proposal artifact "
+                         "(default: <state-dir>/proposals/<UTC date>)")
     args = ap.parse_args(argv)
 
-    report = run(args.state_dir, live_config=args.live_config, repo_root=args.repo,
-                 timeout=args.timeout, include_backlog=args.backlog)
+    try:
+        report = run(args.state_dir, live_config=args.live_config, repo_root=args.repo,
+                     timeout=args.timeout, include_backlog=args.backlog)
+    except WatchError as exc:
+        print(f"freewatch: {exc}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(report, indent=1, sort_keys=True))
     else:
         print(render_report(report))
     if args.propose and report.get("propose"):
         repo = args.repo or str(Path(__file__).resolve().parent.parent)
-        url, err = open_proposal(
-            repo, report["propose"], report,
-            branch="allowlist-watch-backlog" if args.backlog else None,
-            test_python=args.test_python, run_tests=not args.no_tests)
-        if url:
-            print("PROPOSAL_PR " + url)
-        elif err:
-            print("PROPOSAL_WITHHELD " + err)
+        out_dir = (Path(args.proposal_dir) if args.proposal_dir else
+                   Path(args.state_dir).expanduser() / "proposals"
+                   / time.strftime("%Y%m%d", time.gmtime()))
+        try:
+            md, written = write_proposal(out_dir, report["propose"], report, repo_root=repo)
+        except WatchError as exc:
+            print(f"freewatch: proposal not written: {exc}", file=sys.stderr)
+            return 1
+        print("PROPOSAL_WRITTEN " + md)
+        print("PROPOSAL_FILES " + " ".join(written))
     return 0
 
 

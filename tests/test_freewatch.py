@@ -1,7 +1,5 @@
 """Tests for the free-model catalogue watch (megacook.freewatch)."""
 import json
-import shutil
-import subprocess
 import tomllib
 from pathlib import Path
 
@@ -162,6 +160,73 @@ def test_failed_fetch_fails_closed_and_keeps_the_previous_snapshot(tmp_path):
     assert state["seen"]["nvidia"] == ["a/b"]  # old snapshot kept, not emptied
 
 
+def test_empty_catalogue_is_refused_and_keeps_the_previous_snapshot(tmp_path):
+    good = payloads(or_ids=[OR], nv_ids=["a/b"])
+    freewatch.run(tmp_path, fetch=fake_fetch(good), repo_root=REPO, env={})
+    empty = payloads(or_ids=[], nv_ids=["a/b"])  # openrouter answers {"data": []}
+    r = freewatch.run(tmp_path, fetch=fake_fetch(empty), repo_root=REPO, env={})
+    row = r["sources"]["openrouter"]
+    assert row["ok"] is False
+    assert "no free ids" in row["error"]
+    assert "gone" not in row and "catalogue" not in row
+    assert "openrouter" not in r["propose"]
+    state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert state["seen"]["openrouter"] == [OR]  # prior snapshot kept, not overwritten empty
+
+
+def test_removal_is_detected_for_a_non_empty_catalogue(tmp_path):
+    allowed = freewatch.allowlist(repo_root=REPO)
+    nv = sorted(allowed["nvidia"])
+    zen = sorted(allowed["zen"])
+    assert len(nv) >= 2
+    good = payloads(nv_ids=nv, zen_ids=zen)
+    freewatch.run(tmp_path, fetch=fake_fetch(good), repo_root=REPO, env={})
+    state1 = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert state1["seen"]["nvidia"] == nv
+
+    shrunk = payloads(nv_ids=nv[:-1], zen_ids=zen)
+    r = freewatch.run(tmp_path, fetch=fake_fetch(shrunk), repo_root=REPO, env={})
+    row = r["sources"]["nvidia"]
+    assert row["ok"] is True
+    assert row["gone"] == [nv[-1]]
+    state2 = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert state2["seen"]["nvidia"] == nv[:-1]
+
+
+def test_state_is_written_atomically_with_0600_and_corrupt_state_fails_loud(tmp_path):
+    data = payloads(or_ids=[OR], nv_ids=["a/b"])
+    freewatch.run(tmp_path, fetch=fake_fetch(data), repo_root=REPO, env={})
+    state_path = tmp_path / "state.json"
+    assert (state_path.stat().st_mode & 0o777) == 0o600
+    assert not list(tmp_path.glob(".*.tmp"))
+    assert json.loads(state_path.read_text(encoding="utf-8"))["seen"]["openrouter"] == [OR]
+
+    state_path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(freewatch.WatchError, match="corrupt"):
+        freewatch.run(tmp_path, fetch=fake_fetch(data), repo_root=REPO, env={})
+
+    state_path.write_text(
+        json.dumps({"schema": freewatch.SCHEMA, "seen": {"openrouter": "oops"}}),
+        encoding="utf-8")
+    with pytest.raises(freewatch.WatchError, match="corrupt"):
+        freewatch.run(tmp_path, fetch=fake_fetch(data), repo_root=REPO, env={})
+
+
+def test_failed_atomic_write_leaves_previous_state_intact(tmp_path, monkeypatch):
+    data = payloads(or_ids=[OR], nv_ids=["a/b"])
+    freewatch.run(tmp_path, fetch=fake_fetch(data), repo_root=REPO, env={})
+    before = (tmp_path / "state.json").read_text(encoding="utf-8")
+
+    def boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(freewatch.os, "replace", boom)
+    with pytest.raises(OSError):
+        freewatch.run(tmp_path, fetch=fake_fetch(data), repo_root=REPO, env={})
+    assert (tmp_path / "state.json").read_text(encoding="utf-8") == before
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
 def test_report_text_names_unavailable_sources_and_backlog(tmp_path):
     data = payloads(or_ids=[OR], nv_ids=["a/b"], gem_ids=["gemini-3.5-flash-lite"],
                     zen_ids=list(DEFAULT_MODEL_PRIORITY))
@@ -211,92 +276,81 @@ def test_render_proposal_zen_appends_to_the_priority_tuple():
     assert '    "brand-new-free",\n)' in text
 
 
-# ------------------------------------------------------------------ open_pr
+# ------------------------------------------------------------------ proposal artifact
 
 
-def _fake_repo(tmp_path):
-    repo = tmp_path / "repo"
-    (repo / "megacook").mkdir(parents=True)
-    (repo / "tests").mkdir(parents=True)
-    for rel in ("megacook/config.toml", "megacook/config.py", "megacook/opencode_workers.py",
-                "tests/test_nvidia_provider.py"):
-        shutil.copy(REPO / rel, repo / rel)
-    return repo
+def test_write_proposal_writes_text_artifacts_only_and_never_spawns_processes(
+        tmp_path, monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("write_proposal must not spawn subprocesses")
+
+    monkeypatch.setattr("subprocess.run", boom)
+    monkeypatch.setattr("subprocess.Popen", boom)
+    tracked = ("megacook/config.toml", "megacook/config.py",
+               "megacook/opencode_workers.py", "tests/test_nvidia_provider.py")
+    snapshot = {rel: (REPO / rel).read_text(encoding="utf-8") for rel in tracked}
+
+    out = tmp_path / "proposal"
+    report = {"run": "2026-12-30T00:00:00Z",
+              "sources": {"openrouter": {"verification": "price_zero"}}}
+    md, written = freewatch.write_proposal(
+        out, {"openrouter": ["new/model:free"]}, report, repo_root=REPO)
+    assert Path(md) == out / "proposal.md"
+    assert str(out / "files" / "megacook" / "config.toml") in written
+
+    cfg = validate(tomllib.loads(
+        (out / "files" / "megacook" / "config.toml").read_text(encoding="utf-8")))
+    rows = {m["id"]: m for m in cfg["providers"]["openrouter"]["models"]}
+    assert rows["new/model:free"]["free"] is True
+    assert rows["new/model:free"]["enabled"] is False
+
+    body = (out / "proposal.md").read_text(encoding="utf-8")
+    assert "new/model:free" in body and "never runs git/gh" in body
+
+    # the repo is untouched: proposals are text files, not repo mutations
+    for rel, text in snapshot.items():
+        assert (REPO / rel).read_text(encoding="utf-8") == text
+
+    # no auto-push / PR / guard bypass exists any more
+    assert not hasattr(freewatch, "open_proposal")
+    assert not hasattr(freewatch, "subprocess")
+    source = Path(freewatch.__file__).read_text(encoding="utf-8")
+    assert "GH_ALLOW_MUTATIONS" not in source
+    assert "pr\", \"create" not in source
 
 
-def _fake_cmd(calls, wt_src, pr_url="https://github.com/woozyrabbit123/megacook/pull/4242",
-              test_rc=0):
-    def cmd(argv, cwd, env=None, timeout=300.0):
-        calls.append(argv)
-        if argv[:3] == ["git", "worktree", "add"]:
-            wt = Path(argv[5])
-            (wt / "megacook").mkdir(parents=True)
-            (wt / "tests").mkdir()
-            for rel in ("megacook/config.toml", "megacook/config.py",
-                        "megacook/opencode_workers.py", "tests/test_nvidia_provider.py"):
-                shutil.copy(wt_src / rel, wt / rel)
-                (wt / rel).chmod(0o644)  # the source config.toml is read-only by design
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[0] == "py" and "-m" in argv and "pytest" in argv:
-            return subprocess.CompletedProcess(argv, test_rc, "", "1 failed")
-        if len(argv) > 2 and argv[1:3] == ["pr", "list"]:
-            return subprocess.CompletedProcess(argv, 0, "[]", "")
-        if len(argv) > 2 and argv[1:3] == ["pr", "create"]:
-            return subprocess.CompletedProcess(argv, 0, pr_url + "\n", "")
-        return subprocess.CompletedProcess(argv, 0, "", "")
-    return cmd
+def test_cli_propose_writes_a_text_artifact_and_never_pushes(tmp_path, monkeypatch, capsys):
+    def boom(*args, **kwargs):
+        raise AssertionError("the CLI must not spawn git/gh")
+
+    monkeypatch.setattr("subprocess.run", boom)
+    monkeypatch.setattr("subprocess.Popen", boom)
+    fake_report = {
+        "run": "2026-12-30T00:00:00Z", "first_run": False, "mode": "appeared",
+        "sources": {"openrouter": {
+            "ok": True, "verification": "price_zero", "catalogue": 1,
+            "allowlisted": 1, "new": ["new/model:free"], "gone": [],
+            "skipped": {}, "appeared": ["new/model:free"]}},
+        "propose": {"openrouter": ["new/model:free"]},
+    }
+    monkeypatch.setattr(freewatch, "run", lambda *args, **kwargs: fake_report)
+    out = tmp_path / "proposal"
+    rc = freewatch.main(["--state-dir", str(tmp_path / "state"),
+                         "--proposal-dir", str(out), "--propose"])
+    assert rc == 0
+    assert (out / "proposal.md").is_file()
+    assert (out / "files" / "megacook" / "config.toml").is_file()
+    assert "PROPOSAL_WRITTEN" in capsys.readouterr().out
 
 
-def test_open_proposal_opens_a_draft_pr_and_never_merges(tmp_path, monkeypatch):
-    repo = _fake_repo(tmp_path)
-    calls = []
-    monkeypatch.setattr(freewatch, "_cmd", _fake_cmd(calls, repo))
-    report = {"run": "2026-12-30T00:00:00Z", "sources": {
-        "openrouter": {"verification": "price_zero"}}}
-    url, err = freewatch.open_proposal(repo, {"openrouter": ["new/model:free"]}, report,
-                                       branch="allowlist-watch-test", run_tests=False)
-    assert err is None
-    assert url == "https://github.com/woozyrabbit123/megacook/pull/4242"
-    create = [c for c in calls if c[1:3] == ["pr", "create"]][0]
-    assert "--draft" in create and "--head" in create
-    assert create[create.index("--head") + 1] == "Woozyrabbit:allowlist-watch-test"
-    push = [c for c in calls if "push" in c][0]
-    assert "HEAD:refs/heads/allowlist-watch-test" in push
-    flat = " ".join(" ".join(c) for c in calls)
-    assert "merge" not in flat
-    head_pos = push.index("HEAD:refs/heads/allowlist-watch-test")
-    assert "main" not in push[head_pos]
-
-
-def test_open_proposal_is_idempotent_when_the_branch_already_has_a_pr(tmp_path,
-                                                                        monkeypatch):
-    repo = _fake_repo(tmp_path)
-    calls = []
-    inner = _fake_cmd(calls, repo)
-
-    def cmd(argv, cwd, env=None, timeout=300.0):
-        calls.append(argv)
-        if argv[1:3] == ["pr", "list"]:
-            return subprocess.CompletedProcess(argv, 0, json.dumps([{"url": "https://x/1"}]), "")
-        return inner(argv, cwd, env, timeout)
-
-    monkeypatch.setattr(freewatch, "_cmd", cmd)
-    url, err = freewatch.open_proposal(repo, {"openrouter": ["a/b:free"]}, {},
-                                       branch="allowlist-watch-test", run_tests=False)
-    assert (url, err) == ("https://x/1", None)
-    assert not any(c[1:3] == ["pr", "create"] for c in calls)
-
-
-def test_open_proposal_withholds_when_the_tests_fail(tmp_path, monkeypatch):
-    repo = _fake_repo(tmp_path)
-    calls = []
-    monkeypatch.setattr(freewatch, "_cmd", _fake_cmd(calls, repo, test_rc=1))
-    url, err = freewatch.open_proposal(repo, {"openrouter": ["a/b:free"]}, {},
-                                       branch="allowlist-watch-test", test_python="py",
-                                       run_tests=True)
-    assert url is None and "withheld" in err
-    assert not any(c[1:3] == ["pr", "create"] for c in calls)
-    assert not any("push" in c for c in calls)
+def test_cli_fails_loud_on_corrupt_state(tmp_path, capsys):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "state.json").write_text("{broken", encoding="utf-8")
+    rc = freewatch.main(["--state-dir", str(state_dir), "--repo", str(REPO)])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "corrupt" in err and "state.json" in err
 
 
 def test_include_backlog_proposes_the_whole_current_diff(tmp_path):
