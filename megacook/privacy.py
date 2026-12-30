@@ -149,6 +149,39 @@ PERSONAL_SOURCE_MARKERS = frozenset({
     "contact", "contacts", "personal",
 })
 
+# Hard filter for models that train on request data ("contributor" models).
+# Zenith's rule: no API keys, tokens, passwords or credentials; no ID numbers
+# (NI, NHS), addresses, bank or health/benefits documents. Everything else is fine.
+# Any match refuses the request (fail closed); nothing is redacted and forwarded.
+TRAINING_BLOCK_PATTERNS = (
+    # Credential-shaped strings.
+    r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b",
+    r"\bgh[pousr]_[A-Za-z0-9]{20,}\b",
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+    r"\blin_api_[A-Za-z0-9]{16,}\b",
+    r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b",
+    r"\bAKIA[0-9A-Z]{16}\b",
+    r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}",
+    r"(?i)\b(?:api[ _-]?key|access[ _-]?token|auth[ _-]?token|secret[ _-]?key|"
+    r"client[ _-]?secret|password|passwd|passphrase)\b\s*(?:[:=]|is)\s*"
+    r"[\"']?[A-Za-z0-9_!@#$%^&*+=/-]{6,}",
+    # Government IDs, bank details, card numbers (Visa/MC/Amex/Discover shapes).
+    r"(?i)\bnhs\s*(?:number|no\.?)\b",
+    r"\b\d{3}[\s-]\d{3}[\s-]\d{4}\b",
+    r"(?i)\b(?:sort\s*code|account\s*(?:number|no\.?|#)|acct)\b\s*[:#]?\s*\d{6,10}\b",
+    r"\b\d{2}-\d{2}-\d{2}\b",
+    r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b",
+    r"\b(?:4\d{3}|5[1-5]\d{2}|3[47]\d{2}|6(?:011|5\d{2}))(?:[ -]?\d){11,15}\b",
+    # Addresses: house number + street name + street type.
+    r"(?i)\b\d{1,4}\s+[A-Za-z]+(?:\s+[A-Za-z]+){0,3}\s+"
+    r"(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr|close|cl|way|court|ct|"
+    r"place|pl|terrace|crescent|cres|gardens|grove|hill)\b",
+    # Health / benefits documents.
+    r"(?i)\b(?:fit note|sick note|benefit letter|benefits award|benefit award|"
+    r"disability living allowance|attendance allowance|personal independence payment|"
+    r"universal credit|housing benefit|patient record|nhs letter)\b",
+)
+
 
 def content_source_label(body, headers) -> str:
     h = header_map(headers)
@@ -194,6 +227,31 @@ def no_personal_context_ok(body, headers, cfg, trust) -> bool:
     if markers - ALLOWED_CONTENT_SOURCES:
         # Unknown markers fail closed.
         return False
+    return True
+
+
+def training_data_ok(body, headers, cfg, trust) -> bool:
+    """Hard filter for a model that trains on request data (fail closed).
+
+    Requires the labelled, non-personal request that no_personal_context_ok already
+    checks, then refuses anything shaped like a credential, government ID, bank
+    detail, address or health/benefits document. Scans every outbound text part:
+    message content, tool-call arguments and client tool schemas.
+    """
+    if not no_personal_context_ok(body, headers, cfg, trust):
+        return False
+    texts = message_texts(body.get("messages") if isinstance(body, dict) else None)
+    if isinstance(body, dict):
+        arm = tools_text(body.get("tools"))
+        if arm:
+            texts.append(arm)
+    blob = "\n".join(texts)
+    if not blob:
+        return True
+    scan = ISO_TIMESTAMP_RE.sub(" ", blob)
+    for pattern in TRAINING_BLOCK_PATTERNS:
+        if re.search(pattern, scan, re.I):
+            return False
     return True
 
 

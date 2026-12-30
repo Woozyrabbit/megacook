@@ -12,11 +12,12 @@ Limits that live in `megacook/config.toml` can be corrected without code changes
 | Gemini | https://generativelanguage.googleapis.com/v1beta/openai | https://ai.google.dev/gemini-api/docs/openai | Verified: RPD resets at midnight Pacific time. https://ai.google.dev/gemini-api/docs/rate-limits . Gemini 3.5 Flash-Lite is listed as free at https://ai.google.dev/gemini-api/docs/pricing . Local defaults of 5 RPM and 20/day are assumptions; check AI Studio. |
 | Cohere (trial, disabled) | https://api.cohere.ai/compatibility/v1 | https://docs.cohere.com/docs/compatibility-api | Verified trial chat: 20 RPM per model and 1,000 calls/month (https://docs.cohere.com/docs/rate-limits). megacook enforces a stricter hard cap of **500 calls per UTC calendar month** and **10 RPM** in the shared persisted quota store. TPM is unpublished (assumed unused). Daily 500 is assumed so one day cannot exceed the monthly cap. Reset is the UTC calendar month. Ordered default models on the OpenAI-compatible endpoint: `command-a-03-2025` then `command-r7b-12-2024`. `north-mini-code-1.0` is optional, **for evaluation**, and not a default; compatibility-endpoint support for that id is **unverified**. If the compatibility endpoint rejects a model, the native Chat V2 endpoint (`https://api.cohere.ai/v2/chat`) is the documented alternative; this adapter uses the compatibility endpoint only. On a 400/404 model-not-found error megacook marks that id unavailable and tries the next configured Cohere model; each attempt counts against the same 500/month and 10 RPM caps. |
 | Z.ai (disabled) | https://api.z.ai/api/paas/v4 | https://docs.z.ai/guides/develop/openai/python | Pricing lists GLM-4.7-Flash and GLM-4.6V-Flash as Free (https://docs.z.ai/guides/overview/pricing). API ids used here: `glm-4.7-flash`, `glm-4.6v-flash` (lowercase, matching Z.ai model-code style). Numeric RPM/RPD are unpublished (FAQ points at a signed-in console). Assumed: 5 RPM, 200/day, max concurrency 1, reset 00:00 UTC. |
+| OpenCode Go Plus (disabled) | https://opencode.ai/zen/go/v1 | https://opencode.ai/docs/console/go/ | Flat subscription plan (not per-token billing); the Go endpoint only serves Go models. Exact id allowlist in code: `muse-ember-1.1`, `hy4-flash`, `deepseek-v4.1-flash` (no training) and `beam-contributor`, `iceman-contributor-free` (train on request data; limited-time). Usage is a rolling 5-hour / weekly / monthly percentage shown by `hermes usage`; configured caps are local assumptions (12 RPM, 300/day, max_concurrency 3) to keep the allowance from running dry. |
 | SambaNova Cloud | — | https://docs.sambanova.ai/docs/en/models/rate-limits and https://docs.sambanova.ai/docs/en/get-started/api-keys-urls | **Excluded: requires payment.** Current English rate-limit docs apply Developer Tier to every account and return HTTP 402 `PAYMENT_METHOD_REQUIRED` without a linked payment method and credits. megacook is free-only, so no SambaNova adapter is shipped. |
 
 Limits count megacook requests only. If other applications use the same free accounts, lower the configured limits accordingly.
 
-OpenRouter and Nous model IDs must end in `:free`. Every model must be explicitly listed with `free = true`. Cohere and Z.ai also have an exact free-id allowlist in code: paid or unlisted ids are refused even if marked `free = true`. GLM-5.3-Flash and FlashX ids are paid and refused. For Groq, Cloudflare and Gemini, confirm that any newly added model is available on the free plan. New Cloudflare models also need Neuron pricing in their configuration.
+OpenRouter and Nous model IDs must end in `:free`. Every model must be explicitly listed with `free = true`. Cohere, Z.ai and OpenCode Go also have an exact free-id allowlist in code: paid or unlisted ids are refused even if marked `free = true`. GLM-5.3-Flash and FlashX ids are paid and refused. For Groq, Cloudflare and Gemini, confirm that any newly added model is available on the free plan. New Cloudflare models also need Neuron pricing in their configuration.
 
 Paid providers are refused outright: enabling one (e.g. Nous, whose `:free` model IDs bill the account's paid balance) is a hard config error, and the router never lists or routes a provider that is not on the built-in free allowlist. A disabled `[providers.nous]` stanza is tolerated in an existing file.
 
@@ -32,10 +33,36 @@ Use one trial key only. Do not rotate keys, and do not retry a 429 except by hon
 
 Z.ai Terms of Use forbid decision-making activities (https://docs.z.ai/legal-agreement/terms-of-use). megacook therefore routes Z.ai only for `drafting`, `summarising` and `extraction` of non-personal content, and never for feedback or rating calls. The same no-personal-context gate applies. API terms say Z.ai does not train on API content except for safety, abuse prevention, security or troubleshooting; retention is the minimum necessary, with no fixed public deletion period; processing is generally in Singapore (https://docs.z.ai/legal-agreement/privacy-policy and https://docs.z.ai/legal-agreement/terms-of-use). The gate relies on honest caller labels. Standard API keys and Coding Plan keys are different products (https://docs.z.ai/devpack/notice/api-key-management): use a Standard key with `https://api.z.ai/api/paas/v4`. A Coding Plan key is the wrong credential for this adapter. Provider error 1302 is treated as a rate-limit backoff. Error 1113 (no balance) hard-disables Z.ai until the owner runs `megacook enable-provider zai`. Z.ai is never on the private-data allowlist.
 
+## OpenCode Go Plus terms, training models and headers
+
+Verified 30 December 2026 against the live catalogue and responses. OpenCode Go Plus is a flat
+subscription (no per-token charge at this endpoint), and the Go endpoint refuses ids outside the
+plan. Use it for coding-agent traffic only: OpenCode's terms say traffic is monitored for abuse
+that degrades the experience for other users.
+
+Every request sends megacook's own client identity: `User-Agent: megacook/<ver> (+opencode-go)`
+and a stable `x-opencode-session` header per conversation (the caller's `X-Megacook-Session`,
+else the task id, else a hash of the first message). A request without a session id is HTTP 400.
+`muse-ember-1.1` is a reasoning model: a tiny `max_tokens` returns null content, so its configured
+`min_output_tokens = 512` raises the floor.
+
+`beam-contributor` and `iceman-contributor-free` **train on request data** and are free for a
+limited time. They are declared `training = true` in config, and config refuses the file unless
+that flag is set for those two ids, is absent for the other three, and the provider sets
+`no_personal_context = true`. The router refuses any request to a training model unless it
+passes the non-personal label gate (`x-megacook-content-source`: `code`, `technical` or
+`public_doc`) AND a hard filter (`privacy.TRAINING_BLOCK_PATTERNS`) over every outbound text
+part — message content, tool-call arguments and client tool schemas — for credentials, NHS/NI
+numbers, bank details, card numbers, addresses and health/benefits documents. A match refuses the
+request (`training_data_refused`, HTTP 403); nothing is redacted and forwarded. The filter fails
+closed. Because these models are limited-time, a 400/404 model-not-found answer marks only that
+model unavailable (also for any other provider); the provider and its other models stay usable.
+The gate relies on honest caller labels.
+
 ## Enable a disabled adapter
 
 After confirming the account is on a free or trial plan that matches these limits:
 
 1. Put the key in `~/.config/megacook/env`.
 2. Set `enabled = true` for that provider in `/etc/megacook/config.toml`.
-3. Restart the router. Do not add Cohere or Z.ai to `security.private_providers`.
+3. Restart the router. Do not add Cohere, Z.ai or OpenCode Go to `security.private_providers`.
