@@ -257,10 +257,57 @@ def parse_events(stdout: str) -> dict:
             "session_id": session, "errors": errors, "steps": steps}
 
 
+def sandbox_argv(opencode_bin: str, inner: list[str], workdir, *, home=None,
+                 auth_file=None, bwrap: str = "bwrap", env: dict | None = None) -> list[str]:
+    """Wrap a worker command in the bubblewrap sandbox used by selfbuild workers.
+
+    The worker is an LLM agent with tool access, so it must not run same-UID
+    with the rig's home directory visible: ``$HOME`` is masked by a tmpfs
+    (no ``~/.hermes/.env``, ``~/.ssh``, ``~/.config/megacook/env``), ``/run``
+    is masked (no user D-Bus), the environment is cleared, and only the job
+    workdir is writable.  The worker binary, its ``auth.json`` and any explicit
+    ``env`` values are rebound after the masks because the model call needs them.
+    """
+    from .selfbuild.sandbox import (
+        SandboxError, bwrap_argv, default_auth_file, opencode_realpath,
+        resolve_home, sandbox_available, validate_workdir,
+    )
+
+    home_path = resolve_home(home)
+    try:
+        work = validate_workdir(workdir, home=home_path)
+    except SandboxError as e:
+        raise OpenCodeWorkerError(str(e)) from e
+    if not sandbox_available(bwrap):
+        raise OpenCodeWorkerError(
+            "bwrap is not installed; refusing to run an unsandboxed opencode worker "
+            "(pass sandbox=False to override)")
+    try:
+        binary = opencode_realpath(opencode_bin)
+    except SandboxError as e:  # binary missing: let the caller report it
+        raise OpenCodeWorkerError(str(e)) from e
+    auth = Path(auth_file).expanduser() if auth_file else default_auth_file(home_path)
+    ro_files = [(str(binary), str(binary))]
+    if auth.exists():
+        ro_files.append((str(auth), str(auth)))
+    # Only an explicit caller-supplied mapping is forwarded (via --setenv); with
+    # env=None the child sees just PATH/HOME/TMPDIR/LANG, never the host env.
+    forwarded = {str(k): str(v) for k, v in (env or {}).items()
+                 if k not in ("PATH", "HOME", "TMPDIR", "LANG")}
+    return bwrap_argv([str(binary)] + list(inner[1:]), workdir=str(work), home=str(home_path),
+                      ro_files=ro_files, bwrap=bwrap, env=forwarded)
+
+
 def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencode",
                timeout: float = 900.0, env: dict | None = None,
-               answer_file: str | None = None, clock=time.time) -> WorkerResult:
-    """Run one prompt as one ``opencode run`` worker process."""
+               answer_file: str | None = None, clock=time.time, sandbox: bool = True,
+               home=None, auth_file=None, bwrap: str = "bwrap") -> WorkerResult:
+    """Run one prompt as one ``opencode run`` worker process.
+
+    ``sandbox`` (default on) runs the worker inside bubblewrap with a masked
+    ``$HOME`` and a cleared environment; if bwrap is unavailable the job fails
+    closed instead of running with the host home directory readable.
+    """
     if not model.startswith(LOCAL_PREFIX) or "/" in model[len(LOCAL_PREFIX):]:
         raise OpenCodeWorkerError(f"model {model!r} is not an 'opencode/<id>' Zen free model id")
     if not isinstance(prompt, str) or not prompt.strip():
@@ -268,14 +315,37 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     if len(prompt) > 100_000:
         raise OpenCodeWorkerError(f"prompt is {len(prompt)} chars; argv limit is 100000")
     workdir = Path(workdir).expanduser()
-    workdir.mkdir(parents=True, exist_ok=True)
     started = clock()
     t0 = time.monotonic()
+    if sandbox:
+        try:
+            from .selfbuild.sandbox import SandboxError, validate_workdir
+            workdir = validate_workdir(workdir, home=home)
+        except SandboxError as e:
+            return WorkerResult(model=model, success=False, rc=None,
+                                seconds=round(time.monotonic() - t0, 3), error=str(e),
+                                started=started)
+    workdir.mkdir(parents=True, exist_ok=True)
+    child_env = _clean_env(env)
     args = [opencode_bin, "run", "--format", "json", "--model", model, prompt]
+    if sandbox:
+        try:
+            # env=None means "no explicit mapping": forward NOTHING via
+            # --setenv.  Forwarding child_env (a copy of the host environment)
+            # would undo bwrap's --clearenv and leak every host secret.
+            forwarded = None if env is None else _clean_env(env)
+            args = sandbox_argv(opencode_bin, args, workdir, home=home, auth_file=auth_file,
+                                bwrap=bwrap, env=forwarded)
+        except OpenCodeWorkerError as e:
+            return WorkerResult(model=model, success=False, rc=None,
+                                seconds=round(time.monotonic() - t0, 3), error=str(e),
+                                started=started)
+        # bwrap itself needs no host environment; keep its own env minimal too.
+        child_env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")}
     try:
         proc = subprocess.Popen(
             args, cwd=str(workdir), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL, text=True, env=_clean_env(env), start_new_session=True,
+            stdin=subprocess.DEVNULL, text=True, env=child_env, start_new_session=True,
         )
     except FileNotFoundError as e:
         return WorkerResult(model=model, success=False, rc=None,
@@ -578,7 +648,15 @@ class WorkerPool:
             models = [pinned]
         else:
             models = [None] * self.max_attempts
-        workdir = Path(job.get("workdir") or (self.state_dir / "opencode-jobs" / job_id)).expanduser()
+        raw_workdir = Path(job.get("workdir") or (self.state_dir / "opencode-jobs" / job_id)).expanduser()
+        try:
+            from .selfbuild.sandbox import SandboxError, validate_workdir
+            workdir = validate_workdir(raw_workdir)
+        except SandboxError as e:
+            record = {**base, "success": False, "seconds": 0.0, "attempts": [],
+                      "error": f"invalid job workdir: {e}"}
+            self._finish(record, {})
+            return record
         try:
             prompt = self._job_prompt(job)
         except (OpenCodeWorkerError, OSError) as e:
