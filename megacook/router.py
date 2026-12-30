@@ -27,7 +27,7 @@ from .sendtools import (
 )
 from .config import load as load_config, provider_allowed
 from .store import model_key
-from .opencode_workers import read_dead_letter
+from .opencode_workers import DeadLetterError, dead_letter_path, read_dead_letter
 from .untrusted import wrap_tool_messages
 from .store import day_window
 from .config import env_with_file
@@ -1077,6 +1077,12 @@ class Router:
                 "last_rate_limited_at": max((rl["by_model"][k]["last_at"] for k in mine),
                                             default=None),
             }
+        try:
+            dead_letter = read_dead_letter(self.cfg, limit=20)
+        except DeadLetterError as e:
+            # An unreadable/corrupt dead-letter file must be visible, not look empty.
+            dead_letter = {"file": str(dead_letter_path(self.cfg)), "count": None,
+                           "items": [], "error": str(e)}
         workers = {
             "current": auto.get("current_workers") if auto else None,
             "target": auto.get("target_workers") if auto else None,
@@ -1109,7 +1115,7 @@ class Router:
             "cooldowns": cooldowns,
             "rate_limits": rl,
             "last_errors": self.store.last_errors(20),
-            "dead_letter": read_dead_letter(self.cfg, limit=20),
+            "dead_letter": dead_letter,
             "paid": paid,
             "tokens": self.tokens_split(),
         }

@@ -89,6 +89,13 @@ def _opencode(cfg, args):
     if args.opencode_command == "status":
         print(json.dumps(pool.summary(), indent=2))
         return 0
+    if args.opencode_command == "requeue":
+        job = pool.requeue_dead_letter(args.job_id)
+        if job is None:
+            print(f"megacook: no parked opencode job with id {args.job_id!r}", file=sys.stderr)
+            return 1
+        print(job["id"])
+        return 0
     return 2
 
 
@@ -150,6 +157,8 @@ def main(argv=None):
     oc_submit.add_argument("--workdir")
     oc_submit.add_argument("--out")
     osub.add_parser("status", help="show the opencode worker pool state")
+    oc_requeue = osub.add_parser("requeue", help="move a parked job back onto the queue")
+    oc_requeue.add_argument("job_id", help="job id shown in the dead-letter list")
     sb = sub.add_parser("selfbuild",
                         help="self-build service: build megacook from a plain request (run | serve | submit | status)")
     sb.add_argument("selfbuild_args", nargs=argparse.REMAINDER,

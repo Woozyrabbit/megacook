@@ -48,12 +48,15 @@ last retry — or any permanent failure such as an unparseable queue line — is
 *parked*: appended with its reason and attempt summary to
 ``dead_letter_file`` (default ``<state_dir>/opencode_dead_letter.jsonl``), never
 dropped.  ``read_dead_letter()`` exposes the parked list (no prompts) on the
-router's ``GET /v1/status``.
+router's ``GET /v1/status``; a corrupt or unreadable dead-letter file is
+reported as a :class:`DeadLetterError` (the status endpoint surfaces it under
+``dead_letter.error``) instead of looking like an empty queue.
+``requeue_dead_letter(job_id)`` moves one parked job back onto the queue with
+its retry state reset.
 """
 
 from __future__ import annotations
 
-import collections
 import concurrent.futures
 import fcntl
 import hashlib
@@ -110,12 +113,16 @@ DEFAULT_DEAD_LETTER_FILE = "opencode_dead_letter.jsonl"
 DEAD_LETTER_REASON_CHARS = 300
 
 
+class DeadLetterError(RuntimeError):
+    """The dead-letter file cannot be read, is corrupt, or a settle/requeue failed."""
+
+
 def dead_letter_path(cfg: dict) -> Path:
     """Resolve the dead-letter JSONL path from the config (same default as the pool)."""
     oc = cfg.get("opencode_workers") or {}
     raw = oc.get("dead_letter_file")
     if isinstance(raw, str) and raw.strip():
-        return Path(raw).expanduser()
+        return Path(raw.strip()).expanduser()
     state_dir = (cfg.get("server") or {}).get("state_dir") or "~/.local/state/megacook"
     return Path(state_dir).expanduser() / DEFAULT_DEAD_LETTER_FILE
 
@@ -144,32 +151,50 @@ def public_dead_letter_item(entry: dict) -> dict:
     }
 
 
+def _read_dead_letter_entries(path: Path) -> list[dict]:
+    """Parse every entry in the dead-letter JSONL, raising on any unreadable/corrupt line.
+
+    A missing file is an empty dead-letter queue; any other I/O error or a line
+    that is not a JSON object raises :class:`DeadLetterError` so an unreadable
+    dead-letter file is never mistaken for an empty one.  Bytes that are not
+    valid UTF-8 are decoded with replacement so they surface as corrupt JSON
+    rather than a bare ``UnicodeDecodeError``.
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = list(fh)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise DeadLetterError(f"cannot read dead-letter file {path}: {e}") from e
+    entries: list[dict] = []
+    for lineno, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError as e:
+            raise DeadLetterError(
+                f"dead-letter file {path} is corrupt at line {lineno}: invalid JSON") from e
+        if not isinstance(entry, dict):
+            raise DeadLetterError(
+                f"dead-letter file {path} is corrupt at line {lineno}: expected a JSON object")
+        entries.append(entry)
+    return entries
+
+
 def read_dead_letter(cfg: dict, limit: int = 20) -> dict:
     """Read-only dead-letter summary for the status endpoint, newest first.
 
-    Never raises on a missing or damaged file; the count is the number of parsed
-    entries and the items are capped at ``limit``.
+    A missing file is reported as an empty summary; an unreadable or corrupt
+    file raises :class:`DeadLetterError` instead of masquerading as empty.  The
+    count is the number of entries and the items are capped at ``limit``.
     """
     path = dead_letter_path(cfg)
-    count = 0
-    recent: collections.deque = collections.deque(maxlen=max(0, int(limit)))
-    try:
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                count += 1
-                recent.append(entry)
-    except OSError:
-        return {"file": str(path), "count": 0, "items": []}
+    entries = _read_dead_letter_entries(path)
+    recent = entries[-max(0, int(limit)):] if limit else []
     items = [public_dead_letter_item(e) for e in reversed(recent)]
-    return {"file": str(path), "count": count, "items": items}
+    return {"file": str(path), "count": len(entries), "items": items}
 
 
 class OpenCodeWorkerError(ValueError):
@@ -492,8 +517,7 @@ class WorkerPool:
         self.state_dir = Path(cfg["server"]["state_dir"]).expanduser()
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.queue_file = Path(self.oc.get("queue_file") or self.state_dir / DEFAULT_QUEUE_FILE).expanduser()
-        self.dead_letter_file = Path(
-            self.oc.get("dead_letter_file") or self.state_dir / DEFAULT_DEAD_LETTER_FILE).expanduser()
+        self.dead_letter_file = dead_letter_path(cfg)
         self.jobs_file = self.state_dir / JOBS_FILE
         self.state_file = self.state_dir / STATE_FILE
         self.desired_file = self.state_dir / DESIRED_FILE
@@ -594,15 +618,29 @@ class WorkerPool:
     # -- queue -------------------------------------------------------------
 
     @staticmethod
+    def _open_private_append(path: Path):
+        """Open a JSONL file for append with 0600 permissions (prompts/errors are private)."""
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.chmod(path, 0o600)  # tighten a pre-existing file too
+        except OSError:
+            os.close(fd)
+            raise
+        return os.fdopen(fd, "a", encoding="utf-8")
+
+    @staticmethod
     def _append_jsonl(path: Path, obj: dict) -> None:
         """Append one JSON line under an exclusive flock (shared by queue and dead-letter)."""
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = path.with_suffix(path.suffix + ".lock")
         with open(lock_path, "a+") as lock:
+            os.chmod(lock_path, 0o600)
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                with open(path, "a", encoding="utf-8") as fh:
+                with WorkerPool._open_private_append(path) as fh:
                     fh.write(json.dumps(obj) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -664,7 +702,10 @@ class WorkerPool:
                 lines.pop(index)
                 tmp = self.queue_file.with_name(
                     f".{self.queue_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-                tmp.write_text("".join(lines), encoding="utf-8")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.chmod(tmp, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write("".join(lines))
                 os.replace(tmp, self.queue_file)
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
@@ -679,20 +720,67 @@ class WorkerPool:
     # -- dead-letter -------------------------------------------------------
 
     def dead_letter_count(self) -> int:
-        try:
-            with open(self.dead_letter_file, encoding="utf-8") as fh:
-                count = 0
-                for line in fh:
-                    if not line.strip():
-                        continue
+        """Number of parked jobs; raises DeadLetterError if the file is unreadable/corrupt."""
+        return len(_read_dead_letter_entries(self.dead_letter_file))
+
+    def requeue_dead_letter(self, job_id: str) -> dict | None:
+        """Move one parked job back onto the queue with its retry state reset.
+
+        Removes the matching dead-letter entry (under the dead-letter flock so
+        two workers racing on the same job only one wins) and appends the job
+        to the queue without ``_retries`` / ``_not_before`` / ``_last_error``.
+        Returns the requeued job, or ``None`` when no parked entry has that id.
+        """
+        if not isinstance(job_id, str) or not job_id:
+            raise OpenCodeWorkerError("job_id must be a non-empty string")
+        path = self.dead_letter_file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_suffix(path.suffix + ".lock")
+        with open(lock_path, "a+") as lock:
+            os.chmod(lock_path, 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                if not path.exists():
+                    return None
+                entries = _read_dead_letter_entries(path)
+                matches = [e for e in entries if str(e.get("job_id") or "") == job_id]
+                if not matches:
+                    return None
+                entry = matches[-1]
+                raw_job = entry.get("job")
+                if not isinstance(raw_job, dict):
+                    raise DeadLetterError(
+                        f"dead-letter entry for {job_id!r} has no job payload to requeue")
+                job = {k: v for k, v in raw_job.items()
+                       if k not in ("_retries", "_not_before", "_last_error")}
+                job["id"] = job_id
+                remaining = [e for e in entries
+                             if str(e.get("job_id") or "") != job_id]
+                tmp = path.with_name(
+                    f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.chmod(tmp, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fd = -1
+                        fh.write("".join(json.dumps(e) + "\n" for e in remaining))
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    # Append to the queue before dropping the parked entry: a
+                    # crash leaves a duplicate, never a lost job.
+                    self._append_jsonl(self.queue_file, job)
+                    os.replace(tmp, path)
+                except Exception:
+                    if fd >= 0:
+                        os.close(fd)
                     try:
-                        if isinstance(json.loads(line), dict):
-                            count += 1
-                    except ValueError:
-                        continue
-                return count
-        except OSError:
-            return 0
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    raise
+                return job
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
     def _park(self, job: dict, record: dict, job_id: str, reason: str, retries: int) -> None:
         attempts = []
@@ -755,23 +843,38 @@ class WorkerPool:
         self._park(job, record, job_id, reason, retries)
         return record
 
-    def _settle_safely(self, job: dict, record: dict) -> None:
-        """Settle a failed job; a settle error must never lose the result record."""
+    def _settle_and_finish(self, job: dict, record: dict, tokens: dict) -> None:
+        """Settle a popped job's failure, then write its result record.
+
+        Settling runs after the job has been popped from the queue, so a failed
+        append (read-only dir, full disk) must not be swallowed: the failed
+        record is still written to ``opencode_jobs.jsonl`` when possible and a
+        :class:`DeadLetterError` propagates loudly to the pool caller.
+        """
+        job_id = str(record.get("job_id") or job.get("id") or "")
         try:
             self.settle_failure(job, record)
-        except Exception:  # noqa: BLE001
-            log.warning("opencode dead-letter settle failed", exc_info=True)
+        except Exception as e:  # noqa: BLE001 - re-raised as DeadLetterError below
+            try:
+                self._finish(record, tokens)
+            except Exception:  # noqa: BLE001 - keep the original settle failure loud
+                log.error("could not record unsettled opencode job %s", job_id, exc_info=True)
+            log.error("opencode dead-letter settle failed for job %s", job_id, exc_info=True)
+            raise DeadLetterError(
+                f"cannot settle failed opencode job {job_id}: {e}") from e
+        self._finish(record, tokens)
 
     def _run_claimed(self, job: dict) -> dict:
         """Run a job claimed from the queue and settle any failure."""
         try:
             return self.run_job(job, settle=True)
+        except DeadLetterError:
+            raise
         except Exception as e:  # noqa: BLE001 - a worker crash is a failed job
             log.warning("opencode worker crashed", exc_info=True)
             record = {"job_id": str(job.get("id") or ""), "success": False,
                       "seconds": 0.0, "error": f"worker crashed: {e}", "attempts": []}
-            self._settle_safely(job, record)
-            self._finish(record, {})
+            self._settle_and_finish(job, record, {})
             return record
 
     # -- backoff -----------------------------------------------------------
@@ -854,8 +957,9 @@ class WorkerPool:
             record = {**base, "success": False, "seconds": 0.0, "retryable": False,
                       "error": "invalid queue line (not a JSON object)", "attempts": []}
             if settle:
-                self._settle_safely(job, record)
-            self._finish(record, {})
+                self._settle_and_finish(job, record, {})
+            else:
+                self._finish(record, {})
             return record
         pinned = job.get("model")
         if pinned is not None:
@@ -864,8 +968,9 @@ class WorkerPool:
                           "retryable": False,
                           "error": f"pinned model {pinned!r} is not in the resolved Zen free list"}
                 if settle:
-                    self._settle_safely(job, record)
-                self._finish(record, {})
+                    self._settle_and_finish(job, record, {})
+                else:
+                    self._finish(record, {})
                 return record
             models = [pinned]
         else:
@@ -876,8 +981,11 @@ class WorkerPool:
             workdir = validate_workdir(raw_workdir)
         except SandboxError as e:
             record = {**base, "success": False, "seconds": 0.0, "attempts": [],
-                      "error": f"invalid job workdir: {e}"}
-            self._finish(record, {})
+                      "retryable": False, "error": f"invalid job workdir: {e}"}
+            if settle:
+                self._settle_and_finish(job, record, {})
+            else:
+                self._finish(record, {})
             return record
         try:
             prompt = self._job_prompt(job)
@@ -885,8 +993,9 @@ class WorkerPool:
             record = {**base, "success": False, "seconds": 0.0, "attempts": [],
                       "retryable": False, "error": f"cannot read job prompt: {e}"}
             if settle:
-                self._settle_safely(job, record)
-            self._finish(record, {})
+                self._settle_and_finish(job, record, {})
+            else:
+                self._finish(record, {})
             return record
         attempts: list[dict] = []
         answer: str | None = None
@@ -941,9 +1050,11 @@ class WorkerPool:
             "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16],
             "attempts": attempts,
         }
+        tokens = attempts[-1]["tokens"] if attempts else {}
         if not success and settle:
-            self._settle_safely(job, record)
-        self._finish(record, attempts[-1]["tokens"] if attempts else {})
+            self._settle_and_finish(job, record, tokens)
+        else:
+            self._finish(record, tokens)
         return record
 
     def _finish(self, record: dict, tokens: dict) -> None:
@@ -970,8 +1081,10 @@ class WorkerPool:
                 stats["tokens"] += int((attempt.get("tokens") or {}).get("total") or 0)
         self.jobs_file.parent.mkdir(parents=True, exist_ok=True)
         with self._state_lock:
-            with open(self.jobs_file, "a", encoding="utf-8") as fh:
+            with self._open_private_append(self.jobs_file) as fh:
                 fh.write(json.dumps(record) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
         self._write_state()
 
     # -- drain loops -------------------------------------------------------
@@ -1005,6 +1118,8 @@ class WorkerPool:
                     pending.remove(future)
                     try:
                         results.append(future.result())
+                    except DeadLetterError:
+                        raise
                     except Exception as e:  # noqa: BLE001 - a worker crash is a failed job
                         log.warning("opencode worker crashed", exc_info=True)
                         results.append({"success": False, "error": f"worker crashed: {e}"})
