@@ -50,6 +50,7 @@ class FakeUpstream:
                 fake.calls.append({
                     "provider": provider, "path": self.path, "body": body,
                     "authorization": self.headers.get("Authorization"),
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
                 })
                 queue = fake.responses.get(provider, [])
                 spec = queue.pop(0) if queue else {}

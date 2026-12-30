@@ -13,10 +13,12 @@ import urllib.error
 import urllib.request
 
 from .cache import Inflight, ResponseCache, cache_key, cache_opt_out
+from . import __version__
 from .config import ConfigError, check_free
 from .privacy import (
     agent_identity, classify_trust, content_source_label, kill_switch_on, load_denylist,
     no_personal_context_ok, personal_source_markers, redact_messages, redact_tools,
+    training_data_ok,
 )
 from .routing import classify_task, order_for_task, provider_allows
 from .sendtools import (
@@ -135,6 +137,10 @@ def inspect_event(event):
 
 
 MAX_TOKENS = 2 ** 63 - 1
+# A model-not-found answer (400 model-not-found text or 404) marks that one model
+# unavailable for this long and no longer, so a transient 404 or a fixed catalogue
+# recovers on its own instead of retiring the model for good.
+MODEL_UNAVAILABLE_TTL_SECONDS = 3600
 
 
 def extract_usage(obj):
@@ -514,6 +520,22 @@ class Router:
                     out.append((name, m["id"]))
         return out
 
+    def model_spec(self, provider, mid):
+        p = self.cfg["providers"].get(provider) or {}
+        for m in p.get("models", []) or []:
+            if m.get("id") == mid:
+                return m
+        return {}
+
+    def model_trains(self, provider, mid) -> bool:
+        """True when the model's config declares that it trains on request data."""
+        return self.model_spec(provider, mid).get("training") is True
+
+    def user_agent(self, provider) -> str:
+        if provider == "opencode-go":
+            return f"megacook/{__version__} (+opencode-go)"
+        return f"megacook/{__version__}"
+
     def _cohere_candidates(self, requested, candidates):
         chain = [(p, m) for p, m in self.models() if p == "cohere"]
         if not chain:
@@ -587,6 +609,12 @@ class Router:
             effort = role_cfg.get("reasoning_effort")
             if effort and "reasoning_effort" not in payload:
                 payload["reasoning_effort"] = effort
+        floor = m.get("min_output_tokens") or 0
+        if floor:
+            # Reasoning models (e.g. muse-ember-1.1) return null content when the
+            # reasoning budget eats a tiny answer cap; this floor is a property of
+            # the model, so it is applied after any role cap as well.
+            output = max(output, min(floor, cap))
         payload.pop("max_completion_tokens", None)
         payload["max_tokens"] = output
         encoded = json.dumps(payload, ensure_ascii=False).encode()
@@ -603,6 +631,8 @@ class Router:
         return payload, neurons
 
     def complete(self, body, headers=None, task_id=None, role=None, session=None):
+        if session is None:
+            session = header_session(headers)
         if self.cfg_error:
             raise RequestError(503, f"configuration invalid: {self.cfg_error}", "config_error")
         if not isinstance(body, dict):
@@ -691,15 +721,25 @@ class Router:
                     403, "private request refused: no allowlisted provider is available",
                     "private_provider_required")
         gated = []
+        training_refused = False
         for provider, mid in candidates:
             spec = self.cfg["providers"].get(provider) or {}
             if spec.get("no_personal_context") and not no_personal_context_ok(body, headers, self.cfg, trust):
                 continue
             if provider == "zai" and task in ("feedback", "rating"):
                 continue
+            if self.model_trains(provider, mid) and not training_data_ok(body, headers, self.cfg, trust):
+                training_refused = True
+                continue
             gated.append((provider, mid))
         candidates = gated
         if not candidates:
+            if training_refused:
+                raise RequestError(
+                    403, "request refused: training-on-data model needs a labelled public request "
+                         "(x-megacook-content-source: code|technical|public_doc) with no personal, "
+                         "credential, ID, bank or health data",
+                    "training_data_refused")
             raise RequestError(
                 403, "request refused: provider requires a non-personal content label",
                 "personal_context_refused")
@@ -743,7 +783,8 @@ class Router:
             selected, result = self._complete_upstream(work, candidates, streaming,
                                                         task_id=task_id, role=role,
                                                         max_attempts=max_attempts,
-                                                        pinned_cohere=pinned_cohere)
+                                                        pinned_cohere=pinned_cohere,
+                                                        session=session)
             if use_cache and isinstance(result, dict):
                 self.cache.put(ckey, {"model": selected, "body": result})
             if slot is not None:
@@ -757,7 +798,7 @@ class Router:
             raise
 
     def _complete_upstream(self, work, candidates, streaming, task_id=None, role=None,
-                           max_attempts=6, pinned_cohere=False):
+                           max_attempts=6, pinned_cohere=False, session=None):
         errors = []
         left_other_provider = False
         for provider, mid in candidates:
@@ -775,7 +816,7 @@ class Router:
             if self.store.get_state(f"hard_disabled:{provider}"):
                 errors.append(f"{provider}: hard-disabled until the owner re-enables it")
                 continue
-            if provider == "cohere" and self.store.get_state(f"unavailable_model:{model_key(provider, mid)}"):
+            if self.store.unavailable(f"unavailable_model:{model_key(provider, mid)}"):
                 errors.append(f"{model_key(provider, mid)}: marked unavailable")
                 continue
             key, base = self.credentials(provider)
@@ -803,8 +844,12 @@ class Router:
                     "Authorization": f"Bearer {key}",
                     "Content-Type": "application/json",
                     "Accept": "text/event-stream" if streaming else "application/json",
-                    "User-Agent": "megacook/0.2.0",
+                    "User-Agent": self.user_agent(provider),
                 }
+                if provider == "opencode-go":
+                    # OpenCode monitors traffic for abuse: identify the client and keep one
+                    # stable session id per conversation (a missing header is HTTP 400).
+                    req_headers["x-opencode-session"] = opencode_session_id(work, session, task_id)
                 resp = self.transport(provider, base + "/chat/completions", payload, req_headers,
                                       self.cfg["server"]["timeout_seconds"])
                 status = getattr(resp, "status", 200)
@@ -882,8 +927,10 @@ class Router:
                 if slot is not None:
                     slot.release()
                 latency = time.monotonic() - started
-                if provider == "cohere" and model_not_found(e):
-                    self.store.set_state(f"unavailable_model:{model_key(provider, mid)}", "1")
+                if model_not_found(e):
+                    self.store.mark_unavailable(
+                        f"unavailable_model:{model_key(provider, mid)}",
+                        MODEL_UNAVAILABLE_TTL_SECONDS,)
                     self.store.record(provider, mid, False, latency, "model not found",
                                       task_id=task_id, role=role)
                     log.warning("%s marked unavailable after model-not-found", model_key(provider, mid))
@@ -1063,6 +1110,36 @@ class Router:
             "last_errors": self.store.last_errors(20),
             "paid": paid,
         }
+
+
+SESSION_ID_RE = re.compile(r"[A-Za-z0-9._:@-]{1,128}")
+
+
+def header_session(headers):
+    """Validated X-Megacook-Session header value, or None."""
+    if not headers or not hasattr(headers, "items"):
+        return None
+    for key, value in headers.items():
+        if str(key).lower() == "x-megacook-session" and isinstance(value, str):
+            return value if SESSION_ID_RE.fullmatch(value) else None
+    return None
+
+
+def opencode_session_id(body, session=None, task_id=None) -> str:
+    """Stable OpenCode Go session id (x-opencode-session).
+
+    Prefers the caller's session id, then the task id, and falls back to a hash of
+    the conversation's first message so every turn of one conversation shares it.
+    """
+    if session:
+        return session
+    if task_id:
+        return task_id
+    messages = body.get("messages") if isinstance(body, dict) else None
+    head = messages[0] if isinstance(messages, list) and messages and isinstance(messages[0], dict) else {}
+    seed = json.dumps({"role": head.get("role"), "content": head.get("content")},
+                      ensure_ascii=False, sort_keys=True, default=str)
+    return "megacook-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
 
 def model_not_found(error) -> bool:

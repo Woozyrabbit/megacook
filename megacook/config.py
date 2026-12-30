@@ -22,12 +22,27 @@ OFFICIAL = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
     "cohere": "https://api.cohere.ai/compatibility/v1",
     "zai": "https://api.z.ai/api/paas/v4",
+    "opencode-go": "https://opencode.ai/zen/go/v1",
 }
 
 # Exact free model ids. A paid or unlisted id is refused even if marked free = true.
 FREE_IDS = {
     "cohere": frozenset({"command-a-03-2025", "command-r7b-12-2024", "north-mini-code-1.0"}),
     "zai": frozenset({"glm-4.7-flash", "glm-4.6v-flash"}),
+    # OpenCode Go Plus is a flat subscription (no per-token billing on this endpoint).
+    # Only ids verified against the Go catalogue are allowed; a paid Zen-only id is refused.
+    "opencode-go": frozenset({
+        "muse-ember-1.1", "hy4-flash", "deepseek-v4.1-flash",
+        "beam-contributor", "iceman-contributor-free",
+    }),
+}
+
+# Models verified to train on request data (OpenCode Go "contributor" models).
+# A model in this set MUST be declared training = true; no other model may claim it.
+# The router refuses any request to a training = true model unless it passes the
+# public, credential-free hard filter in privacy.training_data_ok.
+TRAINING_MODELS = {
+    "opencode-go": frozenset({"beam-contributor", "iceman-contributor-free"}),
 }
 
 EXTRA_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
@@ -379,7 +394,23 @@ def validate(cfg: dict) -> dict:
                     raise ConfigError("model.enabled must be boolean")
                 _int(m, "rpm")
                 _int(m, "daily")
+                if "training" in m and not isinstance(m["training"], bool):
+                    raise ConfigError(f"{name}/{m['id']}: training must be boolean")
+                trains = TRAINING_MODELS.get(name, frozenset())
+                if m["id"] in trains and m.get("training") is not True:
+                    raise ConfigError(
+                        f"{name}/{m['id']}: this model trains on request data and must be "
+                        "declared training = true"
+                    )
+                if m.get("training") is True and m["id"] not in trains:
+                    raise ConfigError(
+                        f"{name}/{m['id']}: training = true is not verified for this model"
+                    )
                 _int({"max_output_tokens": m.setdefault("max_output_tokens", 2048)}, "max_output_tokens", 1)
+                if "min_output_tokens" in m:
+                    _int(m, "min_output_tokens", 1, 10_000_000)
+                    if m["min_output_tokens"] > m["max_output_tokens"]:
+                        raise ConfigError(f"{name}/{m['id']}: min_output_tokens must be <= max_output_tokens")
                 if "max_request_bytes" in m:
                     _int(m, "max_request_bytes", 1)
             if "allowed_classes" in p:
@@ -388,6 +419,13 @@ def validate(cfg: dict) -> dict:
                 p.setdefault("no_personal_context", True)
             if "no_personal_context" in p and not isinstance(p["no_personal_context"], bool):
                 raise ConfigError(f"{name}.no_personal_context must be boolean")
+            trains_here = [m for m in p.get("models", []) if m.get("training") is True]
+            if trains_here and p.get("no_personal_context") is not True:
+                # A training-enabled model only ever receives a labelled, personal-free request,
+                # so the provider must also be kept off the private-provider allowlist.
+                raise ConfigError(
+                    f"{name}: provider with training-enabled models must set no_personal_context = true"
+                )
             if "max_concurrency" in p:
                 _int(p, "max_concurrency", 1, 8)
             if "monthly" in p:
@@ -525,7 +563,7 @@ def validate(cfg: dict) -> dict:
         for name in sec["private_providers"]:
             if name not in providers:
                 raise ConfigError(f"security.private_providers: unknown provider {name}")
-            if name in ("cohere", "zai"):
+            if name in ("cohere", "zai") or providers[name].get("no_personal_context") is True:
                 raise ConfigError(f"security.private_providers: {name} cannot receive private requests")
         sec.setdefault("private_patterns", [
             r"\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b",

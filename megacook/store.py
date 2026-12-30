@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import json
 import logging
 import os
 import sqlite3
@@ -539,3 +540,24 @@ class Store:
         with self.tx() as db:
             row = db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
             return row["value"] if row else None
+
+    def mark_unavailable(self, key, ttl_seconds):
+        """Record a temporary unavailable marker that expires after ttl_seconds."""
+        until = self.clock() + max(0.0, float(ttl_seconds))
+        self.set_state(key, json.dumps({"until": until}))
+
+    def unavailable(self, key) -> bool:
+        """True while a mark_unavailable marker is still live (expired markers clear)."""
+        raw = self.get_state(key)
+        if not raw:
+            return False
+        if raw == "1":  # bare marker written without an expiry: treat as live
+            return True
+        try:
+            until = float(json.loads(raw)["until"])
+        except (ValueError, KeyError, TypeError):
+            return True
+        if self.clock() < until:
+            return True
+        self.set_state(key, "")
+        return False

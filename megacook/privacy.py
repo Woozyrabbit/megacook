@@ -149,6 +149,46 @@ PERSONAL_SOURCE_MARKERS = frozenset({
     "contact", "contacts", "personal",
 })
 
+# Hard filter for models that train on request data ("contributor" models).
+# Zenith's rule: no API keys, tokens, passwords or credentials; no ID numbers
+# (NI, NHS), addresses, bank or health/benefits documents. Everything else is fine.
+# Any match refuses the request (fail closed); nothing is redacted and forwarded.
+TRAINING_BLOCK_PATTERNS = (
+    # Credential-shaped strings.
+    r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b",
+    r"\bgh[pousr]_[A-Za-z0-9]{20,}\b",
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+    r"\blin_api_[A-Za-z0-9]{16,}\b",
+    r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b",
+    r"\bAKIA[0-9A-Z]{16}\b",
+    r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}",
+    # Bare JWT (three base64url parts, header starting eyJ) — credential-bearing even
+    # without a "Bearer" prefix.
+    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+    # National Insurance numbers: compact AB123456C and the spaced AB 12 34 56 C.
+    r"\b[A-CEGHJ-PR-TW-Z]{2}(?:\s?\d{2}){3}\s?[A-D]\b",
+    r"(?i)\b(?:api[ _-]?key|access[ _-]?token|auth[ _-]?token|secret[ _-]?key|"
+    r"client[ _-]?secret|password|passwd|passphrase)\b\s*(?:[:=]|is)\s*"
+    r"[\"']?[A-Za-z0-9_!@#$%^&*+=/-]{6,}",
+    # Government IDs, bank details, card numbers (Visa/MC/Amex/Discover shapes).
+    r"(?i)\bnhs\s*(?:number|no\.?)\b",
+    r"\b\d{3}[\s-]\d{3}[\s-]\d{4}\b",
+    r"(?i)\b(?:sort\s*code|account\s*(?:number|no\.?|#)|acct)\b\s*[:#]?\s*\d{6,10}\b",
+    r"\b\d{2}-\d{2}-\d{2}\b",
+    r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b",
+    r"\b(?:4\d{3}|5[1-5]\d{2}|3[47]\d{2}|6(?:011|5\d{2}))(?:[ -]?\d){11,15}\b",
+    # Addresses: house number + CAPITALISED street name + street type. The capital
+    # letter is required so prose like "5 ms each way" or "2 minutes down the road"
+    # is not read as an address (false positives there refuse ordinary code).
+    r"\b\d{1,4}[A-Za-z]?\s+(?:[A-Z][a-zA-Z'-]+\s+){1,3}"
+    r"(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Close|Cl|Way|Court|Ct|"
+    r"Place|Pl|Terrace|Crescent|Cres|Gardens|Grove|Hill)\b",
+    # Health / benefits documents.
+    r"(?i)\b(?:fit note|sick note|benefit letter|benefits award|benefit award|"
+    r"disability living allowance|attendance allowance|personal independence payment|"
+    r"universal credit|housing benefit|patient record|nhs letter)\b",
+)
+
 
 def content_source_label(body, headers) -> str:
     h = header_map(headers)
@@ -194,6 +234,97 @@ def no_personal_context_ok(body, headers, cfg, trust) -> bool:
     if markers - ALLOWED_CONTENT_SOURCES:
         # Unknown markers fail closed.
         return False
+    return True
+
+
+def _outbound_value_text(value) -> str:
+    """Text for one outbound value: strings as-is, everything else JSON-dumped.
+
+    Non-string shapes (dict message content, dict tool-call arguments, response_format,
+    stop, metadata, ...) are serialised rather than skipped so nothing answers a provider
+    without being scanned.
+    """
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def outbound_texts(body) -> list[str]:
+    """Every outbound text part of a chat request, including non-string shapes.
+
+    Covers every message field except `role` (str, list of parts or dict content,
+    tool_calls / function_call arguments of any shape) and every other request field
+    (tools, response_format, tool_choice, stop, metadata, ...).
+    """
+    if not isinstance(body, dict):
+        return [_outbound_value_text(body)] if body is not None else []
+    texts = []
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if isinstance(msg, dict):
+                for key, value in msg.items():
+                    if key == "role":
+                        continue
+                    text = _outbound_value_text(value)
+                    if text:
+                        texts.append(text)
+            else:
+                text = _outbound_value_text(msg)
+                if text:
+                    texts.append(text)
+    elif messages is not None:
+        text = _outbound_value_text(messages)
+        if text:
+            texts.append(text)
+    for key, value in body.items():
+        if key == "messages":
+            continue
+        text = _outbound_value_text(value)
+        if text:
+            texts.append(text)
+    return texts
+
+
+def training_data_ok(body, headers, cfg, trust) -> bool:
+    """Hard filter for a model that trains on request data (fail closed).
+
+    Requires the labelled, non-personal request that no_personal_context_ok already
+    checks, then refuses anything shaped like a credential, government ID, bank
+    detail, address or health/benefits document. Scans every outbound text part:
+    message content (any shape), tool-call names and arguments, client tool schemas
+    and every other field of the request body. A request carrying messages but no
+    scannable text is refused rather than treated as clean.
+    """
+    if not no_personal_context_ok(body, headers, cfg, trust):
+        return False
+    messages = body.get("messages") if isinstance(body, dict) else None
+    if isinstance(messages, list) and messages:
+        message_texts_only = []
+        for msg in messages:
+            if isinstance(msg, dict):
+                message_texts_only.extend(
+                    _outbound_value_text(v) for k, v in msg.items() if k != "role")
+            else:
+                message_texts_only.append(_outbound_value_text(msg))
+        # Fail closed: a conversation whose messages carry no scannable text at all
+        # (null content, empty dict, ...) is refused rather than passed as clean.
+        if not any(t.strip() for t in message_texts_only):
+            return False
+    texts = outbound_texts(body)
+    scan = ISO_TIMESTAMP_RE.sub(" ", "\n".join(texts))
+    if not scan.strip():
+        return True
+    # Per-pattern flags: patterns that must be case-insensitive carry their own (?i),
+    # so the capitalised-address rule keeps its capital-letter requirement.
+    for pattern in TRAINING_BLOCK_PATTERNS:
+        if re.search(pattern, scan):
+            return False
     return True
 
 
