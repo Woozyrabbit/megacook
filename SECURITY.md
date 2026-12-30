@@ -32,10 +32,13 @@ enforced by the router.
   or none of those providers can serve the request, the router refuses. It does not fall
   back to a provider outside the list.
 - **Private-pattern denylist.** The default `security.private_patterns` list matches UK
-  National Insurance number shapes, UK postcodes, phone numbers, email addresses, and
-  generic health and benefits terms. It contains no personal data. A hit on an untagged
-  request marks that request private: it goes only to `security.private_providers`, or it
-  is refused. Integrations must tag memory-derived context as private.
+  National Insurance number shapes, UK postcodes, phone numbers (UK national `0…` /
+  `+44`, US `555-123-4567` / `(555) 123-4567` / `+1 555 123 4567`, Australian
+  `(02) 1234 5678` / `+61 412 345 678`, and other E.164 `+49 …` forms), email
+  addresses, and generic health and benefits terms. It contains no
+  personal data. A hit on an untagged request marks that request private: it goes only
+  to `security.private_providers`, or it is refused. Integrations must tag
+  memory-derived context as private.
 - **Optional redaction.** Denylist terms and private patterns are replaced with
   `[REDACTED]` in outbound prompts. Do not put real personal data in the repository.
 - **Kill switch.** Default path `/etc/megacook/kill-switch`. If that file exists, or
