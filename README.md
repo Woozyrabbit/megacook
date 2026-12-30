@@ -111,31 +111,39 @@ check maps to a test and no two tasks in a wave write the same file
 - **No runtime dependencies.** Python 3.11+ standard library only; installation downloads
   no packages.
 
-## Install from a tagged release
+## Install
 
-1. Open the [releases page](https://github.com/woozyrabbit123/megacook/releases) and
-   download `megacook-0.2.0.tar.gz` from the latest release (`v0.2.0`).
-2. Check its SHA-256 against the value printed in the release notes.
-3. Extract it, then follow [INSTALL.md](INSTALL.md). In short:
+One command on Linux, macOS or WSL2 — bash and Python 3.11+, nothing downloaded:
 
-   ```bash
-   tar -xzf megacook-0.2.0.tar.gz
-   cd megacook-0.2.0
-   install -d -m 700 ~/.config/megacook
-   (umask 077; touch ~/.config/megacook/env)   # add your free-tier keys, chmod 600
-   bash install.sh
-   ~/.local/bin/megacook --config /etc/megacook/config.toml check-config
-   ```
+```bash
+tar -xzf megacook-0.2.0.tar.gz      # from the releases page; check the published SHA-256
+cd megacook-0.2.0
+bash install.sh
+```
 
-   `install.sh` creates a private venv under `~/.local/share/megacook`, installs the
-   systemd **user** services and backup timer. Runtime configuration is the
-   root-owned `/etc/megacook/config.toml` described in INSTALL.md.
-4. Point your OpenAI-compatible client at `http://127.0.0.1:8787/v1` with model `auto`.
-5. Keep every provider account on its free or unbilled plan. megacook enforces its own
-   request limits but cannot see usage from other clients or change provider billing.
+`install.sh` reads CPU, RAM (container cgroup limits included), GPU/VRAM (`nvidia-smi`,
+Apple Silicon unified memory) and which provider keys are already set, prints the plan,
+and writes it into `[autoscaler]`: one worker per two logical CPUs, RAM after a reserve,
+hard cap 32 (`max_workers`, `worker_mb`, `reserve_mb`), plus a local-model tier
+(none / ~3B / ~8B / ~32B) reported from VRAM. It writes `~/.config/megacook/config.toml`
+(mode 0444, no sudo) and an empty `~/.config/megacook/env` (mode 0600) for your free-tier
+keys, installs the runtime under `~/.local/share/megacook`, and then:
 
-`uninstall.sh` removes the services and venv; it keeps `~/.config/megacook` and the quota
-database in `~/.local/state/megacook`.
+- **Linux with a systemd user session** (and WSL2 with systemd): installs, enables and
+  starts the user units `megacook-router`, `megacook-autoscaler` and the backup timer
+  (`megacook-heartbeat` is installed but left disabled).
+- **macOS**: writes `~/Library/LaunchAgents/com.megacook.{router,autoscaler}.plist` and
+  bootstraps them.
+- **No service manager** (containers, WSL2 without systemd): installs everything and
+  prints the two commands that start the router and autoscaler by hand.
+
+`bash install.sh --dry-run` prints detection and plan and writes nothing; `--no-start`
+writes units but starts nothing; `--force-config` rewrites an existing config. Add your
+keys to `~/.config/megacook/env`, restart the services, then
+`~/.local/bin/megacook --config ~/.config/megacook/config.toml check-config` with
+`MEGACOOK_DEV_CONFIG=1` set (the user layout's services set it too). See
+[INSTALL.md](INSTALL.md) for the root-owned `/etc/megacook/config.toml` layout
+(`bash install.sh --system`), the detection table, and WSL and macOS notes.
 
 See [PROVIDERS.md](PROVIDERS.md) for the configured providers, endpoints and limits.
 Cohere, Z.ai and OpenCode Go ship disabled. SambaNova is excluded because it requires payment.
