@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -398,3 +400,169 @@ def test_cli_status_and_submit(hub, capsys):
     assert data["counts"]["pending"] == 1
     assert rq_main(["status", "--url", url, "--token", "bad"]) == 1
     assert "401" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ review fixes
+def test_concurrent_claim_grants_exactly_one_lease(hub):
+    url, client = hub
+    queued = client.enqueue("one job, eight racing workers")
+    barrier = threading.Barrier(8)
+    results = []
+
+    def worker(index):
+        other = QueueClient(url, "s3cret-queue-token")
+        barrier.wait(timeout=10)
+        try:
+            results.append(other.claim("laptop", "laptop-%d" % index, cap=1))
+        except Exception as exc:  # pragma: no cover - surfaced by the assert
+            results.append({"error": exc})
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    claimed = [r["job"] for r in results if r.get("job")]
+    assert len(claimed) == 1
+    assert all("error" not in r for r in results)
+    assert claimed[0]["id"] == queued["job"]["id"]
+    status = client.status()
+    assert status["counts"]["leased"] == 1 and status["counts"]["pending"] == 0
+    full = client.job(queued["job"]["id"])["job"]
+    assert full["attempts"] == 1
+    assert full["lease"]["lease_id"] == claimed[0]["lease_id"]
+
+
+def test_concurrent_claim_across_two_store_instances(tmp_path, clock):
+    path = tmp_path / "queue.json"
+    first = QueueStore(path, caps={"max_active": 8}, clock=clock)
+    second = QueueStore(path, caps={"max_active": 8}, clock=clock)
+    first.enqueue("one job")
+    barrier = threading.Barrier(2)
+    picks = {}
+
+    def grab(name, store):
+        barrier.wait(timeout=10)
+        picks[name] = store.claim("node-" + name, "worker-" + name)
+
+    threads = [threading.Thread(target=grab, args=(name, store))
+               for name, store in (("a", first), ("b", second))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    won = [p["job"] for p in picks.values() if p.get("job")]
+    assert len(won) == 1
+    assert first.status()["counts"]["leased"] == 1
+
+
+def test_race_a_expires_b_claims_then_a_is_fenced_and_b_intact(hub, clock):
+    url, client = hub
+    queued = client.enqueue("contended job")
+    job_id = queued["job"]["id"]
+    lease_a = client.claim("laptop", "laptop-1")["job"]
+    clock.advance(121)
+
+    lease_b = client.claim("rig", "rig-1")["job"]
+    assert lease_b["id"] == job_id and lease_b["attempts"] == 2
+    assert lease_b["lease_id"] != lease_a["lease_id"]
+
+    with pytest.raises(QueueClientError) as err:
+        client.heartbeat(lease_a["lease_id"])
+    assert err.value.status == 409 and err.value.payload["error"] == "lease_lost"
+    with pytest.raises(QueueClientError) as err:
+        client.finish(lease_a["lease_id"], outcome="done", answer="stale from A")
+    assert err.value.status == 409 and err.value.payload["error"] == "lease_lost"
+    with pytest.raises(QueueClientError) as err:
+        client.abandon(lease_a["lease_id"], reason="stale")
+    assert err.value.status == 409 and err.value.payload["error"] == "lease_lost"
+
+    active = client.status()["active"]
+    assert len(active) == 1
+    assert active[0]["lease_until"] == lease_b["lease_until"]
+    assert client.finish(lease_b["lease_id"], outcome="done",
+                         answer="fresh from B")["state"] == "done"
+    full = client.job(job_id)["job"]
+    assert full["result"]["answer"] == "fresh from B"
+    assert full["attempts"] == 2 and full["lease"] is None
+
+
+def test_abandon_after_expiry_is_refused(store, clock):
+    job_id = store.enqueue("late abandon")["job"]["id"]
+    lease = store.claim("laptop", "laptop-1")["job"]["lease_id"]
+    clock.advance(121)
+    with pytest.raises(QueueError) as err:
+        store.abandon(lease, reason="too late")
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+    full = store.job(job_id)["job"]
+    assert full["state"] == "pending" and full["lease"] is None
+    assert full["last_error"] == "lease_expired"
+
+
+def test_clock_steps_back_are_clamped_to_last_seen(store, clock):
+    store.enqueue("clock test")
+    clock.advance(100)
+    store.status()
+    last_seen = clock.now
+    clock.now -= 50
+    claimed = store.claim("laptop", "laptop-1")["job"]
+    full = store.job(claimed["id"])["job"]
+    assert full["lease"]["acquired_ts"] == pytest.approx(last_seen)
+    assert full["lease"]["lease_until_ts"] == pytest.approx(last_seen + 120)
+
+
+def test_state_and_lock_are_0600_and_tightened_on_save(tmp_path, clock):
+    store = QueueStore(tmp_path / "queue.json", clock=clock)
+    store.enqueue("secret prompt text", job_id="j-priv")
+    lease = store.claim("laptop", "laptop-1")["job"]["lease_id"]
+    store.finish(lease, outcome="done", answer="secret answer text")
+    assert stat.S_IMODE(os.stat(store.path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(store.path + ".lock").st_mode) == 0o600
+    os.chmod(store.path, 0o664)
+    os.chmod(store.path + ".lock", 0o664)
+    store.status()
+    assert stat.S_IMODE(os.stat(store.path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(store.path + ".lock").st_mode) == 0o600
+
+
+def test_corrupt_state_answers_json_500(hub, store):
+    url, client = hub
+    with open(store.path, "w", encoding="utf-8") as handle:
+        handle.write("{not valid json")
+    with pytest.raises(QueueClientError) as err:
+        client.status()
+    assert err.value.status == 500
+    assert err.value.payload["ok"] is False
+    assert err.value.payload["error"] == "internal_error"
+    code, payload = handle_store_request(store, "GET", "/queue/status")
+    assert code == 500 and payload["error"] == "internal_error"
+
+
+def test_serve_listener_is_off_by_default(tmp_path, capsys):
+    state = tmp_path / "queue.json"
+    assert rq_main(["serve", "--state", str(state), "--port", "0"]) == 2
+    err = capsys.readouterr().err
+    assert "off by default" in err.lower()
+    assert "--enable-listener" in err
+    assert "zenith" in err.lower()
+    assert not state.exists()
+    from megacook.remote_queue import build_parser
+    parsed = build_parser().parse_args(
+        ["serve", "--state", str(state), "--enable-listener"])
+    assert parsed.enable_listener is True
+
+
+def test_worker_refuses_non_loopback_llm_url_without_opt_in():
+    client = QueueClient("http://127.0.0.1:1", "tok")
+    with pytest.raises(ValueError) as err:
+        RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                          llm_url="http://example.com/v1", model="auto")
+    assert "allow-remote-llm" in str(err.value)
+    worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                               llm_url="http://example.com/v1", model="auto",
+                               allow_remote_llm=True)
+    assert worker.allow_remote_llm is True
+    rc = rq_main(["work", "--url", "http://127.0.0.1:1", "--token", "tok",
+                  "--node", "laptop", "--worker-id", "laptop-1",
+                  "--llm-url", "http://example.com/v1", "--once"])
+    assert rc == 2

@@ -135,7 +135,10 @@ Oracle standby box claims a job, heartbeats while the model runs, and
 finishes with the answer and token usage. Workers are plumbing, never a new
 agent.
 
-    megacook remote-queue serve --state queue.json --port 8789 --token-file tok
+The HTTP listener is off by default: `serve` needs `--enable-listener` and the
+operator's explicit approval before it may be exposed.
+
+    megacook remote-queue serve --enable-listener --state queue.json --port 8789 --token-file tok
     megacook remote-queue submit --url http://HUB:8789 --token-file tok 'the job'
     megacook remote-queue status --url http://HUB:8789 --token-file tok
     megacook remote-queue work --url http://HUB:8789 --token-file tok \
@@ -143,7 +146,7 @@ agent.
 
 See [docs/multi-rig-queue.md](docs/multi-rig-queue.md) for the API, lease and
 cap rules, and how an existing authenticated listener (the standby gateway)
-can host the queue without opening another port.
+can host the queue without opening another port once the operator approves it.
 
 ## Adding another free provider
 

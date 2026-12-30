@@ -19,7 +19,14 @@ a failover body for Jarvis, not a fourth agent.
 |---|---|
 | main rig | megacook router (`:8787`), autoscaler, opencode pool, postgres-free quota store; Big Z |
 | Sentinel's laptop | a `remote-queue work` worker (one-shot or loop) calling its own `:8787` router; Sentinel |
-| Oracle standby box (`bigz-standby-micro`) | the queue service itself, hosted inside the existing standby gateway behind the already-public `:8080` + bearer token (it is the only node reachable from all three); optionally a `work` worker calling the gateway's free models |
+| Oracle standby box (`bigz-standby-micro`) | **proposed, pending explicit operator approval** — the queue service, either standalone or hosted inside the existing standby gateway behind the already-public `:8080` + bearer token (it is the only node reachable from all three); optionally a `work` worker calling the gateway's free models |
+
+## Listener is off by default (pending operator approval)
+
+The queue's HTTP listener is **not enabled by default**. `serve` refuses to
+bind unless `--enable-listener` is passed, and exposing the queue on any
+listener — standalone or inside an already-public gateway — requires the
+explicit approval of the operator (Zenith) first. Do not enable it silently.
 
 The queue hub has to be reachable from every worker. On the home LAN the
 laptop and the rig see each other, but the Oracle box can only be dialled
@@ -29,7 +36,8 @@ endpoint. Any always-reachable host works — `serve` is standalone.
 ## Running it
 
 ```
-megacook remote-queue serve --state ~/.local/state/megacook/remote-queue.json \
+megacook remote-queue serve --enable-listener \
+    --state ~/.local/state/megacook/remote-queue.json \
     --port 8789 --token-file ~/.config/megacook/queue.token \
     --max-active 4 --per-node laptop=2 --per-node oracle-micro=2 --per-node rig=2 \
     --per-worker 1 --allowed-node rig --allowed-node laptop --allowed-node oracle-micro
@@ -43,11 +51,15 @@ megacook remote-queue work --url http://HUB:8789 --token-file queue.token \
     --llm-url http://127.0.0.1:8787/v1 --model auto --once
 ```
 
+`--enable-listener` is deliberately required: running `serve` without it exits
+with status 2 and an explanation, so a listener can never come up by accident.
+Give that approval only when the operator has explicitly said yes.
+
 The module is stdlib-only and runs on Python 3.10+, so the same single file
 can be copied to a minimal box and run directly:
 
 ```
-python3 remote_queue.py serve --state queue.json --port 8789 --token-file tok
+python3 remote_queue.py serve --enable-listener --state queue.json --port 8789 --token-file tok
 python3 remote_queue.py work  --url http://HUB:8789 --token-file tok \
     --node oracle-micro --worker-id micro-1 --llm-url http://127.0.0.1:8080/v1 \
     --llm-token-file gateway.token --once
@@ -57,6 +69,9 @@ python3 remote_queue.py work  --url http://HUB:8789 --token-file tok \
 OpenAI-compatible `/chat/completions` endpoint, records the answer, the
 model and provider the endpoint reported, prompt/completion tokens, the
 duration, and writes `<out-dir>/<job-id>.json` when `--out-dir` is given.
+By default `--llm-url` must be loopback (`127.0.0.1`, `localhost`, `::1`);
+posting prompt text to a non-loopback endpoint requires `--allow-remote-llm`
+and the operator's explicit approval.
 `--once` makes one claim attempt; `--drain` exits when the queue is empty;
 `--max-jobs N` stops after N finished jobs; no flag loops until killed.
 Jobs carry `model` and `max_tokens` hints that override the worker's defaults.
@@ -100,7 +115,11 @@ lease, already finished/abandoned, or expired).
 * `finish` after the lease expired is refused with 409 — the job is already
   back in the queue and will be (or was) given to someone else.
 * `abandon` gives an active lease back immediately (requeue, or `failed` once
-  attempts are spent). The worker calls it when the model call fails.
+  attempts are spent). The worker calls it when the model call fails. An
+  abandon after the lease expired is refused with 409 too.
+* Expiry uses a monotonic timestamp: `now` is clamped to the last time the
+  queue saw (`max(now, last_seen)`), so a wall-clock step backwards cannot make
+  an expired lease look live again.
 
 ## Cap rules
 
@@ -118,8 +137,10 @@ If a node is not in `allowed_nodes` (when set) the claim is refused with 403
 
 ## Hosting behind an existing HTTP front door
 
-A machine that already has an authenticated public listener does not need a
-second open port. Import the module and route `/queue/*` to it:
+**Proposed, pending explicit operator approval** — do not wire this into an
+existing public listener (e.g. the Oracle standby gateway) until Zenith has
+said yes. A machine that already has an authenticated public listener does not
+need a second open port once that approval exists. Import the module and route `/queue/*` to it:
 
 ```python
 import remote_queue
@@ -138,8 +159,10 @@ code, payload = remote_queue.handle_store_request(store, method, self.path, body
 `/status`, `/claim`, ... suffix) and returns `(http_status, json_payload)`.
 The queue endpoints there use their own queue token, separate from the
 gateway's model token, so a worker on another machine only holds queue rights.
-The state file is plain JSON guarded by a sidecar `flock`; back it up like
-any other state file and never commit it or any token.
+The state file is plain JSON guarded by a sidecar `flock`; both the state file
+and its `.lock` sidecar are created 0600 (the temp file is opened 0600 before
+`os.replace`, so there is no 0664 window while prompts/answers are stored).
+Back it up like any other state file and never commit it or any token.
 
 ## Security notes
 
@@ -148,6 +171,8 @@ any other state file and never commit it or any token.
   free-only allowlist, the standby gateway refuses paid ids with 403).
 * Prompts and answers are stored in the state file and retrievable by any
   holder of the queue token. Do not put secrets in job prompts.
+* The state file and its lock are mode 0600. Corrupt state answers a JSON 500
+  (`internal_error`) instead of dropping the connection.
 * The answer is capped at 64 KiB and the prompt at 32 KiB; requests over that
   are rejected (prompt) or truncated (answer).
 * No paid provider, no spend: the queue carries no credentials, only the

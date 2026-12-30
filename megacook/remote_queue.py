@@ -34,12 +34,18 @@ HTTP API (JSON; optional ``Authorization: Bearer <token>``):
 
 Standalone use::
 
-    python3 remote_queue.py serve --state queue.json --port 8789 --token-file tok
+    python3 remote_queue.py serve --enable-listener --state queue.json --port 8789 --token-file tok
     python3 remote_queue.py submit --url http://127.0.0.1:8789 --token-file tok "do X"
     python3 remote_queue.py status --url http://127.0.0.1:8789 --token-file tok
     python3 remote_queue.py work --url http://127.0.0.1:8789 --token-file tok \
         --node laptop --worker-id laptop-1 --llm-url http://127.0.0.1:8787/v1 \
         --model auto --once
+
+The HTTP listener is **off by default**: ``serve`` refuses to bind until
+``--enable-listener`` is passed, and exposing a listener needs the explicit
+approval of the operator (Zenith).  Likewise ``work`` only posts prompt text to
+a loopback ``--llm-url`` unless ``--allow-remote-llm`` is passed after that
+approval.
 """
 from __future__ import annotations
 
@@ -63,6 +69,7 @@ DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_MAX_ACTIVE = 4
 DEFAULT_PER_NODE = 2
 DEFAULT_PER_WORKER = 1
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 MAX_PROMPT_BYTES = 32 * 1024
 MAX_ANSWER_BYTES = 64 * 1024
 MAX_BODY_BYTES = 256 * 1024
@@ -120,7 +127,9 @@ class QueueStore:
         with self._lock:
             directory = os.path.dirname(os.path.abspath(self.path))
             os.makedirs(directory, exist_ok=True)
-            with open(self.path + ".lock", "a+") as lock_file:
+            lock_fd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+            with os.fdopen(lock_fd, "a+") as lock_file:
+                os.fchmod(lock_file.fileno(), 0o600)
                 fcntl.flock(lock_file, fcntl.LOCK_EX)
                 try:
                     state = self._load()
@@ -142,10 +151,34 @@ class QueueStore:
             return {"jobs": []}
 
     def _save(self, state):
+        # The state holds prompt and answer text: create the temp file 0600 so
+        # os.replace makes the final state file 0600 too (no 0664 window).
         tmp = "%s.tmp.%d" % (self.path, os.getpid())
-        with open(tmp, "w", encoding="utf-8") as handle:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
             json.dump(state, handle, indent=1)
         os.replace(tmp, self.path)
+
+    def _now(self, state):
+        """Current time clamped to the last seen timestamp (never move backwards).
+
+        Wall-clock steps backwards would otherwise make an expired lease look
+        live again; the stored ``last_seen_ts`` keeps expiry monotonic.
+        """
+        raw = float(self.clock())
+        try:
+            last_seen = float(state.get("last_seen_ts"))
+        except (TypeError, ValueError):
+            last_seen = raw
+        now = max(raw, last_seen)
+        state["last_seen_ts"] = now
+        state["last_seen"] = utcnow(now)
+        return now
 
     # -------------------------------------------------------------- helpers
     def _expire(self, state, now):
@@ -229,7 +262,7 @@ class QueueStore:
             if max_tokens < 1 or max_tokens > 100000:
                 raise QueueError("bad_request", "max_tokens must be 1..100000")
         with self._transaction() as state:
-            now = self.clock()
+            now = self._now(state)
             self._expire(state, now)
             if job_id:
                 existing = self._find(state, job_id)
@@ -264,7 +297,7 @@ class QueueStore:
         if allowed and node not in allowed:
             raise QueueError("unknown_node", "node %r is not in allowed_nodes" % node, 403)
         with self._transaction() as state:
-            now = self.clock()
+            now = self._now(state)
             self._expire(state, now)
             active = [job for job in state["jobs"] if job.get("state") == "leased"]
             max_active = int(self.caps.get("max_active", DEFAULT_MAX_ACTIVE))
@@ -318,7 +351,7 @@ class QueueStore:
     def heartbeat(self, lease_id):
         lease_id = _text(lease_id, "lease_id", limit=96)
         with self._transaction() as state:
-            now = self.clock()
+            now = self._now(state)
             job = self._find_lease(state, lease_id)
             if job is None:
                 raise QueueError("lease_lost", "unknown lease", 409)
@@ -345,7 +378,7 @@ class QueueStore:
         if answer and len(answer) > MAX_ANSWER_BYTES:
             answer = answer[:MAX_ANSWER_BYTES] + "\n[truncated by remote queue]"
         with self._transaction() as state:
-            now = self.clock()
+            now = self._now(state)
             job = self._find_lease(state, lease_id)
             if job is None:
                 raise QueueError("lease_lost", "unknown lease", 409)
@@ -377,13 +410,16 @@ class QueueStore:
         lease_id = _text(lease_id, "lease_id", limit=96)
         reason = _text(reason, "reason", limit=512, allow_empty=True)
         with self._transaction() as state:
-            now = self.clock()
+            now = self._now(state)
             job = self._find_lease(state, lease_id)
             if job is None:
                 raise QueueError("lease_lost", "unknown lease", 409)
             lease = job.get("lease") or {}
             if job.get("state") != "leased" or lease.get("lease_id") != lease_id:
                 raise QueueError("lease_lost", "lease is not active", 409)
+            if float(lease.get("lease_until_ts") or 0) <= now:
+                self._expire(state, now)
+                raise QueueError("lease_lost", "lease expired before abandon", 409)
             job["lease"] = None
             job["last_error"] = reason or "abandoned"
             attempts = int(job.get("attempts") or 0)
@@ -405,7 +441,7 @@ class QueueStore:
 
     def status(self):
         with self._transaction() as state:
-            now = self.clock()
+            now = self._now(state)
             self._expire(state, now)
             active = [job for job in state["jobs"] if job.get("state") == "leased"]
             jobs = []
@@ -443,7 +479,7 @@ class QueueStore:
     def job(self, job_id):
         job_id = _text(job_id, "id", limit=128)
         with self._transaction() as state:
-            self._expire(state, self.clock())
+            self._expire(state, self._now(state))
             job = self._find(state, job_id)
             if job is None:
                 raise QueueError("not_found", "no job with id %r" % job_id, 404)
@@ -511,6 +547,9 @@ def handle_store_request(store, method, path, body=None):
         raise QueueError("not_found", "POST %s not allowed" % sub, 404)
     except QueueError as exc:
         return exc.http_status, {"ok": False, "error": exc.code, "message": exc.message}
+    except Exception as exc:  # noqa: BLE001 - answer JSON 500, never drop the connection
+        return 500, {"ok": False, "error": "internal_error",
+                     "message": "%s: %s" % (type(exc).__name__, str(exc)[:200])}
 
 
 class _StandaloneHandler(http.server.BaseHTTPRequestHandler):
@@ -652,11 +691,21 @@ class RemoteQueueWorker:
 
     def __init__(self, client, *, node, worker_id, llm_url, llm_token="", model="auto",
                  cap=1, accept_models=None, llm_timeout=180.0, poll_seconds=2.0,
-                 out_dir=None, log=None):
+                 out_dir=None, log=None, allow_remote_llm=False):
         self.client = client
         self.node = node
         self.worker_id = worker_id
         self.llm_url = str(llm_url).rstrip("/")
+        parsed = urllib.parse.urlsplit(self.llm_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("llm_url must be an http(s) URL, got %r" % (llm_url,))
+        # Job prompts are untrusted text: do not send them off-box unless the
+        # operator explicitly opted in (--allow-remote-llm).
+        if not allow_remote_llm and parsed.hostname.lower() not in LOOPBACK_HOSTS:
+            raise ValueError(
+                "llm_url %r is not loopback; posting prompt text off-box needs "
+                "explicit operator approval (pass --allow-remote-llm)" % (self.llm_url,))
+        self.allow_remote_llm = bool(allow_remote_llm)
         self.llm_token = llm_token or ""
         self.model = model or "auto"
         self.cap = max(1, int(cap))
@@ -821,6 +870,12 @@ def _read_token(token_file=None, token=None):
 
 
 def _cmd_serve(args):
+    if not args.enable_listener:
+        sys.stderr.write(
+            "remote-queue serve: the HTTP listener is OFF by default; it needs the "
+            "explicit approval of the operator (Zenith) before it may be exposed.\n"
+            "Re-run with --enable-listener only after that approval is given.\n")
+        return 2
     caps = {}
     if args.max_active:
         caps["max_active"] = args.max_active
@@ -906,7 +961,8 @@ def _cmd_work(args):
         llm_url=args.llm_url, llm_token=llm_token, model=args.model, cap=args.cap,
         accept_models=args.accept_model or None,
         llm_timeout=args.llm_timeout, poll_seconds=args.poll_seconds,
-        out_dir=args.out_dir, log=lambda line: sys.stderr.write(line + "\n"))
+        out_dir=args.out_dir, log=lambda line: sys.stderr.write(line + "\n"),
+        allow_remote_llm=args.allow_remote_llm)
     records = worker.run(once=args.once, drain=args.drain, max_jobs=args.max_jobs)
     if args.json:
         print(json.dumps(records, indent=2))
@@ -934,6 +990,9 @@ def build_parser():
 
     serve = sub.add_parser("serve", help="run the shared queue HTTP service")
     serve.add_argument("--state", required=True, help="queue state JSON file")
+    serve.add_argument("--enable-listener", action="store_true",
+                       help="required opt-in: the HTTP listener is off by default "
+                            "until the operator explicitly approves exposing it")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8789)
     serve.add_argument("--token-file")
@@ -973,7 +1032,10 @@ def build_parser():
     add_conn(work)
     work.add_argument("--node", required=True, help="this rig's queue node id")
     work.add_argument("--worker-id", help="worker instance id (default NODE-1)")
-    work.add_argument("--llm-url", required=True, help="OpenAI-compatible base URL")
+    work.add_argument("--llm-url", required=True, help="OpenAI-compatible base URL (loopback by default)")
+    work.add_argument("--allow-remote-llm", action="store_true",
+                      help="allow posting prompt text to a non-loopback --llm-url "
+                           "(needs explicit operator approval)")
     work.add_argument("--llm-token-file")
     work.add_argument("--llm-token")
     work.add_argument("--model", default="auto")
