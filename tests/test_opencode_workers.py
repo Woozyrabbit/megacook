@@ -231,7 +231,12 @@ def test_pool_backs_off_shared_bucket_on_429_and_leaves_queue(cfg, store):
     # the first job's two attempts both hit 429; the pool then stops claiming and
     # leaves the rest queued rather than hammering the per-IP limit
     assert summary["ran"] == 1 and summary["succeeded"] == 0
-    assert pool.queue_depth() == 3
+    assert summary["requeued"] == 1 and summary["parked"] == 0
+    # the failed job is re-queued (not lost) behind the three still-pending jobs
+    assert pool.queue_depth() == 4
+    queued = [json.loads(line) for line in pool.queue_file.read_text().splitlines() if line.strip()]
+    assert [j["id"] for j in queued] == ["b-1", "b-2", "b-3", "b-0"]
+    assert queued[-1]["_retries"] == 1 and queued[-1]["_not_before"] > now[0]
     state = json.loads((pool.state_dir / STATE_FILE).read_text())
     assert state["backoff_until"] > now[0]
     assert state["rate_limit_streak"] >= 1
@@ -240,13 +245,14 @@ def test_pool_backs_off_shared_bucket_on_429_and_leaves_queue(cfg, store):
     # the rate limit is recorded in megacook's own store, keyed to the shared provider
     assert store.rate_limit_summary()["total"] >= 1
     assert "opencode/" in "".join(store.rate_limit_summary()["by_model"])
-    # after the backoff passes, the same pool drains the rest
+    # after the backoff passes, the same pool drains the rest, then the retry
     now[0] = state["backoff_until"] + 1
     runner.rate_limited = False
     done = pool.run_once(max_jobs=2, desired=1)
-    assert done["succeeded"] == 2 and pool.queue_depth() == 1
-    rest = pool.run_once(desired=1)
-    assert rest["succeeded"] == 1 and pool.queue_depth() == 0
+    assert done["succeeded"] == 2 and pool.queue_depth() == 2
+    rest = pool.run_once(desired=1)  # b-3, then the retried b-0
+    assert rest["succeeded"] == 2 and pool.queue_depth() == 0
+    assert not pool.dead_letter_file.exists()  # nothing parked: the retry succeeded
 
 
 def test_pool_honours_desired_file_from_adapter(cfg, store):
@@ -302,6 +308,52 @@ def test_adapter_protocol_reads_queue_state_and_sets_desired(tmp_path):
     assert json.loads((state / DESIRED_FILE).read_text())["desired"] == 6
 
 
+def test_snapshot_stays_fresh_while_in_flight_job_runs_past_stale_window(cfg, store):
+    """Regression (t_f49f0da7): a >180 s job used to freeze `updated` and the
+    autoscaler / /v1/status read current_workers == 0 although it was running."""
+    now = [1000.0]
+    started = threading.Event()
+    release = threading.Event()
+
+    def runner(model, prompt, workdir, **kw):
+        started.set()
+        assert release.wait(timeout=10)
+        return WorkerResult(model=model, success=True, rc=0, seconds=0.1,
+                            text="OK", tokens={"total": 6, "input": 5, "output": 1})
+
+    cfg["opencode_workers"]["state_refresh_seconds"] = 0.05
+    pool = make_pool(cfg, store, runner, clock=lambda: now[0])
+    adapter = OpenCodeWorkerAdapter({"state_dir": str(pool.state_dir), "max_workers": 8},
+                                    clock=lambda: now[0])
+    pool.enqueue({"id": "slow", "prompt": "long job"})
+    worker = threading.Thread(target=lambda: pool.run_once(desired=1))
+    worker.start()
+    try:
+        assert started.wait(timeout=5), "job never started"
+        initial = json.loads((pool.state_dir / STATE_FILE).read_text())
+        assert initial["running"] == 1 and initial["updated"] == 1000.0
+        for step in range(2):
+            # advance well past the adapter's 180 s staleness window each time
+            now[0] += 200.0
+            want = now[0]
+            deadline = time.monotonic() + 5
+            state = {}
+            while time.monotonic() < deadline:
+                state = json.loads((pool.state_dir / STATE_FILE).read_text())
+                if state.get("updated") == want:
+                    break
+                time.sleep(0.01)
+            assert state.get("updated") == want, f"snapshot not refreshed at step {step}"
+            assert state["running"] == 1
+            assert adapter.current_workers() == 1, f"workers vanished at step {step}"
+    finally:
+        release.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    final = json.loads((pool.state_dir / STATE_FILE).read_text())
+    assert final["running"] == 0 and final["jobs"] == {"done": 1, "failed": 0}
+
+
 def test_autoscaler_plugin_resolves_opencode_adapter(tmp_path, cfg):
     cfg["autoscaler"]["adapter"] = {"type": "plugin",
                                     "plugin": "megacook.opencode_workers:OpenCodeWorkerAdapter"}
@@ -321,6 +373,7 @@ def test_config_defaults_and_metered_model_refusal():
         cfg = validate(tomllib.load(fh))
     ow = cfg["opencode_workers"]
     assert ow["bin"] == "opencode" and ow["models"] == [] and ow["max_concurrency"] == 8
+    assert ow["state_refresh_seconds"] == 5
     with DEFAULT_TEMPLATE.open("rb") as fh:
         bad = tomllib.load(fh)
     bad["opencode_workers"] = {"models": ["opencode-go/beam-contributor"]}

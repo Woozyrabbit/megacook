@@ -39,10 +39,21 @@ default ``<state_dir>/opencode_queue.jsonl``)::
 ``prompt_file`` is resolved relative to the queue file; ``workdir`` defaults to
 ``<state_dir>/opencode-jobs/<job-id>``; the answer is written to
 ``<workdir>/opencode-answer.md`` (and to ``out`` if given).
+
+Dead-letter policy: a job whose run fails is re-queued (with ``_retries``
+incremented and, after the first failure, a ``_not_before`` time so it is not
+re-claimed before ``retry_backoff_seconds * 2**(retry-1)``, capped at
+``backoff_max_seconds``) up to ``max_retries`` times.  The failure after the
+last retry — or any permanent failure such as an unparseable queue line — is
+*parked*: appended with its reason and attempt summary to
+``dead_letter_file`` (default ``<state_dir>/opencode_dead_letter.jsonl``), never
+dropped.  ``read_dead_letter()`` exposes the parked list (no prompts) on the
+router's ``GET /v1/status``.
 """
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
 import fcntl
 import hashlib
@@ -95,6 +106,70 @@ JOBS_FILE = "opencode_jobs.jsonl"
 STATE_FILE = "opencode_workers.json"
 DESIRED_FILE = "opencode_workers.desired"
 DEFAULT_QUEUE_FILE = "opencode_queue.jsonl"
+DEFAULT_DEAD_LETTER_FILE = "opencode_dead_letter.jsonl"
+DEAD_LETTER_REASON_CHARS = 300
+
+
+def dead_letter_path(cfg: dict) -> Path:
+    """Resolve the dead-letter JSONL path from the config (same default as the pool)."""
+    oc = cfg.get("opencode_workers") or {}
+    raw = oc.get("dead_letter_file")
+    if isinstance(raw, str) and raw.strip():
+        return Path(raw).expanduser()
+    state_dir = (cfg.get("server") or {}).get("state_dir") or "~/.local/state/megacook"
+    return Path(state_dir).expanduser() / DEFAULT_DEAD_LETTER_FILE
+
+
+def public_dead_letter_item(entry: dict) -> dict:
+    """Dashboard-safe view of one parked job: no prompt, no job payload."""
+    raw_attempts = entry.get("attempts")
+    attempts: list = raw_attempts if isinstance(raw_attempts, list) else []
+    models = []
+    for attempt in attempts:
+        if isinstance(attempt, dict) and isinstance(attempt.get("model"), str):
+            models.append(attempt["model"])
+    retries = entry.get("retries")
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        retries = 0
+    failed_at = entry.get("failed_at")
+    if isinstance(failed_at, bool) or not isinstance(failed_at, (int, float)):
+        failed_at = None
+    return {
+        "job_id": str(entry.get("job_id") or ""),
+        "retries": retries,
+        "reason": str(entry.get("reason") or "")[:DEAD_LETTER_REASON_CHARS],
+        "failed_at": failed_at,
+        "attempts": len(attempts),
+        "models": models[:20],
+    }
+
+
+def read_dead_letter(cfg: dict, limit: int = 20) -> dict:
+    """Read-only dead-letter summary for the status endpoint, newest first.
+
+    Never raises on a missing or damaged file; the count is the number of parsed
+    entries and the items are capped at ``limit``.
+    """
+    path = dead_letter_path(cfg)
+    count = 0
+    recent: collections.deque = collections.deque(maxlen=max(0, int(limit)))
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                count += 1
+                recent.append(entry)
+    except OSError:
+        return {"file": str(path), "count": 0, "items": []}
+    items = [public_dead_letter_item(e) for e in reversed(recent)]
+    return {"file": str(path), "count": count, "items": items}
 
 
 class OpenCodeWorkerError(ValueError):
@@ -417,6 +492,8 @@ class WorkerPool:
         self.state_dir = Path(cfg["server"]["state_dir"]).expanduser()
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.queue_file = Path(self.oc.get("queue_file") or self.state_dir / DEFAULT_QUEUE_FILE).expanduser()
+        self.dead_letter_file = Path(
+            self.oc.get("dead_letter_file") or self.state_dir / DEFAULT_DEAD_LETTER_FILE).expanduser()
         self.jobs_file = self.state_dir / JOBS_FILE
         self.state_file = self.state_dir / STATE_FILE
         self.desired_file = self.state_dir / DESIRED_FILE
@@ -424,9 +501,17 @@ class WorkerPool:
         self.max_concurrency = int(self.oc.get("max_concurrency") or 8)
         self.job_timeout = float(self.oc.get("job_timeout_seconds") or 900)
         self.max_attempts = max(1, int(self.oc.get("max_attempts") or 2))
+        raw_retries = self.oc.get("max_retries", 3)
+        self.max_retries = max(0, int(3 if raw_retries is None else raw_retries))
+        raw_retry_backoff = self.oc.get("retry_backoff_seconds", 30)
+        self.retry_backoff = max(0.0, float(30 if raw_retry_backoff is None else raw_retry_backoff))
         self.backoff_base = float(self.oc.get("backoff_base_seconds") or 30)
         self.backoff_max = float(self.oc.get("backoff_max_seconds") or 600)
         self.poll_seconds = float(self.oc.get("poll_seconds") or 2)
+        # How often the in-flight wait loop rewrites the state snapshot so its
+        # `updated` timestamp never goes stale during a long job (the adapter
+        # treats a snapshot older than 180 s as zero live workers).
+        self.state_refresh = float(self.oc.get("state_refresh_seconds") or 5.0)
         self.retry_delay = float(self.oc.get("retry_delay_seconds") or 1)
         self._runner = runner or (lambda model, prompt, workdir, **kw: run_worker(
             model, prompt, workdir, opencode_bin=self.bin, timeout=self.job_timeout,
@@ -496,6 +581,7 @@ class WorkerPool:
                 "running": len(self._inflight),
                 "in_flight": sorted(self._inflight.keys()),
                 "queue_depth": self.queue_depth(),
+                "dead_letter_file": str(self.dead_letter_file),
                 "backoff_until": self._backoff_until,
                 "rate_limit_streak": self._rate_limit_streak,
                 "jobs": dict(self._jobs),
@@ -511,19 +597,26 @@ class WorkerPool:
 
     # -- queue -------------------------------------------------------------
 
+    @staticmethod
+    def _append_jsonl(path: Path, obj: dict) -> None:
+        """Append one JSON line under an exclusive flock (shared by queue and dead-letter)."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_suffix(path.suffix + ".lock")
+        with open(lock_path, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(obj) + "\n")
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
     def enqueue(self, job: dict) -> dict:
         """Append one job to the queue file (the pool's only writer)."""
         if not isinstance(job, dict):
             raise OpenCodeWorkerError("job must be a JSON object")
         job = dict(job)
         job.setdefault("id", uuid.uuid4().hex[:12])
-        self.queue_file.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.queue_file.with_suffix(self.queue_file.suffix + ".lock")
-        with open(lock_path, "a+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            with open(self.queue_file, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(job) + "\n")
-            fcntl.flock(lock, fcntl.LOCK_UN)
+        self._append_jsonl(self.queue_file, job)
         return job
 
     def queue_depth(self) -> int:
@@ -533,8 +626,21 @@ class WorkerPool:
         except OSError:
             return 0
 
+    def _due(self, job) -> bool:
+        """A re-queued job carries ``_not_before``; skip it until that time."""
+        if not isinstance(job, dict):
+            return True
+        not_before = job.get("_not_before")
+        if isinstance(not_before, bool) or not isinstance(not_before, (int, float)):
+            return True
+        return float(not_before) <= self._clock()
+
     def claim_job(self) -> dict | None:
-        """Pop the first job (atomically, across threads and processes)."""
+        """Pop the first due job (atomically, across threads and processes).
+
+        Jobs waiting out their retry delay stay queued; an unparseable line is
+        claimed so it can be parked with its reason instead of wedging the queue.
+        """
         self.queue_file.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.queue_file.with_suffix(self.queue_file.suffix + ".lock")
         with open(lock_path, "a+") as lock:
@@ -544,10 +650,22 @@ class WorkerPool:
                     lines = self.queue_file.read_text(encoding="utf-8").splitlines(keepends=True)
                 except FileNotFoundError:
                     return None
-                index = next((i for i, line in enumerate(lines) if line.strip()), None)
+                index = None
+                raw = ""
+                for i, line in enumerate(lines):
+                    if not line.strip():
+                        continue
+                    try:
+                        candidate = json.loads(line)
+                    except ValueError:
+                        index, raw = i, line
+                        break
+                    if self._due(candidate):
+                        index, raw = i, line
+                        break
                 if index is None:
                     return None
-                raw = lines.pop(index)
+                lines.pop(index)
                 tmp = self.queue_file.with_name(
                     f".{self.queue_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
                 tmp.write_text("".join(lines), encoding="utf-8")
@@ -561,6 +679,104 @@ class WorkerPool:
         if not isinstance(job, dict):
             return {"id": uuid.uuid4().hex[:12], "_invalid": raw[:200]}
         return job
+
+    # -- dead-letter -------------------------------------------------------
+
+    def dead_letter_count(self) -> int:
+        try:
+            with open(self.dead_letter_file, encoding="utf-8") as fh:
+                count = 0
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        if isinstance(json.loads(line), dict):
+                            count += 1
+                    except ValueError:
+                        continue
+                return count
+        except OSError:
+            return 0
+
+    def _park(self, job: dict, record: dict, job_id: str, reason: str, retries: int) -> None:
+        attempts = []
+        for attempt in record.get("attempts") or []:
+            if not isinstance(attempt, dict):
+                continue
+            attempts.append({
+                "model": attempt.get("model"),
+                "success": attempt.get("success"),
+                "rc": attempt.get("rc"),
+                "error": None if attempt.get("error") is None
+                else str(attempt["error"])[:DEAD_LETTER_REASON_CHARS],
+                "rate_limited": attempt.get("rate_limited"),
+            })
+        entry = {
+            "job_id": job_id,
+            "failed_at": self._clock(),
+            "retries": retries,
+            "reason": reason,
+            "attempts": attempts,
+            "job": {k: v for k, v in job.items() if k != "_not_before"},
+        }
+        self._append_jsonl(self.dead_letter_file, entry)
+        record["retries"] = retries
+        record["parked"] = True
+        record["dead_letter_file"] = str(self.dead_letter_file)
+        log.warning("opencode job %s parked in dead-letter after %d retries: %s",
+                    job_id, retries, reason)
+
+    def settle_failure(self, job: dict, record: dict) -> dict:
+        """Re-queue a failed job up to ``max_retries`` times, then park it.
+
+        The failure reason is carried in ``record["error"]``; a permanent failure
+        (``record["retryable"] is False``) is parked without retrying.
+        """
+        job_id = str(record.get("job_id") or job.get("id") or "")
+        reason = str(record.get("error") or "opencode worker failed")[:DEAD_LETTER_REASON_CHARS]
+        retries = job.get("_retries")
+        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+            retries = 0
+        retryable = record.get("retryable") is not False
+        if retryable and retries < self.max_retries:
+            retry_no = retries + 1
+            retry_job = {k: v for k, v in job.items() if k != "_not_before"}
+            retry_job["_retries"] = retry_no
+            retry_job["_last_error"] = reason
+            delay = 0.0
+            if self.retry_backoff > 0:
+                delay = min(self.backoff_max, self.retry_backoff * (2 ** (retry_no - 1)))
+            if delay > 0:
+                retry_job["_not_before"] = self._clock() + delay
+            self._append_jsonl(self.queue_file, retry_job)
+            record["retries"] = retry_no
+            record["requeued"] = True
+            if delay > 0:
+                record["next_attempt_at"] = retry_job["_not_before"]
+            log.warning("opencode job %s failed (%s); re-queued for retry %d/%d",
+                        job_id, reason, retry_no, self.max_retries)
+            return record
+        self._park(job, record, job_id, reason, retries)
+        return record
+
+    def _settle_safely(self, job: dict, record: dict) -> None:
+        """Settle a failed job; a settle error must never lose the result record."""
+        try:
+            self.settle_failure(job, record)
+        except Exception:  # noqa: BLE001
+            log.warning("opencode dead-letter settle failed", exc_info=True)
+
+    def _run_claimed(self, job: dict) -> dict:
+        """Run a job claimed from the queue and settle any failure."""
+        try:
+            return self.run_job(job, settle=True)
+        except Exception as e:  # noqa: BLE001 - a worker crash is a failed job
+            log.warning("opencode worker crashed", exc_info=True)
+            record = {"job_id": str(job.get("id") or ""), "success": False,
+                      "seconds": 0.0, "error": f"worker crashed: {e}", "attempts": []}
+            self._settle_safely(job, record)
+            self._finish(record, {})
+            return record
 
     # -- backoff -----------------------------------------------------------
 
@@ -626,23 +842,33 @@ class WorkerPool:
         except Exception:  # noqa: BLE001 - accounting must never fail a completed job
             log.warning("opencode usage record failed", exc_info=True)
 
-    def run_job(self, job: dict) -> dict:
-        """Run one claimed job to a result record (with retry on another model)."""
+    def run_job(self, job: dict, *, settle: bool = False) -> dict:
+        """Run one claimed job to a result record (with retry on another model).
+
+        ``settle=True`` (the queue drain path) also re-queues or parks a failed
+        job via :meth:`settle_failure` before the record is written to the jobs
+        log.  A direct one-shot run (the CLI) leaves that to its caller.
+        """
         self._load_state()
         self.models  # resolve before any process starts
         job_id = str(job.get("id") or uuid.uuid4().hex[:12])
         started = self._clock()
         base = {"job_id": job_id, "started": started}
         if job.get("_invalid") is not None:
-            record = {**base, "success": False, "seconds": 0.0,
+            record = {**base, "success": False, "seconds": 0.0, "retryable": False,
                       "error": "invalid queue line (not a JSON object)", "attempts": []}
+            if settle:
+                self._settle_safely(job, record)
             self._finish(record, {})
             return record
         pinned = job.get("model")
         if pinned is not None:
             if pinned not in self.models:
                 record = {**base, "success": False, "seconds": 0.0, "attempts": [],
+                          "retryable": False,
                           "error": f"pinned model {pinned!r} is not in the resolved Zen free list"}
+                if settle:
+                    self._settle_safely(job, record)
                 self._finish(record, {})
                 return record
             models = [pinned]
@@ -661,7 +887,9 @@ class WorkerPool:
             prompt = self._job_prompt(job)
         except (OpenCodeWorkerError, OSError) as e:
             record = {**base, "success": False, "seconds": 0.0, "attempts": [],
-                      "error": f"cannot read job prompt: {e}"}
+                      "retryable": False, "error": f"cannot read job prompt: {e}"}
+            if settle:
+                self._settle_safely(job, record)
             self._finish(record, {})
             return record
         attempts: list[dict] = []
@@ -717,6 +945,8 @@ class WorkerPool:
             "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16],
             "attempts": attempts,
         }
+        if not success and settle:
+            self._settle_safely(job, record)
         self._finish(record, attempts[-1]["tokens"] if attempts else {})
         return record
 
@@ -770,11 +1000,18 @@ class WorkerPool:
                     job = self.claim_job()
                     if job is None:
                         break
-                    pending.append(pool.submit(self.run_job, job))
+                    pending.append(pool.submit(self._run_claimed, job))
                 if not pending:
                     break
                 done, _ = concurrent.futures.wait(
-                    pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                    pending, timeout=self.state_refresh,
+                    return_when=concurrent.futures.FIRST_COMPLETED)
+                if not done:
+                    # Heartbeat: refresh the state snapshot while jobs are in
+                    # flight so `updated` never freezes and the autoscaler /
+                    # /v1/status keep seeing the live workers past 180 s.
+                    self._write_state()
+                    continue
                 for future in done:
                     pending.remove(future)
                     try:
@@ -785,6 +1022,8 @@ class WorkerPool:
         summary = self.summary()
         summary["ran"] = len(results)
         summary["succeeded"] = sum(1 for r in results if r.get("success"))
+        summary["requeued"] = sum(1 for r in results if r.get("requeued"))
+        summary["parked"] = sum(1 for r in results if r.get("parked"))
         return summary
 
     def run_forever(self, max_jobs: int | None = None) -> None:  # pragma: no cover - service loop
@@ -817,6 +1056,8 @@ class WorkerPool:
             return {
                 "queue_file": str(self.queue_file),
                 "queue_depth": self.queue_depth(),
+                "dead_letter_file": str(self.dead_letter_file),
+                "dead_letter_count": self.dead_letter_count(),
                 "desired": self._desired(),
                 "running": len(self._inflight),
                 "backoff_remaining": round(self._backoff_remaining(), 1),
@@ -825,6 +1066,7 @@ class WorkerPool:
                 "by_model": {k: dict(v) for k, v in self._model_stats.items()},
                 "models": list(self._models or []),
                 "max_concurrency": self.max_concurrency,
+                "max_retries": self.max_retries,
             }
 
 
@@ -840,7 +1082,8 @@ class OpenCodeWorkerAdapter:
     the desired-concurrency file this adapter writes.
     """
 
-    def __init__(self, autoscaler_cfg: dict | None = None):
+    def __init__(self, autoscaler_cfg: dict | None = None, *, clock=time.time):
+        self._clock = clock
         a = autoscaler_cfg or {}
         base = (a.get("state_dir") or os.environ.get("MEGACOOK_STATE_DIR")
                 or "~/.local/state/megacook")
@@ -865,7 +1108,7 @@ class OpenCodeWorkerAdapter:
             return 0
         if not isinstance(state, dict):
             return 0
-        if time.time() - float(state.get("updated") or 0) > self.stale_seconds:
+        if self._clock() - float(state.get("updated") or 0) > self.stale_seconds:
             return 0
         try:
             return max(0, int(state.get("running") or 0))
@@ -876,6 +1119,6 @@ class OpenCodeWorkerAdapter:
         n = max(0, min(int(n), self.max_workers))
         self.state_dir.mkdir(parents=True, exist_ok=True)
         tmp = self.desired_file.with_suffix(".desired.tmp")
-        tmp.write_text(json.dumps({"desired": n, "ts": time.time(), "pid": os.getpid()}),
+        tmp.write_text(json.dumps({"desired": n, "ts": self._clock(), "pid": os.getpid()}),
                        encoding="utf-8")
         os.replace(tmp, self.desired_file)

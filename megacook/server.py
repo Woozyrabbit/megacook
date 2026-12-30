@@ -24,6 +24,13 @@ ROLE_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")
 # growing threads and memory without limit on a swap-full rig.
 MAX_CONNECTIONS = 32
 
+# Static status deck served at GET /dashboard: one self-contained HTML file that
+# polls /v1/status same-origin (no external assets, no framework).
+DASHBOARD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
+DASHBOARD_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                 "style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
+                 "base-uri 'none'; form-action 'none'")
+
 _BUSY = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
          b"Connection: close\r\n")
 _BUSY_BODY = b'{"error":{"message":"too many concurrent requests","type":"megacook_error","code":"busy"}}'
@@ -147,6 +154,21 @@ def make_server(router, port=None):
             if self.headers.get("Origin") is not None:
                 raise RequestError(403, "browser origins are not allowed", "forbidden")
 
+        def send_dashboard(self):
+            try:
+                with open(DASHBOARD_FILE, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                raise RequestError(404, "dashboard page not installed", "not_found")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", DASHBOARD_CSP)
+            self.end_headers()
+            self.wfile.write(data)
+
         def error(self, e):
             self.send_json(e.status, {"error": {
                 "message": str(e), "type": "megacook_error", "code": e.code}})
@@ -173,6 +195,8 @@ def make_server(router, port=None):
                     self.send_json(200, router.stats())
                 elif path == "/v1/status":
                     self.send_json(200, router.status_report())
+                elif path == "/dashboard":
+                    self.send_dashboard()
                 else:
                     raise RequestError(404, "not found", "not_found")
             except RequestError as e:
