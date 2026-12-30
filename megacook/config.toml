@@ -27,6 +27,20 @@ half_life_seconds = 21600
 latency_scale_seconds = 10.0
 latency_penalty = 0.30
 
+# Adaptive provider ordering (auto model only; free allowlist unchanged).
+# The per-provider ledger decays recent outcomes with half_life_seconds and moves
+# a provider behind healthy ones once it records rate_limit_streak consecutive
+# 429s (held for two half-lives), its decayed recent 429 share passes
+# rate_limit_threshold (six-attempt prior, 0 disables), or its decayed mean
+# latency passes slow_seconds (0 disables). Demotion is an ordering hint; a
+# demoted provider still serves when no healthy provider can.
+[adaptive]
+enabled = true
+half_life_seconds = 60.0
+rate_limit_threshold = 0.20
+rate_limit_streak = 2
+slow_seconds = 10.0
+
 # Per-task circuit breaker (task id comes from the X-Megacook-Task-Id header).
 [limits]
 max_attempts_per_task = 6

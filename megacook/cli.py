@@ -333,8 +333,11 @@ def main(argv=None):
             live = live_or_local(cfg, router)
             data = live.get("usage") or {}
             tasks = live.get("tasks") or {}
+            providers = live.get("provider_usage") or {}
+            health = live.get("provider_health") or {}
             if args.json:
-                print(json.dumps({"usage": data, "tasks": tasks}, indent=2))
+                print(json.dumps({"usage": data, "tasks": tasks, "providers": providers,
+                                  "provider_health": health}, indent=2))
             else:
                 empty = {**{k: 0 for k in ("requests", "successful", "total_tokens", "prompt_tokens",
                                            "completion_tokens", "reasoning_tokens", "cached_tokens")},
@@ -368,6 +371,23 @@ def main(argv=None):
                     trow("ALL", tasks)
                     for name, row in sorted((tasks.get("by_role") or {}).items()):
                         trow(name, row)
+                if providers:
+                    print()
+                    print(f"{'PROVIDER':24} {'REQS':>6} {'OK':>6} {'429s':>6} {'TODAY':>6} "
+                          f"{'TOKENS':>11} {'MEAN(s)':>8} {'RECENT429':>10}  HEALTH")
+                    for name in sorted(providers):
+                        row = providers[name] or {}
+                        h = health.get(name) or {}
+                        mean = row.get("mean_latency_seconds")
+                        rate = h.get("rate_limit_rate")
+                        state = ("demoted:" + ",".join(h.get("reasons") or [])
+                                 if h.get("demoted") else "ok")
+                        print(f"{name:24} {row.get('requests', 0):6d} "
+                              f"{row.get('successes', 0):6d} {row.get('rate_limits', 0):6d} "
+                              f"{(row.get('today') or {}).get('requests', 0):6d} "
+                              f"{row.get('total_tokens', 0):11d} "
+                              f"{('-' if mean is None else f'{float(mean):.2f}'):>8} "
+                              f"{('-' if rate is None else f'{float(rate):.3f}'):>10}  {state}")
         return 0
     except (ConfigError, OSError, ValueError) as e:
         print(f"megacook: {e}", file=sys.stderr)
