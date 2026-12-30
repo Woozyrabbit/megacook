@@ -103,6 +103,27 @@ class FakeUpstream:
         self.thread.join()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def lock_default_template():
+    """load(DEFAULT_TEMPLATE) requires a non-writable config file and directory.
+
+    Tests that validate the shipped defaults load the repo's template directly;
+    a git checkout is user-writable, so lock it for the session and restore.
+    """
+    saved = []
+    for item, mode in ((DEFAULT_TEMPLATE, 0o444), (DEFAULT_TEMPLATE.parent, 0o555)):
+        saved.append((item, item.stat().st_mode))
+        os.chmod(item, mode)
+    try:
+        yield
+    finally:
+        for item, mode in reversed(saved):
+            try:
+                os.chmod(item, mode)
+            except OSError:
+                pass
+
+
 @pytest.fixture(autouse=True)
 def clear_systemd_markers(monkeypatch):
     """Restore refuses systemd contexts; unit-test runs must not inherit them."""

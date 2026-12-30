@@ -184,7 +184,7 @@ def make_server(router, port=None):
                     task_id=self.task_header("X-Megacook-Task-Id", TASK_ID_RE),
                     role=self.task_header("X-Megacook-Task", ROLE_RE),
                     session=self.task_header("X-Megacook-Session", TASK_ID_RE))
-                if not isinstance(result, Stream):
+                if isinstance(result, dict):
                     self.send_json(200, result, selected)
                     return
                 stream = result

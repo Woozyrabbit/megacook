@@ -536,6 +536,9 @@ class Router:
         check_free(provider, m)
         payload = {k: v for k, v in body.items() if k in ALLOWED}
         if isinstance(payload.get("messages"), list):
+            opts = self.cfg.get("tool_results") or {}
+            if opts.get("enabled"):
+                payload["messages"] = normalise_messages(payload["messages"], opts)
             payload["messages"] = wrap_tool_messages(payload["messages"])
         payload["model"] = mid
         cap = m["max_output_tokens"]
@@ -554,9 +557,6 @@ class Router:
                 payload["reasoning_effort"] = effort
         payload.pop("max_completion_tokens", None)
         payload["max_tokens"] = output
-        opts = self.cfg.get("tool_results") or {}
-        if opts.get("enabled") and isinstance(payload.get("messages"), list):
-            payload["messages"] = normalise_messages(payload["messages"], opts)
         encoded = json.dumps(payload, ensure_ascii=False).encode()
         if m.get("max_request_bytes") and len(encoded) > m["max_request_bytes"]:
             return None

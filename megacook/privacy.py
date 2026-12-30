@@ -15,6 +15,13 @@ DEFAULT_PRIVATE_PATTERNS = (
     r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
     r"\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b",
 )
+# ISO-8601 dates/timestamps are not personal identifiers, but the phone
+# pattern above would otherwise match "2026-12-29" (8 digits + separators).
+ISO_TIMESTAMP_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}"
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"\b"
+)
 
 
 def header_map(headers) -> dict:
@@ -100,8 +107,9 @@ def content_private(body, cfg) -> bool:
     for pattern in sec.get("private_patterns") or []:
         if isinstance(pattern, str) and pattern and pattern not in patterns:
             patterns.append(pattern)
+    scan = ISO_TIMESTAMP_RE.sub(" ", blob)
     for pattern in patterns:
-        if re.search(pattern, blob, re.I):
+        if re.search(pattern, scan, re.I):
             return True
     return False
 

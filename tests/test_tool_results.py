@@ -93,7 +93,10 @@ def test_prepare_off_by_default(router, upstream):
     messages = [{"role": "user", "content": "hi"}, {"role": "tool", "tool_call_id": "c1", "content": raw}]
     upstream.responses["openrouter"] = [{"body": completion()}]
     router.complete(request("openrouter/" + OR, messages=messages))
-    assert upstream.calls[-1]["body"]["messages"][1]["content"] == raw
+    sent = upstream.calls[-1]["body"]["messages"][1]["content"]
+    # Tool content is wrapped as untrusted data, but not compacted when disabled.
+    assert raw in sent
+    assert "megacook: tool result compacted" not in sent
 
 
 def test_prepare_applies_when_enabled(router, upstream):
@@ -103,7 +106,8 @@ def test_prepare_applies_when_enabled(router, upstream):
     upstream.responses["openrouter"] = [{"body": completion()}]
     router.complete(request("openrouter/" + OR, messages=messages))
     sent = upstream.calls[-1]["body"]["messages"][1]["content"]
-    assert sent.startswith("[{") and "megacook: tool result compacted" in sent
+    assert "MEGACOOK_UNTRUSTED_DATA" in sent
+    assert "[{\"" in sent and "megacook: tool result compacted" in sent
     assert len(sent) < len(raw)
 
 
