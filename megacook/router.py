@@ -257,7 +257,7 @@ class SendToolStream:
             obj, done = parse_sse_obj(event)
             if done:
                 saw_done = True
-                break
+                continue
             if event_has_tool_calls(event):
                 held.append(event)
                 if obj is not None:
