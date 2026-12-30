@@ -1004,7 +1004,7 @@ class Router:
             "status": auto.get("status") if auto else "autoscaler_not_ticked",
             "last_tick": auto.get("timestamp") if auto else None,
         }
-        pm = self.paid_model()
+        pm = self.paid_model() if hasattr(self, "paid_model") else None
         paid = None
         if pm:
             pcfg = self.cfg.get("paid") or {}
