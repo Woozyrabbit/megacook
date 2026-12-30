@@ -9,15 +9,31 @@ from .sendguard import kill_switch_active
 
 PRIVATE_VALUES = {"private", "1", "true", "yes"}
 PUBLIC_TRUST = {"", "public", "0", "false", "no"}
+# Phone numbers in UK national (0... / +44), US (555-123-4567, (555) 123-4567,
+# +1 555 123 4567), Australian ((02) 1234 5678, +61 412 345 678) and other E.164
+# (+49 ...) forms. Each alternative has a fixed digit shape with optional phone
+# separators and bounded repeats (no nested quantifiers), so timestamps such as
+# "20261230-0615", test counts like "465542 (401" and bare 10-digit epochs such
+# as "1798613737" do not match.
+PHONE_NUMBER_PATTERN = (
+    r"(?<![\w+])(?:"
+    r"\+\d{1,3}[\s.-]?(?:\(0\)[\s.-]?)?\d(?:[\s.-]?\d){6,13}"
+    r"|\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{4}"
+    r"|\d{3}[\s.-]\d{3}[\s.-]\d{4}"
+    r"|\(0[1-9]\d{0,2}\)[\s.-]?(?:\d[\s.-]?){6,7}\d"
+    r"|0[1-9](?:[\s.-]?\d){9}"
+    r"|\(?0[2-478]\)?[\s.-]?(?:\d[\s.-]?){7}\d"
+    r")(?!\w)"
+)
 DEFAULT_PRIVATE_PATTERNS = (
     r"\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b",
     r"\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b",
-    r"(?:\+?\d[\d\s().-]{8,}\d)",
+    PHONE_NUMBER_PATTERN,
     r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
     r"\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b",
 )
-# ISO-8601 dates/timestamps are not personal identifiers, but the phone
-# pattern above would otherwise match "2026-12-29" (8 digits + separators).
+# ISO-8601 dates/timestamps are not personal identifiers. Strip them before
+# scanning so custom private_patterns cannot flag ordinary dates either.
 ISO_TIMESTAMP_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}"
     r"(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?"
@@ -173,9 +189,9 @@ TRAINING_BLOCK_PATTERNS = (
     # Government IDs, bank details, card numbers (Visa/MC/Amex/Discover shapes).
     r"(?i)\bnhs\s*(?:number|no\.?)\b",
     r"\b\d{3}[\s-]\d{3}[\s-]\d{4}\b",
-    r"(?i)\b(?:sort\s*code|account\s*(?:number|no\.?|#)|acct)\b\s*[:#]?\s*\d{6,10}\b",
+    r"(?i)\b(?:sort\s*code|account\s*(?:number|no\.?|#)|acct)\b\s*[:#]?\s*\d{6,12}\b",
     r"\b\d{2}-\d{2}-\d{2}\b",
-    r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b",
+    r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]){11,30}\b",
     r"\b(?:4\d{3}|5[1-5]\d{2}|3[47]\d{2}|6(?:011|5\d{2}))(?:[ -]?\d){11,15}\b",
     # Addresses: house number + CAPITALISED street name + street type. The capital
     # letter is required so prose like "5 ms each way" or "2 minutes down the road"
