@@ -150,7 +150,62 @@ key in `api_key_env` — megacook sends that key with every request to the URL y
 `zc` (installed next to `megacook`) is a small shared-state CLI for the three Jarvis bots
 (`atlas`, `sentinel`, `bigz`) over one coordination directory — default `~/zenith-coord`,
 override with `ZC_DIR` or `--dir`. Identity comes from `--bot` or `ZC_BOT`; `active` and
-`status` take the bot as an argument.
+`status` take the bot as an argument. There is **no lead Jarvis**: every bot is Jarvis;
+whichever bot holds the live `active.json` token is simply the one Zenith is talking to at
+that moment and answers "Jarvis" until the token expires or moves.
+
+- `zc keygen [bot]` — generate this bot's Ed25519 keypair on its own machine: private key
+  in `~/.config/zc/keys/<bot>.ed25519` (0600, never copied to the shared directory or a
+  repo), public key in `<dir>/keys/<bot>.pub`, key + fingerprint recorded in `board.json`
+  `keys.<bot>` (trust is anchored in `board.json`, not in bare `keys/<bot>*.pub` files).
+  `zc register-key <bot> <pub> --sig <b64> [--challenge C]` registers a public key
+  generated elsewhere (base64 or hex, 32 bytes; `-` or omitted reads stdin) **only with a
+  proof-of-possession signature by the new key** over
+  `zc-register-key:<bot>:<fingerprint>` (or `...:<challenge>`); the signature is recorded
+  in `board.json` `keys.<bot>.registration`. The proof is refused if the key is invalid
+  or small-order, or already registered (current or retired) to another bot.
+  `zc rotate-key [bot]` makes a new key locally, signed by the current key, marks the old
+  one retired in `board.json` (old public/private files are kept, never deleted; old
+  signatures still verify for history), and logs the rotation. A key held elsewhere can
+  be rotated in with `--new-pub <pub> --sig <b64>` where the signature is by the current
+  key over `zc-rotate-key:<bot>:<old_fp>:<new_fp>`; without a valid old-key signature the
+  rotation is refused. After rotation entries signed by the retired key still verify as
+  history but are refused for new appends (exit 12).
+- Every write — `active`, `claim/done/release`, `event`, `handoff`, `review` — is signed
+  when this machine holds the bot's private key matching the registered current key.
+  The entry gains `key` (fingerprint = first 16 hex of sha256(public key)) and `sig`
+  (base64 Ed25519 over canonical JSON: sorted keys, no whitespace, entry without `sig`,
+  UTF-8). Explicit `--ts`, `--key-id`, `--sig` (and `--since` for `active`) are verified
+  against the bot's current registered key **before** the entry is stored; an invalid,
+  malformed or retired signature is refused exit 12 and nothing is written. Once a bot
+  has a registered key, an unsigned write is refused exit 12; unsigned writes are
+  accepted only while the bot has no registered key (bootstrap grace period).
+- Remote signer (two-step): `zc [--bot B] sign <write args...>` runs on the bot's own
+  machine where its private key lives; it builds the exact entry (same cleaning as the
+  write path, timestamp now), signs it and prints one JSON line without touching any
+  ledger. Pipe or pass that line to `zc append-signed [- | 'JSON']` on the machine with
+  the shared directory: it requires the signature to verify against the bot's current
+  registered key — a forgery, unknown key, retired key or tampered field is refused exit
+  12 and nothing is written — re-runs the write path's text checks
+  (`_clean_text`/`_clean_handoff` on `note`/`text`/`did`/`failed`/`improvement`) and
+  refuses exit 12 if they would reject or rewrite the entry, requires the entry's `ts`
+  to be within 5 minutes of the module clock, then appends under the flock with the
+  usual guard, token (`--on-behalf`, exit 11/3) rules. `sign` supports `claim`, `done`,
+  `release`, `event`, `handoff`, `review`, `active` (pass `--since <existing since>`
+  when renewing a live token; a new token's since must be within 5 minutes of now).
+  `claim --force` cannot be pre-signed because the server rewrites its note. The JSON
+  entry is written verbatim, so `verify` shows it `signed-ok` without a grace-period flag.
+- Verification: `zc verify [--json] [--advisory]` labels every entry in `claims.jsonl`,
+  `timeline.jsonl`, `reviews.jsonl` and `active.json` as `signed-ok`, `unsigned` or
+  `BAD-SIG` (forged bot name, unknown key, or tampered content), appends one `verify`
+  timeline line when the flagged set changes (digest check + append under the flock so
+  concurrent verifies cannot duplicate it), and **exits 1 when any BAD-SIG entry is
+  present**; `--advisory` keeps the old report-only rc 0. `zc brief`/`zc status` carry a
+  `ledger:` summary line. `verify` lines themselves are tool audit notes (unsigned, bot
+  `zc-verify`) and are skipped when verifying. Ed25519 verification rejects small-order
+  A/R points and malformed encodings; ledger text with lone surrogates is flagged, never
+  a crash. Optional builder flags (`--ts`, `--since`, `--key-id`, `--sig`) are hidden
+  from `--help`.
 
 - `zc active <bot> [--channel C] [--handoff TEXT]` — take or renew the 20-minute token
   (`active.json`: holder, since, expires, channel). Renewing the same holder keeps `since`.
