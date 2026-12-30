@@ -509,3 +509,23 @@ def test_truncated_reply_fails_over_instead_of_validating_garbage(cfg, tmp_path)
     assert res["status"] == "planned"
     spec_calls = [c for c in client.calls if c["stage"] == "spec"]
     assert len(spec_calls) == 2 and spec_calls[0]["model"] != spec_calls[1]["model"]
+
+def test_acceptance_statement_with_pipe_round_trips_through_spec_md(cfg, tmp_path):
+    spec = copy.deepcopy(SPEC_OK)
+    spec["acceptance"][0]["statement"] = "Adding a habit stores it and shows ok | fail in the list."
+    res = _plan(cfg, tmp_path, FakeVibeClient(replies={"spec": spec}))
+    assert res["status"] == "planned"
+    parsed = parse_spec_md((tmp_path / "run" / "spec.md").read_text())
+    assert parsed["acceptance"][0]["statement"] == "Adding a habit stores it and shows ok | fail in the list."
+    assert parsed["acceptance"][0]["tests"] == spec["acceptance"][0]["tests"]
+
+
+def test_model_level_enabled_false_is_not_a_candidate(cfg):
+    c = copy.deepcopy(cfg)
+    first_p = next(iter(c["providers"].values()))
+    first_m = first_p["models"][0]
+    first_m["free"] = True
+    first_m["enabled"] = False
+    avail = available_free_models(c)
+    assert f"{first_m['id']}" not in " ".join(avail)
+    assert all(first_m["id"] not in key for key in avail)
