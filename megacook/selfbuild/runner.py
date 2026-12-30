@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .checkpoint import CheckpointError, JobStore, job_title
+from .worker import WorkerError
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 JUNK_PARTS = ("__pycache__", ".pytest_cache", ".mypy_cache")
@@ -543,6 +544,11 @@ def run_job(job: dict, store: JobStore, cfg: BuildConfig, worker, *,
             push_job(job, store, cfg)
         if job["stage"] == "pushed":
             open_pr(job, store, cfg)
+    except WorkerError as e:
+        # A worker that cannot even start (missing binary, bwrap absent, bad
+        # workdir) must park the job with its reason: letting it escape crashes
+        # the service, which systemd then restarts in a loop forever.
+        park(job, store, f"worker error: {str(e)[:300]}")
     except (GitError, CheckpointError) as e:
         park(job, store, f"error: {str(e)[:300]}")
     return job

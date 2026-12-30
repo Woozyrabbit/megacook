@@ -226,6 +226,13 @@ def test_new_job_defaults():
 
 # --------------------------------------------------------------------------- sandbox
 
+def _has_flag(argv, flag, value=None):
+    for i, part in enumerate(argv):
+        if part == flag and (value is None or (i + 1 < len(argv) and argv[i + 1] == value)):
+            return True
+    return False
+
+
 def test_bwrap_argv_masks_home_and_clears_env(tmp_path):
     work = tmp_path / "wt"
     work.mkdir()
@@ -233,11 +240,12 @@ def test_bwrap_argv_masks_home_and_clears_env(tmp_path):
     joined = " ".join(argv)
     assert argv[0] == "bwrap"
     assert ["--ro-bind", "/", "/"] == argv[1:4]
-    assert ["--tmpfs", "/home/someone"] == argv[4:6]
-    assert ["--tmpfs", "/tmp"] == argv[6:8]
-    # the worktree bind comes after the private /tmp, so a worktree under /tmp
-    # (pytest tmp_path) is still visible and writable inside the sandbox
-    assert ["--bind", str(work), str(work)] == argv[8:11]
+    assert _has_flag(argv, "--tmpfs", "/home/someone")
+    # /run carries the user + system D-Bus sockets and systemd control paths:
+    # a read-only / does not stop connect() to a unix socket, so it is masked.
+    assert _has_flag(argv, "--tmpfs", "/run")
+    assert _has_flag(argv, "--tmpfs", "/tmp")
+    assert _has_flag(argv, "--bind", str(work))
     assert "--clearenv" in argv and "--unshare-pid" in argv and "--die-with-parent" in argv
     assert "--unshare-net" not in argv  # the model API needs the network
     assert "--setenv" in argv and "HOME" in argv
@@ -253,10 +261,13 @@ def test_bwrap_argv_rebinds_only_listed_ro_files(tmp_path):
                                 ("/cred/auth.json", "/cred/auth.json")])
     tmpfs_i = argv.index("--tmpfs")
     assert argv[tmpfs_i + 1] == str(tmp_path / "home")
-    # Every --ro-bind after the tmpfs HOME is one of the two allowed files.
-    after = argv[tmpfs_i:]
-    rebound = [after[i + 1] for i, part in enumerate(after) if part == "--ro-bind"]
-    assert rebound == ["/opt/oc/opencode", "/cred/auth.json"]
+    rebound = [argv[i + 1] for i, part in enumerate(argv) if part == "--ro-bind"]
+    # root is the first ro-bind; the two allowed files are the last two; the
+    # only possible extra is the systemd-resolved dir kept for DNS.
+    assert rebound[0] == "/"
+    assert rebound[-2:] == ["/opt/oc/opencode", "/cred/auth.json"]
+    assert [p for p in rebound[1:-2] if not p.startswith("/run/systemd/resolve")] == []
+    assert not any(p.startswith("/run/user") or p.startswith("/run/dbus") for p in rebound)
 
 
 def test_bwrap_argv_rejects_empty_command(tmp_path):
@@ -276,6 +287,52 @@ def test_sandbox_probe_hides_home_secret_and_allows_worktree(tmp_path):
     assert result["home_hidden"] is True
     assert result["worktree_writable"] is True
     assert (work / ".sb-write-probe").exists()
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
+def test_sandbox_blocks_user_dbus_and_systemd_run(tmp_path):
+    """Negative control: the user D-Bus socket is gone inside the sandbox and
+    both a direct busctl call and systemd-run --user fail there."""
+    home = tmp_path / "home"
+    home.mkdir()
+    work = tmp_path / "wt"
+    work.mkdir()
+    uid = os.getuid()
+    bus = f"/run/user/{uid}/bus"
+    script = (
+        "set -u; "
+        f"if [ -e {bus} ]; then echo BUS_VISIBLE; else echo BUS_HIDDEN; fi; "
+        f"if busctl --user --address=unix:path={bus} list >/dev/null 2>&1; "
+        "then echo DBUS_ALLOWED; else echo DBUS_BLOCKED; fi; "
+        f"if DBUS_SESSION_BUS_ADDRESS=unix:path={bus} XDG_RUNTIME_DIR=/run/user/{uid} "
+        "systemd-run --user --wait --collect /bin/true >/dev/null 2>&1; "
+        "then echo SYSTEMD_RUN_ALLOWED; else echo SYSTEMD_RUN_BLOCKED; fi"
+    )
+    proc = sandbox.run_sandboxed(["/bin/sh", "-c", script], workdir=work, home=home,
+                                 timeout=30)
+    out = (proc.stdout or "").strip()
+    assert "BUS_HIDDEN" in out and "BUS_VISIBLE" not in out, (proc.returncode, out, proc.stderr)
+    assert "DBUS_BLOCKED" in out and "DBUS_ALLOWED" not in out, (out, proc.stderr)
+    assert "SYSTEMD_RUN_BLOCKED" in out and "SYSTEMD_RUN_ALLOWED" not in out, (out, proc.stderr)
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None or shutil.which("busctl") is None
+                    or not Path(f"/run/user/{os.getuid()}/bus").exists(),
+                    reason="no user D-Bus session on this rig")
+def test_control_user_dbus_and_systemd_run_work_outside_sandbox():
+    """Positive control for the test above: on this rig the same D-Bus call and
+    systemd-run succeed outside bwrap, so the failures inside are the sandbox."""
+    uid = os.getuid()
+    bus = f"/run/user/{uid}/bus"
+    env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=f"unix:path={bus}",
+               XDG_RUNTIME_DIR=f"/run/user/{uid}")
+    dbus = subprocess.run(["busctl", "--user", "--address", f"unix:path={bus}", "list"],
+                          capture_output=True, text=True, env=env, timeout=30)
+    assert dbus.returncode == 0, (dbus.stdout, dbus.stderr)
+    if shutil.which("systemd-run"):
+        sd = subprocess.run(["systemd-run", "--user", "--wait", "--collect", "/bin/true"],
+                            capture_output=True, text=True, env=env, timeout=60)
+        assert sd.returncode == 0, (sd.stdout, sd.stderr)
 
 
 # --------------------------------------------------------------------------- worker
@@ -316,7 +373,9 @@ def test_opencode_worker_without_sandbox_keeps_secrets_out_of_env(tmp_path, monk
     work.mkdir()
     monkeypatch.setenv("OPENCODE_GO_API_KEY", "sk-paid")
     monkeypatch.setenv("HERMES_TOKEN", "t")
-    w = OpencodeCodeWorker(sandbox=False, models=["opencode/big-pickle"])
+    # Stub the binary so the test does not depend on opencode being installed.
+    w = OpencodeCodeWorker(sandbox=False, models=["opencode/big-pickle"],
+                           binary=sys.executable)
     env = w.env()
     assert "OPENCODE_GO_API_KEY" not in env and "HERMES_TOKEN" not in env
     assert w.argv("opencode/big-pickle", "p", workdir=work)[0] == str(w.resolved_binary())
@@ -574,6 +633,23 @@ def test_worker_error_parks_job(repo, fake_bin, tmp_path):
                   store, cfg, ScriptedWorker([boom]))
     assert job["status"] == "parked"
     assert "worker failed the same way 2x" in job["parked_reason"]
+
+
+def test_worker_exception_parks_job_instead_of_escaping(repo, fake_bin, tmp_path):
+    store = new_store(tmp_path)
+    cfg = make_cfg(repo, fake_bin, tmp_path)
+
+    def boom(wt, prompt):
+        raise WorkerError("worker binary not found: 'opencode'")
+
+    job = run_job(store.create(REQUEST, repo=repo, base="main", base_branch="main"),
+                  store, cfg, ScriptedWorker([boom]))
+    assert job["status"] == "parked"
+    assert "worker binary not found" in job["parked_reason"]
+    saved = store.require(job["id"])
+    assert saved["status"] == "parked"
+    assert "worker binary not found" in saved["parked_reason"]
+    assert not (tmp_path / "gh.log").exists() or "pr create" not in (tmp_path / "gh.log").read_text()
 
 
 # --------------------------------------------------------------------------- gates

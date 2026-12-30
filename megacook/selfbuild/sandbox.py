@@ -8,6 +8,13 @@ worktree.  It must not be able to read the rig's secrets, so it runs under
 * a **tmpfs over $HOME** — so ``~/.ssh``, ``~/.config/gh``, the Gmail token,
   ``~/.config/megacook/env``, browser profiles and the ``zc`` keys simply do
   not exist inside the sandbox,
+* a **tmpfs over /run** — so the user D-Bus socket (``/run/user/<uid>/bus``),
+  the system bus (``/run/dbus``) and systemd's control paths do not exist: a
+  read-only mount alone does not stop ``connect()`` to a unix socket, and a
+  worker on the user bus could ask ``systemd-run --user`` to start a transient
+  unit *outside* bwrap with the real ``$HOME``.  Only the systemd-resolved
+  directory is re-bound read-only when ``/etc/resolv.conf`` points into /run,
+  so the model API host still resolves,
 * only the job worktree bound **read-write** (plus a private ``/tmp``),
 * the worker binary and its own credential file re-bound read-only after the
   tmpfs, because the model call needs them,
@@ -69,6 +76,22 @@ def bwrap_argv(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap"
         bwrap,
         "--ro-bind", "/", "/",
         "--tmpfs", str(home_path),
+        # A read-only / does not block connect() to a unix socket.  /run/user
+        # holds the user D-Bus socket; reaching it lets a worker ask
+        # systemd-run --user to start a transient unit *outside* bwrap with the
+        # real $HOME.  /run/dbus is the system bus.  Mask all of /run.
+        "--tmpfs", "/run",
+    ]
+    # systemd-resolved puts resolv.conf under /run; keep only its directory
+    # visible so the worker can still resolve the model API host.
+    try:
+        resolv = Path("/etc/resolv.conf").resolve()
+        if resolv.is_relative_to("/run") and resolv.exists():
+            resolver_dir = resolv.parent
+            argv += ["--ro-bind", str(resolver_dir), str(resolver_dir)]
+    except OSError:
+        pass
+    argv += [
         # The private /tmp comes *before* the worktree bind: if the worktree
         # lives under /tmp (pytest's tmp_path, a dev run), the explicit bind
         # must win over the blanket tmpfs.
