@@ -81,6 +81,18 @@ OPTIONAL_DEFAULTS = {
         "hook": "",
         "timeout_seconds": 15,
     },
+    "opencode_workers": {
+        "bin": "opencode",
+        "models": [],
+        "queue_file": "",
+        "max_concurrency": 8,
+        "job_timeout_seconds": 900,
+        "max_attempts": 2,
+        "backoff_base_seconds": 30,
+        "backoff_max_seconds": 600,
+        "poll_seconds": 2,
+        "retry_delay_seconds": 1,
+    },
 }
 
 
@@ -520,6 +532,29 @@ def validate(cfg: dict) -> dict:
         _int(cache, "max_entries", 1)
         cache.setdefault("max_bytes", 8 * 1024 * 1024)
         _int(cache, "max_bytes", 1)
+
+        ow = cfg.get("opencode_workers")
+        if not isinstance(ow, dict):
+            raise ConfigError("opencode_workers must be a table")
+        if not isinstance(ow["bin"], str) or not ow["bin"].strip():
+            raise ConfigError("opencode_workers.bin must be a command name or path")
+        if not isinstance(ow["models"], list) or any(not isinstance(m, str) for m in ow["models"]):
+            raise ConfigError("opencode_workers.models must be an array of 'opencode/<id>' strings")
+        for name in ow["models"]:
+            if not name.startswith("opencode/") or len(name) <= len("opencode/") \
+                    or "/" in name[len("opencode/"):]:
+                raise ConfigError(
+                    f"opencode_workers.models: {name!r} must be an 'opencode/<id>' Zen free model id "
+                    "(metered opencode-go ids are refused here)")
+        if not isinstance(ow["queue_file"], str):
+            raise ConfigError("opencode_workers.queue_file must be a path string")
+        _int(ow, "max_concurrency", 1, 64)
+        _int(ow, "job_timeout_seconds", 1)
+        _int(ow, "max_attempts", 1, 10)
+        _num(ow, "backoff_base_seconds", 0, True)
+        _num(ow, "backoff_max_seconds", 0, True)
+        _num(ow, "poll_seconds", 0, True)
+        _num(ow, "retry_delay_seconds", 0, True)
 
         sg = cfg.setdefault("sendguard", {})
         if not isinstance(sg, dict):

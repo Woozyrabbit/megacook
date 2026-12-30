@@ -24,6 +24,12 @@ provider tiers and decides how many local agent workers the machine can afford t
   failure alerts, and rotated SQLite/config backups. A node never kills or restarts its peer.
   Keep `takeover_command` off: a partition can make both nodes take over. Only one node
   should hold any given provider key.
+- **OpenCode CLI workers.** Zen free models (`opencode/*` — DeepSeek V4.1 Flash Free,
+  Big Pickle, Flint, Iceman, Hy4.1, Nemotron, MiMo, Muse Ember) are free only through
+  the OpenCode CLI, not the raw API. `megacook opencode` runs them as `opencode run`
+  worker processes from a JSONL job queue, rotates across the live free list, backs the
+  shared per-IP bucket off on a 429, records every attempt's tokens in the same usage
+  ledger as router calls, and can be driven by the autoscaler as a plugin adapter.
 - **No runtime dependencies.** Python 3.11+ standard library only; installation downloads
   no packages.
 
@@ -55,6 +61,41 @@ database in `~/.local/state/megacook`.
 
 See [PROVIDERS.md](PROVIDERS.md) for the configured providers, endpoints and limits.
 Cohere and Z.ai ship disabled. SambaNova is excluded because it requires payment.
+
+## OpenCode CLI workers (Zen free models)
+
+The Zen free models are free only through the OpenCode CLI; the raw Zen API answers
+`403 FreeTierError` for them. megacook therefore runs them as `opencode run` worker
+processes instead of routing them through `/v1/chat/completions`:
+
+    megacook opencode models                     # live opencode/* list, resolved order
+    megacook opencode run 'Reply with OK' --json # one worker run, usage recorded
+    megacook opencode submit 'do the task'       # queue a job (JSONL file)
+    megacook opencode pool --once --workers 8    # drain the queue with 8 workers
+    megacook opencode status                     # queue depth, tokens, backoff, workers
+
+Only `opencode/<id>` ids are accepted (`[opencode_workers] models = []` selects the
+live `opencode models` free list, the named families first); metered `opencode-go/*`
+ids are refused. The free tier is one per-IP limit shared by every worker on the rig,
+so the first 429 cools the whole pool (exponential backoff, honouring `Retry-After`)
+and leaves the rest of the queue for after the cooldown. Each attempt is a usage row
+under `opencode/<id>` with `role = opencode-worker`, so `megacook usage` and `/stats`
+count those tokens next to router calls.
+
+To let the autoscaler size the opencode pool, use the plugin adapter:
+
+```toml
+[autoscaler.adapter]
+type = "plugin"
+plugin = "megacook.opencode_workers:OpenCodeWorkerAdapter"
+```
+
+The pool reads the desired concurrency the adapter writes into the state directory
+(`MEGACOOK_STATE_DIR` or `autoscaler.state_dir`, else `~/.local/state/megacook`).
+An autoscaler has one adapter; a plugin adapter replaces the command/HTTP adapter.
+
+The default `max_concurrency = 8` was measured on the rig (8 concurrent short jobs on
+8 different free models, 8/8 OK, no 429); lower it if other clients share the IP.
 
 ## Adding another free provider
 
