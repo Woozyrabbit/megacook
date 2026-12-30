@@ -52,12 +52,15 @@ last retry — or any permanent failure such as an unparseable queue line — is
 *parked*: appended with its reason and attempt summary to
 ``dead_letter_file`` (default ``<state_dir>/opencode_dead_letter.jsonl``), never
 dropped.  ``read_dead_letter()`` exposes the parked list (no prompts) on the
-router's ``GET /v1/status``.
+router's ``GET /v1/status``; a corrupt or unreadable dead-letter file is
+reported as a :class:`DeadLetterError` (the status endpoint surfaces it under
+``dead_letter.error``) instead of looking like an empty queue.
+``requeue_dead_letter(job_id)`` moves one parked job back onto the queue with
+its retry state reset.
 """
 
 from __future__ import annotations
 
-import collections
 import concurrent.futures
 import fcntl
 import hashlib
@@ -106,6 +109,12 @@ RATE_LIMIT_RE = re.compile(
     r"(?i)(\b429\b|rate[\s_-]?limit|too many requests|free[\s_-]?tier|quota exceeded|"
     r"usage limit|limit reached|try again later)"
 )
+# Terminal refusal text: opencode logs it and can then hang forever.  Only
+# this text aborts a worker; transient lines like "ERROR 429 rate limit;
+# retrying" are left to opencode's own retry loop (bounded by job timeout).
+TERMINAL_QUOTA_RE = re.compile(
+    r"(?i)(free[\s_-]?usage\s+limit|free[\s_-]?tier|quota\s+exceeded|usage\s+limit\s+reached|limit\s+reached)"
+)
 RETRY_AFTER_RE = re.compile(r"(?i)retry[\s_-]?after[:\s=]+(\d+)")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -130,12 +139,16 @@ DEFAULT_DEAD_LETTER_FILE = "opencode_dead_letter.jsonl"
 DEAD_LETTER_REASON_CHARS = 300
 
 
+class DeadLetterError(RuntimeError):
+    """The dead-letter file cannot be read, is corrupt, or a settle/requeue failed."""
+
+
 def dead_letter_path(cfg: dict) -> Path:
     """Resolve the dead-letter JSONL path from the config (same default as the pool)."""
     oc = cfg.get("opencode_workers") or {}
     raw = oc.get("dead_letter_file")
     if isinstance(raw, str) and raw.strip():
-        return Path(raw).expanduser()
+        return Path(raw.strip()).expanduser()
     state_dir = (cfg.get("server") or {}).get("state_dir") or "~/.local/state/megacook"
     return Path(state_dir).expanduser() / DEFAULT_DEAD_LETTER_FILE
 
@@ -164,32 +177,50 @@ def public_dead_letter_item(entry: dict) -> dict:
     }
 
 
+def _read_dead_letter_entries(path: Path) -> list[dict]:
+    """Parse every entry in the dead-letter JSONL, raising on any unreadable/corrupt line.
+
+    A missing file is an empty dead-letter queue; any other I/O error or a line
+    that is not a JSON object raises :class:`DeadLetterError` so an unreadable
+    dead-letter file is never mistaken for an empty one.  Bytes that are not
+    valid UTF-8 are decoded with replacement so they surface as corrupt JSON
+    rather than a bare ``UnicodeDecodeError``.
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = list(fh)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise DeadLetterError(f"cannot read dead-letter file {path}: {e}") from e
+    entries: list[dict] = []
+    for lineno, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError as e:
+            raise DeadLetterError(
+                f"dead-letter file {path} is corrupt at line {lineno}: invalid JSON") from e
+        if not isinstance(entry, dict):
+            raise DeadLetterError(
+                f"dead-letter file {path} is corrupt at line {lineno}: expected a JSON object")
+        entries.append(entry)
+    return entries
+
+
 def read_dead_letter(cfg: dict, limit: int = 20) -> dict:
     """Read-only dead-letter summary for the status endpoint, newest first.
 
-    Never raises on a missing or damaged file; the count is the number of parsed
-    entries and the items are capped at ``limit``.
+    A missing file is reported as an empty summary; an unreadable or corrupt
+    file raises :class:`DeadLetterError` instead of masquerading as empty.  The
+    count is the number of entries and the items are capped at ``limit``.
     """
     path = dead_letter_path(cfg)
-    count = 0
-    recent: collections.deque = collections.deque(maxlen=max(0, int(limit)))
-    try:
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                count += 1
-                recent.append(entry)
-    except OSError:
-        return {"file": str(path), "count": 0, "items": []}
+    entries = _read_dead_letter_entries(path)
+    recent = entries[-max(0, int(limit)):] if limit else []
     items = [public_dead_letter_item(e) for e in reversed(recent)]
-    return {"file": str(path), "count": count, "items": items}
+    return {"file": str(path), "count": len(entries), "items": items}
 
 
 # Worker output can be large; keep the per-job event journal bounded by
@@ -300,7 +331,8 @@ def _clean_env(env: dict | None = None) -> dict:
     # needed by the CLI; never hand it (or router provider secrets) to a worker.
     base.pop("PYTHONPATH", None)
     for name in list(base):
-        if name.startswith("MEGACOOK_") or name == "OPENCODE_GO_API_KEY":
+        if name.startswith(("MEGACOOK_", "HERMES_", "BIGZ_", "GH_", "GITHUB_", "ZENITH_")) \
+                or name == "OPENCODE_GO_API_KEY":
             base.pop(name, None)
     return base
 
@@ -348,9 +380,13 @@ def parse_events(stdout: str) -> dict:
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 cost += float(value)
         elif kind == "error":
-            err = event.get("error")
-            if isinstance(err, dict):
-                err = err.get("message") or err.get("name") or json.dumps(err)[:200]
+            err_raw = event.get("error")
+            if isinstance(err_raw, dict):
+                data = err_raw.get("data") if isinstance(err_raw.get("data"), dict) else {}
+                err = err_raw.get("message") or data.get("message") \
+                    or err_raw.get("name") or json.dumps(err_raw)[:200]
+            else:
+                err = err_raw
             errors.append(str(err)[:400])
         if session is None and event.get("sessionID"):
             session = str(event["sessionID"])
@@ -358,6 +394,61 @@ def parse_events(stdout: str) -> dict:
         tokens["total"] = tokens["input"] + tokens["output"]
     return {"text": "\n".join(parts).strip(), "tokens": tokens, "cost": cost,
             "session_id": session, "errors": errors, "steps": steps}
+
+
+def _rate_limit_line(line: str) -> str | None:
+    """Return the error text if one streamed output line reports a rate limit.
+
+    ``opencode run --format json`` emits one JSON event per stdout line; only
+    ``error`` events are inspected there, because a successful answer may
+    legitimately mention "usage limit" in its text and must not be aborted.
+    Non-JSON lines (opencode's stderr log lines, plain CLI errors) are matched
+    directly.
+    """
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if stripped.startswith("{"):
+        try:
+            event = json.loads(stripped)
+        except ValueError:
+            event = None
+        if isinstance(event, dict):
+            if event.get("type") != "error":
+                return None
+            blob = json.dumps(event)
+            return blob[:400] if RATE_LIMIT_RE.search(blob) else None
+    return stripped[:400] if RATE_LIMIT_RE.search(stripped) else None
+
+
+def _is_terminal_quota(text: str) -> bool:
+    """True for a terminal quota refusal that warrants aborting the worker.
+
+    Transient retry-in-progress lines (``429 rate limit; retrying``) and bare
+    ``429`` errors are NOT terminal: opencode backs off and finishes on its
+    own, so killing the worker then would discard a valid answer.
+    """
+    return bool(TERMINAL_QUOTA_RE.search(text))
+
+
+def _has_rate_limit(out: str, err: str) -> bool:
+    """True if any completed stream line (or stderr) reports a rate limit."""
+    for chunk in (out, err):
+        for line in (chunk or "").splitlines():
+            if _rate_limit_line(line) is not None:
+                return True
+    return False
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """SIGKILL a worker process and every child in its process group."""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except OSError:  # pragma: no cover - already gone
+            pass
 
 
 def sandbox_argv(opencode_bin: str, inner: list[str], workdir, *, home=None,
@@ -574,9 +665,14 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
             log.warning("cannot open event log %s", event_log, exc_info=True)
             journal = None
 
+    timed_out = False
+    rate_limit_abort = False
+    abort_state: dict[str, str | None] = {"error": None}
+    watch = threading.Event()
+
     def _pump(stream, sink, callback):
         try:
-            for line in stream:
+            for line in iter(stream.readline, ""):
                 sink.append(line)
                 if journal is not None:
                     journal.write(line)
@@ -587,38 +683,83 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
                             callback(event, line)
                         except Exception:  # noqa: BLE001 - callback errors never kill the worker
                             log.warning("opencode event callback failed", exc_info=True)
-        except (OSError, ValueError):
+                if not watch.is_set():
+                    hit = _rate_limit_line(line)
+                    if (hit is not None and _is_terminal_quota(hit)
+                            and abort_state["error"] is None):
+                        abort_state["error"] = hit
+                        watch.set()
+        except (OSError, ValueError):  # stream closed during shutdown
             pass
+        finally:
+            try:
+                stream.close()
+            except OSError:  # pragma: no cover - defensive
+                pass
 
-    out_thread = threading.Thread(target=_pump, args=(proc.stdout, out_lines, on_event),
-                                  name="opencode-stdout", daemon=True)
-    err_thread = threading.Thread(target=_pump, args=(proc.stderr, err_lines, None),
-                                  name="opencode-stderr", daemon=True)
-    out_thread.start()
-    err_thread.start()
-    timed_out = False
+    # Pipeline stdout/stderr live instead of waiting for process exit: on a
+    # "Free usage limit reached" refusal opencode logs the error (stderr) and
+    # emits an error event (stdout), then can hang forever.  The pool must see
+    # the rate limit immediately to cool down, not after job_timeout_seconds.
+    readers = [
+        threading.Thread(target=_pump, args=(proc.stdout, out_lines, on_event),
+                         name="opencode-stdout", daemon=True),
+        threading.Thread(target=_pump, args=(proc.stderr, err_lines, None),
+                         name="opencode-stderr", daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    deadline = time.monotonic() + max(0.0, timeout)
+    rc: int | None = None
     try:
-        rc = proc.wait(timeout=max(0.0, timeout))
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):  # pragma: no cover - defensive
-            proc.kill()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
-            pass
-        rc = -9
-    out_thread.join(timeout=10)
-    err_thread.join(timeout=10)
-    if journal is not None:
-        journal.close()
-    for stream in (proc.stdout, proc.stderr):
-        try:
-            stream.close()
-        except OSError:
-            pass
+        while True:
+            # Poll first: a child that already exited produced a completed
+            # result, even if it logged a transient "429 rate limit; retrying"
+            # line along the way.  Killing it would discard the answer.
+            rc = proc.poll()
+            if rc is not None:
+                break
+            if watch.is_set():
+                # A terminal quota refusal was logged; opencode may hang after
+                # it, so give the child a brief moment to exit cleanly before
+                # killing it.  Transient "429 ... retrying" lines never set
+                # watch: the child is left alone to finish its retry backoff
+                # (bounded by job timeout).
+                grace_until = min(deadline, time.monotonic() + 0.25)
+                while rc is None and time.monotonic() < grace_until:
+                    time.sleep(0.01)
+                    rc = proc.poll()
+                if rc is not None:
+                    break
+                _kill_group(proc)
+                try:
+                    rc = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                    rc = -9
+                # Only a child that did not finish successfully is aborted;
+                # one that exited 0 in the race window keeps its success.
+                if rc != 0:
+                    rate_limit_abort = True
+                    rc = -9
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                _kill_group(proc)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                    pass
+                rc = -9
+                break
+            # short wait so a streamed error aborts the child promptly
+            watch.wait(min(remaining, 0.05))
+    finally:
+        join_deadline = time.monotonic() + 5.0
+        for reader in readers:
+            reader.join(timeout=max(0.0, join_deadline - time.monotonic()))
+        if journal is not None:
+            journal.close()
     out = "".join(out_lines)
     err = "".join(err_lines)
     seconds = round(time.monotonic() - t0, 3)
@@ -626,13 +767,15 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     text = parsed["text"]
     combined = f"{out or ''}\n{err or ''}"
     success = (rc == 0 and not timed_out and bool(text))
-    # A completed, successful job is never rate-limited: a 429 line it logged
-    # while retrying is history, and cooling the provider over it would stall
-    # the queue for a job that already answered.
-    rate_limited = bool(not success and RATE_LIMIT_RE.search(combined))
+    # A completed, successful job is never rate-limited for pool purposes: the
+    # retry log line it emitted is historical, and cooling the provider would
+    # stall the queue over a job that already succeeded.
+    rate_limited = bool(not success and (rate_limit_abort or _has_rate_limit(out, err)))
     match = RETRY_AFTER_RE.search(combined)
     retry_after = float(match.group(1)) if match else None
     error = parsed["errors"][0] if parsed["errors"] else None
+    if rate_limit_abort and not error:
+        error = abort_state["error"]
     if timed_out:
         error = f"timeout after {timeout:g}s"
     elif rc != 0 and not error:
@@ -670,8 +813,7 @@ class WorkerPool:
         self.state_dir = Path(cfg["server"]["state_dir"]).expanduser()
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.queue_file = Path(self.oc.get("queue_file") or self.state_dir / DEFAULT_QUEUE_FILE).expanduser()
-        self.dead_letter_file = Path(
-            self.oc.get("dead_letter_file") or self.state_dir / DEFAULT_DEAD_LETTER_FILE).expanduser()
+        self.dead_letter_file = dead_letter_path(cfg)
         self.jobs_file = self.state_dir / JOBS_FILE
         self.state_file = self.state_dir / STATE_FILE
         self.desired_file = self.state_dir / DESIRED_FILE
@@ -783,15 +925,29 @@ class WorkerPool:
     # -- queue -------------------------------------------------------------
 
     @staticmethod
+    def _open_private_append(path: Path):
+        """Open a JSONL file for append with 0600 permissions (prompts/errors are private)."""
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.chmod(path, 0o600)  # tighten a pre-existing file too
+        except OSError:
+            os.close(fd)
+            raise
+        return os.fdopen(fd, "a", encoding="utf-8")
+
+    @staticmethod
     def _append_jsonl(path: Path, obj: dict) -> None:
         """Append one JSON line under an exclusive flock (shared by queue and dead-letter)."""
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = path.with_suffix(path.suffix + ".lock")
         with open(lock_path, "a+") as lock:
+            os.chmod(lock_path, 0o600)
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                with open(path, "a", encoding="utf-8") as fh:
+                with WorkerPool._open_private_append(path) as fh:
                     fh.write(json.dumps(obj) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -882,7 +1038,10 @@ class WorkerPool:
                 lines.pop(index)
                 tmp = self.queue_file.with_name(
                     f".{self.queue_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-                tmp.write_text("".join(lines), encoding="utf-8")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.chmod(tmp, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write("".join(lines))
                 os.replace(tmp, self.queue_file)
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
@@ -893,20 +1052,92 @@ class WorkerPool:
     # -- dead-letter -------------------------------------------------------
 
     def dead_letter_count(self) -> int:
+        """Number of parked jobs; raises DeadLetterError if the file is unreadable/corrupt."""
+        return len(_read_dead_letter_entries(self.dead_letter_file))
+
+    @staticmethod
+    def _queued_ids(path: Path) -> set[str]:
+        """Job ids currently present in the queue file (best-effort, skips bad lines)."""
         try:
-            with open(self.dead_letter_file, encoding="utf-8") as fh:
-                count = 0
-                for line in fh:
-                    if not line.strip():
-                        continue
-                    try:
-                        if isinstance(json.loads(line), dict):
-                            count += 1
-                    except ValueError:
-                        continue
-                return count
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
-            return 0
+            return set()
+        ids: set[str] = set()
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                ids.add(item["id"])
+        return ids
+
+    def requeue_dead_letter(self, job_id: str) -> dict | None:
+        """Move one parked job back onto the queue with its retry state reset.
+
+        Removes the matching dead-letter entry (under the dead-letter flock so
+        two workers racing on the same job only one wins) and appends the job
+        to the queue without ``_retries`` / ``_not_before`` / ``_last_error``.
+        If the id is already queued (e.g. a crash between the queue append and
+        the dead-letter replace, then a retry), the stale parked entry is dropped
+        without appending the job a second time.  Returns the requeued job, or
+        ``None`` when no parked entry has that id.
+        """
+        if not isinstance(job_id, str) or not job_id:
+            raise OpenCodeWorkerError("job_id must be a non-empty string")
+        path = self.dead_letter_file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_suffix(path.suffix + ".lock")
+        with open(lock_path, "a+") as lock:
+            os.chmod(lock_path, 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                if not path.exists():
+                    return None
+                entries = _read_dead_letter_entries(path)
+                matches = [e for e in entries if str(e.get("job_id") or "") == job_id]
+                if not matches:
+                    return None
+                entry = matches[-1]
+                raw_job = entry.get("job")
+                if not isinstance(raw_job, dict):
+                    raise DeadLetterError(
+                        f"dead-letter entry for {job_id!r} has no job payload to requeue")
+                job = {k: v for k, v in raw_job.items()
+                       if k not in ("_retries", "_not_before", "_last_error")}
+                job["id"] = job_id
+                remaining = [e for e in entries
+                             if str(e.get("job_id") or "") != job_id]
+                tmp = path.with_name(
+                    f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.chmod(tmp, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fd = -1
+                        fh.write("".join(json.dumps(e) + "\n" for e in remaining))
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    # Append to the queue before dropping the parked entry: a
+                    # crash leaves a duplicate, never a lost job.  Re-running
+                    # requeue is idempotent: an id already in the queue is not
+                    # appended again, the stale parked entry is just dropped.
+                    if job_id not in self._queued_ids(self.queue_file):
+                        self._append_jsonl(self.queue_file, job)
+                    os.replace(tmp, path)
+                except Exception:
+                    if fd >= 0:
+                        os.close(fd)
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    raise
+                return job
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
     def _park(self, job: dict, record: dict, job_id: str, reason: str, retries: int) -> None:
         attempts = []
@@ -969,23 +1200,38 @@ class WorkerPool:
         self._park(job, record, job_id, reason, retries)
         return record
 
-    def _settle_safely(self, job: dict, record: dict) -> None:
-        """Settle a failed job; a settle error must never lose the result record."""
+    def _settle_and_finish(self, job: dict, record: dict, tokens: dict) -> None:
+        """Settle a popped job's failure, then write its result record.
+
+        Settling runs after the job has been popped from the queue, so a failed
+        append (read-only dir, full disk) must not be swallowed: the failed
+        record is still written to ``opencode_jobs.jsonl`` when possible and a
+        :class:`DeadLetterError` propagates loudly to the pool caller.
+        """
+        job_id = str(record.get("job_id") or job.get("id") or "")
         try:
             self.settle_failure(job, record)
-        except Exception:  # noqa: BLE001
-            log.warning("opencode dead-letter settle failed", exc_info=True)
+        except Exception as e:  # noqa: BLE001 - re-raised as DeadLetterError below
+            try:
+                self._finish(record, tokens)
+            except Exception:  # noqa: BLE001 - keep the original settle failure loud
+                log.error("could not record unsettled opencode job %s", job_id, exc_info=True)
+            log.error("opencode dead-letter settle failed for job %s", job_id, exc_info=True)
+            raise DeadLetterError(
+                f"cannot settle failed opencode job {job_id}: {e}") from e
+        self._finish(record, tokens)
 
     def _run_claimed(self, job: dict) -> dict:
         """Run a job claimed from the queue and settle any failure."""
         try:
             return self.run_job(job, settle=True)
+        except DeadLetterError:
+            raise
         except Exception as e:  # noqa: BLE001 - a worker crash is a failed job
             log.warning("opencode worker crashed", exc_info=True)
             record = {"job_id": str(job.get("id") or ""), "success": False,
                       "seconds": 0.0, "error": f"worker crashed: {e}", "attempts": []}
-            self._settle_safely(job, record)
-            self._finish(record, {})
+            self._settle_and_finish(job, record, {})
             return record
 
     # -- backoff -----------------------------------------------------------
@@ -1261,8 +1507,6 @@ class WorkerPool:
             "checkpoint": str(self.checkpoints.checkpoint_path(job_id)),
             "checkpoint_events": str(self.checkpoints.events_path(job_id)),
         }
-        if settle:
-            self._settle_safely(job, record)
         now = time.time()
         try:
             if cp is not None and cp.get("status") not in ("done", "failed"):
@@ -1283,7 +1527,10 @@ class WorkerPool:
                 }, touch=True, durable=True)
         except Exception:  # noqa: BLE001 - audit write must not hide the failure
             log.warning("could not save failed checkpoint for %s", job_id, exc_info=True)
-        self._finish(record, {})
+        if settle:
+            self._settle_and_finish(job, record, {})
+        else:
+            self._finish(record, {})
         return record
 
     def run_job(self, job: dict, *, settle: bool = False) -> dict:
@@ -1312,8 +1559,9 @@ class WorkerPool:
             record = {**base, "success": False, "seconds": 0.0, "retryable": False,
                       "error": "invalid queue line (not a JSON object)", "attempts": []}
             if settle:
-                self._settle_safely(job, record)
-            self._finish(record, {})
+                self._settle_and_finish(job, record, {})
+            else:
+                self._finish(record, {})
             return record
         if job.get("_checkpoint_error"):
             error = (f"checkpoint unreadable ({job['_checkpoint_error']}); "
@@ -1326,10 +1574,11 @@ class WorkerPool:
                 record = {**base, "success": False, "seconds": 0.0, "attempts": [],
                           "retryable": False,
                           "error": f"pinned model {pinned!r} is not in the resolved Zen free list"}
-                if settle:
-                    self._settle_safely(job, record)
                 self._fail_checkpoint(job_id, record["error"])
-                self._finish(record, {})
+                if settle:
+                    self._settle_and_finish(job, record, {})
+                else:
+                    self._finish(record, {})
                 return record
             models = [pinned]
             total_attempts = 1
@@ -1343,20 +1592,22 @@ class WorkerPool:
         except SandboxError as e:
             record = {**base, "success": False, "seconds": 0.0, "attempts": [],
                       "retryable": False, "error": f"invalid job workdir: {e}"}
-            if settle:
-                self._settle_safely(job, record)
             self._fail_checkpoint(job_id, record["error"])
-            self._finish(record, {})
+            if settle:
+                self._settle_and_finish(job, record, {})
+            else:
+                self._finish(record, {})
             return record
         try:
             prompt = self._job_prompt(job)
         except (OpenCodeWorkerError, OSError) as e:
             record = {**base, "success": False, "seconds": 0.0, "attempts": [],
                       "retryable": False, "error": f"cannot read job prompt: {e}"}
-            if settle:
-                self._settle_safely(job, record)
             self._fail_checkpoint(job_id, record["error"])
-            self._finish(record, {})
+            if settle:
+                self._settle_and_finish(job, record, {})
+            else:
+                self._finish(record, {})
             return record
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
 
@@ -1590,8 +1841,7 @@ class WorkerPool:
             "checkpoint": str(self.checkpoints.checkpoint_path(job_id)),
             "checkpoint_events": str(self.checkpoints.events_path(job_id)),
         }
-        if not success and settle:
-            self._settle_safely(job, record)
+        tokens = attempts[-1]["tokens"] if attempts else {}
         cp = {**cp, "attempts": list(attempts), "owner": self._owner(),
               "child_pid": None, "child_start": None}
         if success:
@@ -1599,10 +1849,15 @@ class WorkerPool:
         else:
             cp = {**cp, "error": last_error, "status": "running", "record": record}
         self.checkpoints.save(cp)
-        self._finish(record, attempts[-1]["tokens"] if attempts else {})
-        self.checkpoints.save({**cp, "status": "done" if success else "failed",
-                               "owner": None, "child_pid": None, "child_start": None,
-                               "heartbeat_at": time.time()})
+        try:
+            if not success and settle:
+                self._settle_and_finish(job, record, tokens)
+            else:
+                self._finish(record, tokens)
+        finally:
+            self.checkpoints.save({**cp, "status": "done" if success else "failed",
+                                   "owner": None, "child_pid": None, "child_start": None,
+                                   "heartbeat_at": time.time()})
         return record
 
     def _finish(self, record: dict, tokens: dict) -> None:
@@ -1629,8 +1884,10 @@ class WorkerPool:
                 stats["tokens"] += int((attempt.get("tokens") or {}).get("total") or 0)
         self.jobs_file.parent.mkdir(parents=True, exist_ok=True)
         with self._state_lock:
-            with open(self.jobs_file, "a", encoding="utf-8") as fh:
+            with self._open_private_append(self.jobs_file) as fh:
                 fh.write(json.dumps(record) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
         self._write_state()
 
     # -- drain loops -------------------------------------------------------
@@ -1672,6 +1929,8 @@ class WorkerPool:
                     pending.remove(future)
                     try:
                         results.append(future.result())
+                    except DeadLetterError:
+                        raise
                     except Exception as e:  # noqa: BLE001 - a worker crash is a failed job
                         log.warning("opencode worker crashed", exc_info=True)
                         results.append({"success": False, "error": f"worker crashed: {e}"})
