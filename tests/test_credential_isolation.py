@@ -255,22 +255,11 @@ def test_opencode_worker_clean_env_strips_rig_secrets():
     assert cleaned == {"PATH": "/usr/bin:/bin", "KEEP_ME": "ok"}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "KNOWN GAP (audit q1): megacook.opencode_workers.run_worker spawns the "
-        "opencode CLI directly with no bwrap filesystem jail, so the worker can "
-        "read ~/.hermes/.env and ~/.ssh/id_*. Env vars are scrubbed; wrapping this "
-        "adapter in selfbuild.sandbox is a separate change because it alters the "
-        "worker-pool spawn contract and needs a fail-closed CI story on macOS."
-    ),
-)
 def test_opencode_worker_cannot_read_credential_paths(tmp_path):
     """A run_worker child must not be able to read credential-like files.
 
-    Currently it can (unsandboxed adapter), so this is an expected failure;
-    once run_worker is jailed in bwrap this test turns XPASS and strict xfail
-    forces the marker to be removed.
+    Closed by #63 (run_worker goes through the bwrap sandbox and only forwards
+    explicit caller env), so the former strict xfail is now a plain test.
     """
     home, creds = _fake_home(tmp_path)
     work = tmp_path / "work"
