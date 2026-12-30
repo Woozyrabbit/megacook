@@ -284,6 +284,12 @@ pacing_minutes = 360
 scale_up_cycles = 2
 scale_down_cycles = 3
 adapter_timeout_seconds = 15
+# Optional back-off brakes (uncomment to enable). Each cut is immediate and
+# at most halves the pool, never below one worker:
+# ram_brake_fraction = 0.85       # scale down when RAM used >= 85%
+# max_load = 10.0                 # scale down when 1-min load average > 10
+# rate_limit_brake = 5            # scale down on >= 5 provider 429s within...
+# rate_limit_window_seconds = 600 # ...this many seconds
 
 [autoscaler.adapter]
 # command | http | plugin

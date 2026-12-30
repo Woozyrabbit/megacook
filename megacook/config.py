@@ -365,8 +365,17 @@ def validate(cfg: dict) -> dict:
         a = cfg["autoscaler"]
         if not isinstance(a.get("dry_run"), bool):
             raise ConfigError("autoscaler.dry_run must be true or false")
-        _int(a, "max_workers", 1, 8)
+        _int(a, "max_workers", 1, 32)
         _int(a, "min_workers", 0, a["max_workers"])
+        # Optional back-off brakes: absent = disabled.
+        for k in ("ram_brake_fraction", "max_load"):
+            if k in a:
+                _num(a, k, 0, True)
+        if a.get("ram_brake_fraction", 0) > 1:
+            raise ConfigError("ram_brake_fraction must be <= 1")
+        for k in ("rate_limit_brake", "rate_limit_window_seconds"):
+            if k in a:
+                _int(a, k, 1)
         for k in ("interval_seconds", "tasks_per_worker", "worker_mb", "requests_per_task",
                   "scale_up_cycles", "scale_down_cycles"):
             _int(a, k, 1)

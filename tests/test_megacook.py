@@ -688,7 +688,8 @@ def test_http_adapter(cfg):
 def test_read_memory(tmp_path):
     p = tmp_path / "meminfo"
     p.write_text(chr(10).join(["MemTotal: 14000000 kB", "MemAvailable: 2048 kB", "SwapTotal: 1024 kB", "SwapFree: 0 kB", ""]))
-    assert read_memory(p) == {"available_mb": 2.0, "swap_total_mb": 1.0, "swap_free_mb": 0.0}
+    assert read_memory(p) == {"available_mb": 2.0, "total_mb": 13671.875,
+                              "swap_total_mb": 1.0, "swap_free_mb": 0.0}
 
 
 def test_cli_rank(cfg, tmp_path, capsys):
