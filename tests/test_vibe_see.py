@@ -18,6 +18,7 @@ from megacook.vibe.see import SeeError, capture, deterministic_issues, validate_
 from megacook.vibe.visual_review import (
     ReviewError,
     build_messages,
+    default_vision_targets,
     evidence_text,
     extract_json,
     review,
@@ -62,6 +63,106 @@ def test_validate_flow_rejects_malformed_steps(bad):
 def test_capture_validates_the_flow_before_touching_the_browser(tmp_path):
     with pytest.raises(SeeError, match="unknown op"):
         capture("http://127.0.0.1:9/", tmp_path, [{"op": "teleport"}])
+
+
+# ---------------------------------------------------------------------------
+# direct Gemini target: opt-in only, kill switch / private routing enforced
+# ---------------------------------------------------------------------------
+
+def test_default_vision_targets_never_include_direct_gemini_without_opt_in(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.delenv("MEGACOOK_KILL_SWITCH", raising=False)
+    targets = default_vision_targets(env_file=tmp_path / "missing-env",
+                                     kill_switch_path=tmp_path / "missing-switch")
+    assert targets, "router targets should still be listed"
+    assert all(t["via"] == "router" for t in targets)
+    assert not any("generativelanguage.googleapis.com" in t["url"] for t in targets)
+
+
+def test_default_vision_targets_direct_gemini_opt_in_refused_by_kill_switch(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.delenv("MEGACOOK_KILL_SWITCH", raising=False)
+    switch = tmp_path / "kill-switch"
+    switch.write_text("stop\n", encoding="utf-8")
+    targets = default_vision_targets(env_file=tmp_path / "missing-env",
+                                     allow_direct_gemini=True, kill_switch_path=switch)
+    assert all(t["via"] != "direct-gemini" for t in targets)
+
+    # Env kill-switch is enforced too, even with no switch file.
+    monkeypatch.setenv("MEGACOOK_KILL_SWITCH", "1")
+    targets2 = default_vision_targets(env_file=tmp_path / "missing-env",
+                                      allow_direct_gemini=True,
+                                      kill_switch_path=tmp_path / "missing-switch")
+    assert all(t["via"] != "direct-gemini" for t in targets2)
+
+    # With the switch off and explicit opt-in it is offered (sanity check).
+    monkeypatch.delenv("MEGACOOK_KILL_SWITCH", raising=False)
+    targets3 = default_vision_targets(env_file=tmp_path / "missing-env",
+                                      allow_direct_gemini=True,
+                                      kill_switch_path=tmp_path / "missing-switch")
+    assert any(t["via"] == "direct-gemini" for t in targets3)
+
+
+DIRECT_VISION_TARGET = {
+    "name": "direct-gemini:gemini-3.5-flash-lite", "via": "direct-gemini",
+    "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    "model": "gemini-3.5-flash-lite", "headers": {"Authorization": "Bearer test"},
+}
+
+
+def test_review_refuses_direct_gemini_when_kill_switch_is_on(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEGACOOK_KILL_SWITCH", "1")
+    report = _tiny_report(tmp_path)
+    structure_reply = {
+        "verdict": "UNVERIFIED",
+        "checks": [{"id": "A1", "check": "heading shown", "verdict": "unknown",
+                    "where": "n/a", "evidence": "requires vision"}],
+        "issues": [],
+    }
+    seen = _stub_calls(monkeypatch, {"stub-text": [json.dumps(structure_reply)]})
+    result = review(report, SPEC, vision_targets=[DIRECT_VISION_TARGET],
+                    text_targets=[TEXT_TARGET], allow_direct_gemini=True,
+                    kill_switch_path=tmp_path / "missing-switch")
+    assert result["mode"] == "structure" and result["vision"] is False
+    assert [s["target"] for s in seen] == ["stub-text"]
+    assert "kill switch is active" in result["vision_error"]
+
+
+def test_review_refuses_direct_gemini_for_private_content(tmp_path, monkeypatch):
+    monkeypatch.delenv("MEGACOOK_KILL_SWITCH", raising=False)
+    report = _tiny_report(tmp_path)
+    structure_reply = {
+        "verdict": "UNVERIFIED",
+        "checks": [{"id": "A1", "check": "heading shown", "verdict": "unknown",
+                    "where": "n/a", "evidence": "requires vision"}],
+        "issues": [],
+    }
+    seen = _stub_calls(monkeypatch, {"stub-text": [json.dumps(structure_reply)]})
+    result = review(report, "A1 works for owner@example.com", vision_targets=[DIRECT_VISION_TARGET],
+                    text_targets=[TEXT_TARGET], allow_direct_gemini=True,
+                    kill_switch_path=tmp_path / "missing-switch")
+    assert result["mode"] == "structure" and result["vision"] is False
+    assert [s["target"] for s in seen] == ["stub-text"]
+    assert "private" in result["vision_error"]
+
+
+def test_visual_review_main_reports_error_without_nameerror(tmp_path, capsys):
+    rc = visual_review.main(["--report", str(tmp_path / "missing.json"),
+                             "--spec", str(FIXTURES / "spec.md")])
+    assert rc == 2
+    assert "REVIEW ERROR:" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# screenshot step names stay inside --out
+# ---------------------------------------------------------------------------
+
+def test_safe_step_name_strips_traversal_and_returns_one_component():
+    assert see._safe_step_name("../../x", 0) == "x"
+    assert see._safe_step_name("a/b\\c", 0) == "c"
+    assert see._safe_step_name("..", 3) == "step-3"
+    assert see._safe_step_name("", 4) == "step-4"
+    assert "/" not in see._safe_step_name("../evil/name", 1)
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +541,16 @@ def test_capture_reports_a_missing_text_assertion(tmp_path, chromium_available):
     assert report["deterministic_verdict"] == "FAIL"
     assert report["issues"][0]["kind"] == "flow_step_failed"
     assert "text not found on page" in report["issues"][0]["detail"]
+
+
+def test_capture_screenshot_step_name_cannot_escape_out(tmp_path, chromium_available):
+    out = tmp_path / "out"
+    flow = [{"op": "screenshot", "name": "../../escaped"}]
+    report = capture(_page("good.html"), out, flow)
+    assert all(s["ok"] for s in report["flow"]["desktop"])
+    assert (out / "shot-desktop-escaped.png").is_file()
+    assert all(p.resolve().is_relative_to(out.resolve()) for p in out.rglob("*") if p.is_file())
+    assert not (tmp_path / "escaped.png").exists()
 
 
 def test_vision_reviewer_catches_planted_bug_and_passes_the_clean_app(tmp_path, chromium_available):

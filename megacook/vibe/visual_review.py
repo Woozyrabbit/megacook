@@ -17,10 +17,11 @@ Design rules:
 * Deterministic defects win.  Any blocker/major issue proved by the browser
   (failed flow step, console error, covered control, clipped text, horizontal
   overflow) forces ``verdict = FAIL`` even if the model says otherwise.
-* Free models only: the local megacook router is the first choice; the Gemini
-  free-tier endpoint with the router's own ``GEMINI_API_KEY`` is the direct
-  fallback for screenshots (the router's Gemini model has a conservative daily
-  cap that is easy to hit).  No paid provider is ever called.
+* Free models only: the local megacook router is the first choice.  A direct
+  Gemini free-tier endpoint is never part of the default chain; it is available
+  only behind an explicit ``allow_direct_gemini`` opt-in AND only while the
+  kill switch is off and the request is not private.  No paid provider is ever
+  called.
 """
 from __future__ import annotations
 
@@ -28,14 +29,18 @@ import base64
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..privacy import content_private, kill_switch_on, tagged_private
+
 DEFAULT_ROUTER_URL = "http://127.0.0.1:8787"
 DEFAULT_ENV_FILE = "~/.config/megacook/env"
+DEFAULT_KILL_SWITCH_PATH = "/etc/megacook/kill-switch"
 DIRECT_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 DIRECT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
@@ -80,15 +85,46 @@ def _secret(name: str, env_file=DEFAULT_ENV_FILE) -> str | None:
     return read_env_file(env_file).get(name) or None
 
 
+def _kill_switch_on(kill_switch_path=None) -> bool:
+    path = kill_switch_path or DEFAULT_KILL_SWITCH_PATH
+    return kill_switch_on({"security": {"kill_switch_path": path}})
+
+
+def _direct_gemini_refusal(*, allow_direct_gemini: bool, messages=None,
+                           kill_switch_path=None) -> str | None:
+    """Return why a direct Gemini send is refused, or ``None`` if permitted.
+
+    Direct calls bypass the router, so they must never inherit the router's
+    protection by accident.  They require an explicit opt-in, are refused while
+    the kill switch is on, and are refused for private/private-pattern content
+    because a direct endpoint is not in ``security.private_providers``.
+    """
+    if not allow_direct_gemini:
+        return "direct Gemini requires explicit opt-in"
+    if _kill_switch_on(kill_switch_path):
+        return "kill switch is active"
+    if messages is not None:
+        body = {"messages": messages}
+        cfg = {"security": {"kill_switch_path": kill_switch_path or DEFAULT_KILL_SWITCH_PATH,
+                            "redact_denylist": [], "redact_denylist_file": "",
+                            "private_markers": [], "private_patterns": []}}
+        if tagged_private(body, None) or content_private(body, cfg):
+            return "private content cannot be sent to direct Gemini"
+    return None
+
+
 def default_vision_targets(router_url: str = DEFAULT_ROUTER_URL,
-                           env_file=DEFAULT_ENV_FILE) -> list[dict]:
-    """Ordered vision backends (free only): router first, direct Gemini last.
+                           env_file=DEFAULT_ENV_FILE, *,
+                           allow_direct_gemini: bool = False,
+                           kill_switch_path=None) -> list[dict]:
+    """Ordered vision backends (free only): router only by default.
 
     The OpenRouter entries are the free image-capable models the router is
-    configured to carry (checked against the OpenRouter catalogue).  The direct
-    Gemini target is included only when a Gemini key is available; it exists
-    because the router's conservative Gemini daily cap can refuse a review
-    while the free-tier API itself still answers.
+    configured to carry (checked against the OpenRouter catalogue).  A direct
+    Gemini target is added only when the caller explicitly opts in with
+    ``allow_direct_gemini=True``, a Gemini key is available, the kill switch is
+    off, and the request is not private (checked again with the actual messages
+    before every send).  The default chain never bypasses the router.
     """
     router = router_url.rstrip("/") + "/v1/chat/completions"
     targets = [
@@ -103,7 +139,9 @@ def default_vision_targets(router_url: str = DEFAULT_ROUTER_URL,
          "headers": {"X-Megacook-Task": "review"}},
     ]
     key = _secret("GEMINI_API_KEY", env_file)
-    if key:
+    refusal = _direct_gemini_refusal(allow_direct_gemini=allow_direct_gemini,
+                                     kill_switch_path=kill_switch_path)
+    if key and refusal is None:
         targets.append({
             "name": "direct-gemini:gemini-3.5-flash-lite", "via": "direct-gemini",
             "url": DIRECT_GEMINI_URL, "model": DIRECT_GEMINI_MODEL,
@@ -412,13 +450,23 @@ def _load_images(report: dict) -> list[tuple[str, str]]:
 
 def _ask(targets: list[dict], report: dict, spec_text: str,
          images: list[tuple[str, str]] | None, *, max_rounds: int,
-         timeout: float, max_tokens: int, calls: list, mode: str):
+         timeout: float, max_tokens: int, calls: list, mode: str,
+         allow_direct_gemini: bool = False, kill_switch_path=None):
     """Try each target in order until a validated reply arrives."""
     errors: list[str] = []
     for target in targets:
         repair = None
         for round_no in range(1, max_rounds + 1):
             messages = build_messages(report, spec_text, images, repair=repair)
+            if target.get("via") == "direct-gemini":
+                refusal = _direct_gemini_refusal(
+                    allow_direct_gemini=allow_direct_gemini, messages=messages,
+                    kill_switch_path=kill_switch_path)
+                if refusal:
+                    calls.append({"target": target["name"], "ok": False, "round": round_no,
+                                  "error": f"refused: {refusal}"})
+                    errors.append(f"{target['name']}: refused ({refusal})")
+                    break
             t0 = time.monotonic()
             try:
                 content, used = _post_chat(target, messages, timeout, max_tokens)
@@ -473,6 +521,7 @@ def _merge_issues(obj: dict) -> list[dict]:
 def review(report: dict, spec_text: str, *, allow_vision: bool = True,
            vision_targets: list[dict] | None = None, text_targets: list[dict] | None = None,
            router_url: str = DEFAULT_ROUTER_URL, env_file=DEFAULT_ENV_FILE,
+           allow_direct_gemini: bool = False, kill_switch_path=None,
            max_rounds: int = 2, timeout: float = 150.0, max_tokens: int = 1600) -> dict:
     """Review the SEE ``report`` against ``spec_text``; returns the verdict dict.
 
@@ -493,7 +542,8 @@ def review(report: dict, spec_text: str, *, allow_vision: bool = True,
 
     if allow_vision:
         targets = vision_targets if vision_targets is not None else default_vision_targets(
-            router_url=router_url, env_file=env_file)
+            router_url=router_url, env_file=env_file,
+            allow_direct_gemini=allow_direct_gemini, kill_switch_path=kill_switch_path)
         images = _load_images(report)
         if not images:
             vision_error = "report has no readable screenshots"
@@ -501,7 +551,9 @@ def review(report: dict, spec_text: str, *, allow_vision: bool = True,
             try:
                 obj, target, used = _ask(targets, report, spec_text, images,
                                          max_rounds=max_rounds, timeout=timeout,
-                                         max_tokens=max_tokens, calls=calls, mode="vision")
+                                         max_tokens=max_tokens, calls=calls, mode="vision",
+                                         allow_direct_gemini=allow_direct_gemini,
+                                         kill_switch_path=kill_switch_path)
             except ReviewError as e:
                 vision_error = str(e)[:400]
 
@@ -514,7 +566,9 @@ def review(report: dict, spec_text: str, *, allow_vision: bool = True,
         try:
             obj, target, used = _ask(text_targets, report, spec_text, None,
                                      max_rounds=max_rounds, timeout=timeout,
-                                     max_tokens=max_tokens, calls=calls, mode="structure")
+                                     max_tokens=max_tokens, calls=calls, mode="structure",
+                                     allow_direct_gemini=allow_direct_gemini,
+                                     kill_switch_path=kill_switch_path)
         except ReviewError as e:
             raise ReviewError(f"structure review failed too: {e}"
                               + (f" (vision: {vision_error})" if vision_error else "")) from e
@@ -604,6 +658,9 @@ def main(argv=None) -> int:
     parser.add_argument("--spec", required=True, help="spec.md with acceptance checks")
     parser.add_argument("--out", help="write the review JSON here (default: next to report)")
     parser.add_argument("--no-vision", action="store_true")
+    parser.add_argument("--allow-direct-gemini", action="store_true",
+                        help="opt in to the direct Gemini free-tier endpoint (refused while the "
+                             "kill switch is on or the content is private)")
     parser.add_argument("--router-url", default=DEFAULT_ROUTER_URL)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -612,6 +669,7 @@ def main(argv=None) -> int:
         report = json.loads(Path(args.report).read_text(encoding="utf-8"))
         spec_text = Path(args.spec).read_text(encoding="utf-8")
         result = review(report, spec_text, allow_vision=not args.no_vision,
+                        allow_direct_gemini=args.allow_direct_gemini,
                         router_url=args.router_url)
     except (OSError, ValueError, ReviewError) as e:
         print(f"REVIEW ERROR: {e}", file=sys.stderr)
@@ -628,5 +686,4 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":  # pragma: no cover
-    import sys
     raise SystemExit(main())

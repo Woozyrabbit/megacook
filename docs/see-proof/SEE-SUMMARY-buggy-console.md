@@ -1,6 +1,6 @@
 ### SEE result: FAIL (vision)
 
-- URL: `file:///home/big-zenith/.hermes/kanban/workspaces/t_0761e203/repo/tests/fixtures/see/buggy_console.html`
+- URL: `tests/fixtures/see/buggy_console.html`
 - Main flow @ desktop: 6/10 passed
 - Main flow @ mobile: 6/10 passed
 - Console errors: 2; page errors: 2
@@ -8,8 +8,8 @@
 
 | viewport | before flow | after flow |
 |---|---|---|
-| desktop | ![desktop](shot-desktop.png) | ![desktop](shot-desktop-after.png) |
-| mobile | ![mobile](shot-mobile.png) | ![mobile](shot-mobile-after.png) |
+| desktop | ![desktop](buggy_console/shot-desktop.png) | ![desktop](buggy_console/shot-desktop-after.png) |
+| mobile | ![mobile](buggy_console/shot-mobile.png) | ![mobile](buggy_console/shot-mobile-after.png) |
 
 Reviewer: `gemini-3.5-flash-lite` via `direct-gemini:gemini-3.5-flash-lite`
 

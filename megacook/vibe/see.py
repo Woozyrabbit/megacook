@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -259,6 +260,21 @@ def _norm(text: str) -> str:
     return " ".join(str(text or "").split())
 
 
+def _safe_step_name(name, index: int) -> str:
+    """Sanitise a flow step's screenshot ``name`` to one path component.
+
+    The name comes from a flow JSON file, so it must never escape ``--out``:
+    path separators are dropped by taking the last component, anything outside
+    ``[A-Za-z0-9._-]`` becomes ``-``, and empty/``.``/``..`` fall back to
+    ``step-<index>``.
+    """
+    raw = str(name or "").replace("\\", "/")
+    tail = raw.rsplit("/", 1)[-1]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", tail)
+    cleaned = re.sub(r"\.{2,}", ".", cleaned).strip(".-")[:80].strip(".-")
+    return cleaned or f"step-{index}"
+
+
 def run_flow(page, flow: list[dict], label: str, vp: str, out_dir: Path, wait_ms: int,
              timeout_ms: int, page_errors: list) -> list[dict]:
     """Run one validated flow against a live Playwright page; never raises on a step."""
@@ -293,7 +309,7 @@ def run_flow(page, flow: list[dict], label: str, vp: str, out_dir: Path, wait_ms
                 if not loc.is_visible():
                     raise AssertionError(f"selector is not visible: {step['selector']!r}")
             elif op == "screenshot":
-                name = step.get("name") or f"step-{i}"
+                name = _safe_step_name(step.get("name") or f"step-{i}", i)
                 page.screenshot(path=str(out_dir / f"{label}-{vp}-{name}.png"), full_page=True)
             rec["ok"] = True
         except Exception as e:  # a failed step is evidence, not a crash
@@ -561,6 +577,9 @@ def main(argv=None) -> int:
     parser.add_argument("--spec", help="spec.md; when given the screenshots are reviewed against it")
     parser.add_argument("--no-vision", action="store_true",
                         help="never send screenshots to a vision model; review page structure only")
+    parser.add_argument("--allow-direct-gemini", action="store_true",
+                        help="opt in to the direct Gemini free-tier endpoint (refused while the "
+                             "kill switch is on or the content is private)")
     parser.add_argument("--no-review", action="store_true", help="capture evidence only")
     parser.add_argument("--router-url", default="http://127.0.0.1:8787")
     parser.add_argument("--json", action="store_true", help="print the full JSON results")
@@ -580,6 +599,7 @@ def main(argv=None) -> int:
         try:
             spec_text = Path(args.spec).read_text(encoding="utf-8")
             review = run_review(report, spec_text, allow_vision=not args.no_vision,
+                                allow_direct_gemini=args.allow_direct_gemini,
                                 router_url=args.router_url)
         except (OSError, ReviewError) as e:
             print(f"REVIEW ERROR: {e}", file=sys.stderr)

@@ -71,7 +71,9 @@ python -m megacook.vibe.visual_review --report shots/see-report.json --spec spec
 
 Exit codes: `0` PASS, `1` FAIL, `2` UNVERIFIED / error. `--no-vision` skips
 screenshots and reviews page structure + console evidence only. `--no-review`
-stops after capture.
+stops after capture. `--allow-direct-gemini` opts in to the direct Gemini
+free-tier endpoint (it is refused while the kill switch is on or content is
+private).
 
 The reviewer sends the spec, the deterministic evidence (flow results, errors,
 structure) and the screenshots (desktop/mobile, before/after) to a vision model and
@@ -111,29 +113,39 @@ PASS (`overridden_by_deterministic: true` records that this happened).
 
 ### Vision backends (free only, in order)
 
+The default chain goes through the local router only:
+
 1. router — `gemini/gemini-3.5-flash-lite`
 2. router — `openrouter/nvidia/nemotron-3.5-super-vl:free`
 3. router — `openrouter/google/gemma-4-31b-it:free`
-4. direct Gemini free tier — `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`,
-   model `gemini-3.5-flash-lite`, `Authorization: Bearer $GEMINI_API_KEY` (value read
-   from the environment or `~/.config/megacook/env`; never logged)
 
-Fallback when all four fail: router `auto` in structure mode. No paid provider is
+Fallback when all three fail: router `auto` in structure mode. No paid provider is
 called anywhere.
+
+A direct Gemini free-tier endpoint (`https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`,
+model `gemini-3.5-flash-lite`, `Authorization: Bearer $GEMINI_API_KEY`) is **not** in
+the default chain because it would bypass the router's controls and quota cap. It is
+available only with the explicit `--allow-direct-gemini` CLI flag (or
+`allow_direct_gemini=True` in Python), and even then it is refused when the kill
+switch is on (`MEGACOOK_KILL_SWITCH` or `/etc/megacook/kill-switch`) or when the
+request content is private/private-pattern-matched. `default_vision_targets()` never
+includes it without the opt-in, and the refusal is re-checked with the actual
+messages before every direct send.
 
 State of the chain when the stage was built (2026-12-30 05:00Z), measured, not assumed:
 
 | backend | image input | result at the time |
 |---|---|---|
-| direct Gemini `gemini-3.5-flash-lite` | yes | **works** — read the screenshot text and reported the planted bugs; ~7–10 s |
+| direct Gemini `gemini-3.5-flash-lite` (opt-in only) | yes | **works** — read the screenshot text and reported the planted bugs; ~7–10 s |
 | router `gemini/gemini-3.5-flash-lite` | yes | HTTP 503 — router's conservative Gemini daily budget was spent (`available: false`) |
 | router `openrouter/nvidia/nemotron-3.5-super-vl:free` | intended | HTTP 503 — upstream: "content safety screening is temporarily unavailable" (text works) |
 | router `openrouter/google/gemma-4-31b-it:free` / `gemma-4-26b` | yes (catalogue) | upstream 429 shared-pool rate limit |
 | `nvidia/nemotron-3.5-super-vl-120b-a12b` direct | — | same 503 safety-screening outage |
 
-So the direct Gemini entry is not cosmetic: it is what made the visual check work
-during the build. It reads the same `GEMINI_API_KEY` the router uses and stays on the
-free tier. The router's Gemini counter stays authoritative for router-routed calls.
+The proof run below used the direct Gemini endpoint before it was gated; on the
+rebased branch the same evidence collection is reproducible with
+`--allow-direct-gemini`, and the default run stays router-only. The router's Gemini
+counter stays authoritative for router-routed calls.
 
 ## Proof fixtures
 
