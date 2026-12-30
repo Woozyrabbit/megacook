@@ -9,11 +9,16 @@ description = "Free-only local LLM router and worker autoscaler"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+# SEE stage (megacook.vibe.see): headless screenshots + flow click-through.
+# After installing: python -m playwright install chromium
+see = ["playwright>=1.60"]
+
 [project.scripts]
 megacook = "megacook.cli:main"
 
 [tool.setuptools]
-packages = ["megacook"]
+packages = ["megacook", "megacook.vibe"]
 
 [tool.setuptools.package-data]
 megacook = ["config.toml"]
