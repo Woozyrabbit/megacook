@@ -837,6 +837,20 @@ def test_cli_submit_and_status(tmp_path, capsys):
     assert data["jobs"] == []
 
 
+def test_cli_status_prints_parked_summary(tmp_path, capsys):
+    state = tmp_path / "cli-state"
+    store = JobStore(state)
+    first = store.create("first parked job", repo="/r", base="main", base_branch="main")
+    store.update(first, status="parked", parked_reason="stuck")
+    second = store.create("second parked job", repo="/r", base="main", base_branch="main")
+    store.update(second, status="parked", parked_reason="stuck")
+    done = store.create("done job", repo="/r", base="main", base_branch="main")
+    store.update(done, status="done")
+    assert cli.main(["status", "--state", str(state)]) == 0
+    out = capsys.readouterr().out.strip().splitlines()
+    assert out[-1] == f"parked: 2 {first['id']} {second['id']}"
+
+
 def test_cli_serve_once_processes_one_request_and_exits(repo, fake_bin, tmp_path, capsys):
     state = tmp_path / "cli-state"
     inbox = state / "inbox"
