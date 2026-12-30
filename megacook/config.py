@@ -310,6 +310,26 @@ def validate(cfg: dict) -> dict:
         if r["latency_penalty"] >= 1:
             raise ConfigError("latency_penalty must be < 1")
 
+        ad = cfg.get("adaptive")
+        if ad is None:
+            ad = {}
+        if not isinstance(ad, dict):
+            raise ConfigError("adaptive must be a table")
+        ad.setdefault("enabled", True)
+        ad.setdefault("half_life_seconds", 60.0)
+        ad.setdefault("rate_limit_threshold", 0.20)
+        ad.setdefault("rate_limit_streak", 2)
+        ad.setdefault("slow_seconds", 10.0)
+        if not isinstance(ad["enabled"], bool):
+            raise ConfigError("adaptive.enabled must be boolean")
+        _num(ad, "half_life_seconds", 0, True)
+        _num(ad, "rate_limit_threshold", 0)
+        if ad["rate_limit_threshold"] > 1:
+            raise ConfigError("adaptive.rate_limit_threshold must be <= 1 (0 disables 429 demotion)")
+        _int(ad, "rate_limit_streak", 1, 1000)
+        _num(ad, "slow_seconds", 0)
+        cfg["adaptive"] = ad
+
         lim = cfg.get("limits")
         if lim is None:
             lim = {}

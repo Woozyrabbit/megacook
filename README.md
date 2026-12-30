@@ -88,6 +88,11 @@ check maps to a test and no two tasks in a wave write the same file
   environment win.
 - **Measured routing.** `auto` picks the best-ranked model from observed success rate and
   latency, and fails over before a stream starts. You can also pin one explicit model.
+- **Adaptive by provider.** A per-provider ledger tracks requests, successes, 429s, tokens
+  and latency for the whole provider. `auto` moves a provider behind healthy free ones
+  after two consecutive 429s (or a sustained recent 429 share, or recent mean latency over
+  `slow_seconds`), and rots through to it again when no healthy provider can serve.
+  Demotion is an ordering hint, never a ban; the free allowlist is unchanged.
 - **Autoscaler.** Sizes a worker pool from queue depth, available RAM, swap pressure and
   remaining free quota. Starts in **dry run** and changes nothing until you configure an
   adapter (command, HTTP or Python plugin). After a service restart it starts at
@@ -248,6 +253,46 @@ provider (Nous today) is refused whether it is declared as a built-in or under
 `[extra_providers]`. Every model still needs `free = true`; the `:free` model-id suffix
 rule remains specific to OpenRouter and Nous. Only declare endpoints you trust with the
 key in `api_key_env` — megacook sends that key with every request to the URL you name.
+
+## Adaptive provider routing
+
+`[adaptive]` (all values optional; the defaults are in the shipped template):
+
+```toml
+[adaptive]
+enabled = true
+half_life_seconds = 60.0       # decay of the recent-health window
+rate_limit_threshold = 0.20    # demote when the decayed recent 429 share exceeds this (0 disables)
+rate_limit_streak = 2          # consecutive 429s (no success between) that demote a provider
+slow_seconds = 10.0            # demote when decayed recent mean latency exceeds this (0 disables)
+```
+
+The per-provider ledger lives in the same SQLite store (`provider_ledger` table) and is
+written by the existing `record()` / `record_rate_limit()` calls — model-scoped 429
+cooldowns are unchanged. For each provider it keeps cumulative and per-day counters
+(requests, successes, failures, rate limits, prompt/completion/total tokens), total
+latency and a half-life-decayed recent window. `GET /v1/status` exposes it as
+`provider_usage` and `provider_health` (per provider inside `providers[*]`), and
+`megacook usage` prints a provider table (`megacook usage --json` adds `providers` and
+`provider_health`).
+
+`auto` ordering puts healthy providers first and demoted providers last, keeping the
+ranking and task preference inside each group. A provider is demoted while any of these
+hold, and never removed from the candidate list: `rate_limit_streak` consecutive 429s
+were seen and the last is at most two half-lives old; the decayed recent 429 share
+(smoothed by six pseudo-attempts) is over `rate_limit_threshold`; or the decayed recent
+mean latency (one pseudo-attempt) is over `slow_seconds`. When a provider demotes in the
+middle of a request, its remaining models are skipped for that request when another
+provider is still queued. Explicit model requests and the free-only allowlist are not
+affected.
+
+`scripts/storm_sim.py` measures the effect with a deterministic in-process fake
+transport and simulated clock (no network, no sleeps):
+
+```
+python scripts/storm_sim.py --adaptive off   # baseline ordering
+python scripts/storm_sim.py --adaptive on    # adaptive ordering
+```
 
 ## Jarvis shared awareness (`zc`)
 

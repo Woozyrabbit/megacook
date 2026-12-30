@@ -20,7 +20,7 @@ from .privacy import (
     no_personal_context_ok, personal_source_markers, redact_messages, redact_tools,
     training_data_ok,
 )
-from .routing import classify_task, order_for_task, provider_allows
+from .routing import adaptive_order, classify_task, order_for_task, provider_allows
 from .sendtools import (
     assemble_tool_calls, check_send_call, enforce_completion, event_has_tool_calls,
     is_send_tool, parse_sse_obj, refusal_events, request_has_send_tools,
@@ -695,9 +695,13 @@ class Router:
         trust = classify_trust(work, headers, self.cfg)
         agent = agent_identity(work, headers)
         self.last_flags = {"trust": trust, "agent": agent, "task": task, "send_tools": []}
-        if requested == "auto" and (self.cfg.get("routing") or {}).get("enabled", True):
-            ranked = candidates
-            candidates = order_for_task(self.cfg, self.store, self.models(), ranked, task)
+        if requested == "auto":
+            if (self.cfg.get("routing") or {}).get("enabled", True):
+                ranked = candidates
+                candidates = order_for_task(self.cfg, self.store, self.models(), ranked, task)
+            else:
+                # Task-class preference is off, but 429/slow-provider avoidance is not.
+                candidates = adaptive_order(self.cfg, self.store, candidates)
         candidates = [(p, m) for p, m in candidates if provider_allows(self.cfg, p, task)]
         if not candidates:
             raise RequestError(403, "no free model is allowed for this task class", "task_class_refused")
@@ -802,7 +806,10 @@ class Router:
                            max_attempts=6, pinned_cohere=False, session=None):
         errors = []
         left_other_provider = False
-        for provider, mid in candidates:
+        dropped = set()
+        for index, (provider, mid) in enumerate(candidates):
+            if provider in dropped:
+                continue
             if task_id and self.store.task_attempts(task_id) >= max_attempts:
                 last = ("; last error: " + errors[-1]) if errors else ""
                 raise RequestError(429, f"task {task_id}: attempt budget exhausted "
@@ -940,6 +947,13 @@ class Router:
                 errors.append(f"{model_key(provider, mid)}: {self._failure(provider, mid, latency, e, task_id=task_id, role=role)}")
                 if pinned_cohere and provider == "cohere":
                     break
+                if (not streaming and provider not in dropped
+                        and any(p != provider for p, _ in candidates[index + 1:])
+                        and self._provider_demoted(provider)):
+                    # The provider just crossed into demoted territory (for example
+                    # after repeated 429s): do not spend the rest of this request on
+                    # its other models when a healthy provider is still queued.
+                    dropped.add(provider)
 
         status = 503
         message = "no free model is currently available (missing credentials, quota, cooldown, or upstream failure)"
@@ -981,6 +995,11 @@ class Router:
         if json.dumps(obj, sort_keys=True, default=str) != before:
             self.last_flags["send_tools"] = ["refused"]
         return obj
+
+    def _provider_demoted(self, provider):
+        if not (self.cfg.get("adaptive") or {}).get("enabled", True):
+            return False
+        return bool((self.store.provider_health([provider]).get(provider) or {}).get("demoted"))
 
     def _failure(self, provider, mid, latency, error, task_id=None, role=None):
         if isinstance(error, UpstreamError):
@@ -1033,6 +1052,8 @@ class Router:
             "config": {"reloads": self.config_reloads, "error": self.cfg_error},
             "models": ranking,
             "providers": self.store.quota_snapshot(),
+            "provider_usage": self.store.provider_ledger(),
+            "provider_health": self.store.provider_health(),
             "autoscaler": json.loads(auto) if auto else None,
             "usage": self.store.usage_summary(),
             "tasks": self.store.task_summary(),
@@ -1060,6 +1081,8 @@ class Router:
             auto = {"status": "unreadable"}
         cooldowns = {}
         providers = {}
+        usage_by_provider = self.store.provider_ledger()
+        health_by_provider = self.store.provider_health()
         for name, p in self.cfg["providers"].items():
             if not p.get("enabled", True):
                 providers[name] = {"enabled": False}
@@ -1076,6 +1099,8 @@ class Router:
                 "rate_limits_today": sum(rl["by_model"][k]["today"] for k in mine),
                 "last_rate_limited_at": max((rl["by_model"][k]["last_at"] for k in mine),
                                             default=None),
+                "usage": usage_by_provider.get(name),
+                "health": health_by_provider.get(name),
             }
         workers = {
             "current": auto.get("current_workers") if auto else None,
