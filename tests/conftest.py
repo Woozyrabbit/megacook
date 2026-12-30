@@ -90,6 +90,13 @@ class FakeUpstream:
 
 
 @pytest.fixture(autouse=True)
+def clear_systemd_markers(monkeypatch):
+    """Restore refuses systemd contexts; unit-test runs must not inherit them."""
+    for name in ("INVOCATION_ID", "JOURNAL_STREAM", "NOTIFY_SOCKET", "MEGACOOK_AGENT"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_external_network(monkeypatch):
     """Fail any test that attempts to connect outside loopback."""
     import socket

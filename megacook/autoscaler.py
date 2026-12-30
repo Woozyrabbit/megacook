@@ -136,6 +136,10 @@ def make_adapter(cfg) -> WorkerAdapter:
     hidden = set()
     for p in cfg.get("providers", {}).values():
         hidden.update(p[k] for k in ("api_key_env", "account_id_env") if k in p)
+    heartbeat = cfg.get("heartbeat") or {}
+    if heartbeat.get("secret_env"):
+        hidden.add(heartbeat["secret_env"])
+    hidden.add("MEGACOOK_HEARTBEAT_SECRET")
     adapter = GenericAdapter({**a, "_secret_names": sorted(hidden)})
     adapter.validate()
     return adapter
@@ -158,7 +162,7 @@ def read_memory(path="/proc/meminfo"):
 
 
 class Autoscaler:
-    def __init__(self, cfg, store, adapter=None, memory=read_memory, env=None):
+    def __init__(self, cfg, store, adapter=None, memory=read_memory, env=None, ramp_on_start=False):
         self.cfg = cfg
         self.a = cfg["autoscaler"]
         self.store = store
@@ -167,6 +171,7 @@ class Autoscaler:
         self.env = env
         self.pending_direction = 0
         self.pending_count = 0
+        self.ramp_pending = bool(ramp_on_start)
 
     def reset(self):
         self.pending_direction = 0
@@ -211,7 +216,19 @@ class Autoscaler:
 
         apply = False
         reason = "unchanged"
-        if target == current:
+        restart_ramp = False
+        if self.ramp_pending:
+            # After a process restart, start at the floor and ramp up later so a
+            # restart storm cannot immediately restore a large worker pool.
+            restart_ramp = True
+            target = min(target, a["min_workers"])
+            self.ramp_pending = False
+            if target != current:
+                apply, reason = True, "restart ramp: start low"
+            else:
+                reason = "restart ramp: already low"
+            self.reset()
+        elif target == current:
             self.reset()
         elif target < current and current > safety:
             apply, reason = True, "immediate safety or ceiling reduction"
@@ -235,6 +252,7 @@ class Autoscaler:
             "ram_cap": ram_cap, "quota_cap": quota_cap,
             "remaining_daily_requests": remaining, "swap_pressure": swap_pressure,
             "reserve_mb": reserve, "apply": apply, "applied": False, "reason": reason,
+            "restart_ramp": restart_ramp,
         }
         if apply and not dry:
             self.adapter.set_workers(target)

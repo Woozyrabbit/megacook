@@ -36,6 +36,7 @@ GROQ_API_KEY=
 CLOUDFLARE_API_TOKEN=
 CLOUDFLARE_ACCOUNT_ID=
 GEMINI_API_KEY=
+MEGACOOK_HEARTBEAT_SECRET=
 ```
 
 Never commit or upload this file. Keys are read only from environment variables supplied by systemd.
@@ -49,7 +50,7 @@ bash install.sh
 ~/.local/bin/megacook check-config
 ```
 
-This installs a venv in `~/.local/share/megacook/venv`, creates `~/.config/megacook/config.toml` without overwriting an existing config, enables linger, and enables and starts both user services. If linger requires privileges, run the command printed by the installer. The autoscaler starts in **dry-run** and does nothing to Hermes until its adapter is configured.
+This installs a venv in `~/.local/share/megacook/venv`, creates `~/.config/megacook/config.toml` without overwriting an existing config, enables linger, and enables and starts the user services plus the backup timer. If linger requires privileges, run the command printed by the installer. The autoscaler starts in **dry-run** and does nothing to Hermes until its adapter is configured. Heartbeat stays disabled until you configure it.
 
 ## 4. Point Hermes at megacook
 
@@ -130,7 +131,73 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 4. Remove megacook:
    `bash ~/.local/share/megacook/uninstall.sh`
 
-Uninstall preserves `~/.config/megacook/` and `~/.local/state/megacook/`, including daily quota counters. Do not delete the state database to reset limits. If `megacook.sqlite3` is deleted or emptied after first start, the services refuse to start (exit 2) rather than reset today's counters; restore the database, or delete `~/.local/state/megacook/quota.initialized` only if you intentionally want fresh counters. Linger remains enabled for any other user services; disable it with `loginctl disable-linger "$USER"` if unused.
+Uninstall preserves `~/.config/megacook/` and `~/.local/state/megacook/`, including daily quota counters. Do not delete the state database to reset limits. If `megacook.sqlite3` is deleted or emptied after first start, the services refuse to start (exit 2) rather than reset today's counters; restore the database with `megacook restore --latest --i-am-owner`, or delete `~/.local/state/megacook/quota.initialized` only if you intentionally want fresh counters. Linger remains enabled for any other user services; disable it with `loginctl disable-linger "$USER"` if unused.
+
+## Two machines, watchdog, backups
+
+Each machine keeps its own loopback router. Do not point the router at a LAN address.
+
+To watch a peer, set `[heartbeat] enabled = true` on both machines, give each a distinct
+`node_id` / `peer_id`, and put the **same** `MEGACOOK_HEARTBEAT_SECRET` in each env file.
+Use `transport = "file"` with a shared directory, or `transport = "http"` with `bind` set
+to the local LAN address and `peer_url` set to the peer (placeholders: `http://sentinel.local:8788`,
+`http://bigz.local:8788`). Then enable the unit:
+`systemctl --user enable --now megacook-heartbeat`. Restart it after later edits.
+
+Missed-heartbeat response, in order: mark the peer degraded, then down; write one
+deduplicated local alert. Keep `on_peer_down` and `takeover_command` empty (the default).
+A node never kills, restarts, or otherwise acts on its peer.
+
+If the owner opts in to `takeover_command`, set `takeover_priority = "primary"` on
+exactly one node and `"secondary"` on the other. Only the primary may run takeover,
+and only after `down_threshold` consecutive confirmed misses. Heartbeats carry each
+node's role. If a node sees the peer also claim primary or also enable takeover, it
+disables local takeover and raises one alert. That disablement is persisted and
+stays in force until the owner clears it. Takeover is refused until the peer's
+role has been verified from an HMAC heartbeat at least once; an unknown role
+means no takeover. A pair that has never exchanged heartbeats cannot fail over.
+Identical configs leave both nodes secondary, so a partition cannot make both
+take over. `check-config` prints a split-brain warning when `takeover_command`
+is set.
+
+Only one node should run a router that holds any given provider key. Put each key on
+one machine and leave that provider disabled (`enabled = false`) on the other node.
+This matters especially for Cohere and Z.ai: two routers sharing one key would each
+enforce a separate local quota and could exceed the free tier.
+
+On the gaming rig, set `autoscaler.max_workers = 6` and keep `worker_mb = 512`. After any
+autoscaler restart the pool starts at `min_workers` and ramps up. The router does not
+store or replay client completions.
+
+```bash
+~/.local/bin/megacook health
+~/.local/bin/megacook backup
+~/.local/bin/megacook verify
+sudo ~/.local/bin/megacook restore --latest --i-am-owner
+```
+
+`verify` is safe for anyone: it restores the latest backup into a temporary directory
+and checks SQLite integrity plus row equality. It does not change the live database.
+
+`restore` rolls quota counters back to an earlier snapshot, so it can hide usage that
+already happened today. Live restore, in the library and the CLI, requires euid 0
+(`sudo` by the owner). Under sudo the process uid is 0, so restore accepts a
+backups directory owned by `SUDO_UID` or by root. After a live restore under sudo the
+database, marker, state directory and config are chowned back to `SUDO_UID:SUDO_GID`,
+so the user units keep write access. `SUDO_UID` and `SUDO_GID` are read from the
+environment sudo sets; they prove nothing on their own, but nothing that is not
+already root can act on them, and sudo's default `env_reset` also drops
+`MEGACOOK_AGENT` and `INVOCATION_ID`, so euid 0 is the boundary on that path. Agents
+have no sudo. A TTY check is not a security boundary
+because an agent running as the same Unix user can fake a TTY. Restore still refuses
+when `MEGACOOK_AGENT` is set or when systemd markers such as `INVOCATION_ID` are
+present; those checks run first. This matches a root-owned config model. `verify`
+stays unprivileged and restores only to a temporary directory. Stop the services and
+move the live database aside first. Backups never include the env file, refuse config
+symlinks, and retention never deletes the last verified-good snapshot.
+Crash reasons are appended to `~/.local/state/megacook/crash.log`. A unit that hits
+the start limit enters the failed state and raises one local alert (`[alert] hook`,
+default log only).
 
 ## Provider notes
 

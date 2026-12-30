@@ -5,6 +5,7 @@ import os
 import re
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 DEFAULT_TEMPLATE = Path(__file__).with_name("config.toml")
@@ -21,6 +22,74 @@ OFFICIAL = {
 
 class ConfigError(ValueError):
     pass
+
+
+NODE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+
+OPTIONAL_DEFAULTS = {
+    "heartbeat": {
+        "enabled": False,
+        "node_id": "sentinel",
+        "peer_id": "bigz",
+        "transport": "file",
+        "shared_dir": "~/.local/state/megacook/heartbeat",
+        "bind": "127.0.0.1",
+        "port": 8788,
+        "peer_url": "http://bigz.local:8788",
+        "interval_seconds": 15,
+        "miss_threshold": 3,
+        "down_threshold": 6,
+        "max_skew_seconds": 60,
+        "secret_env": "MEGACOOK_HEARTBEAT_SECRET",
+        "on_peer_down": "",
+        "takeover_command": "",
+        "takeover_priority": "secondary",
+        "hook_timeout_seconds": 15,
+    },
+    "backup": {
+        "dir": "~/.local/state/megacook/backups",
+        "keep": 14,
+    },
+    "health": {
+        "router_timeout_seconds": 2,
+        "autoscaler_stale_seconds": 180,
+        "watchdog_interval_seconds": 10,
+    },
+    "alert": {
+        "hook": "",
+        "timeout_seconds": 15,
+    },
+}
+
+
+def apply_defaults(cfg: dict) -> dict:
+    for section, defaults in OPTIONAL_DEFAULTS.items():
+        current = cfg.get(section)
+        if current is None:
+            cfg[section] = copy.deepcopy(defaults)
+        elif isinstance(current, dict):
+            for key, value in defaults.items():
+                current.setdefault(key, copy.deepcopy(value))
+        else:
+            raise ConfigError(f"{section} must be a table")
+    return cfg
+
+
+def _command(value, key):
+    if value in ("", None):
+        return
+    if isinstance(value, str):
+        return
+    if isinstance(value, list) and value and all(isinstance(x, str) and x for x in value):
+        return
+    raise ConfigError(f"{key} must be empty, a shell string, or an argument array")
+
+
+def _peer_url(url: str) -> None:
+    parsed = urlsplit(url)
+    if parsed.username or parsed.password or parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ConfigError("heartbeat.peer_url must be an http(s) URL without credentials")
 
 
 def check_free(provider: str, model: dict) -> None:
@@ -49,7 +118,7 @@ def _num(d, key, minimum=0, strict=False):
 
 
 def validate(cfg: dict) -> dict:
-    cfg = copy.deepcopy(cfg)
+    cfg = apply_defaults(copy.deepcopy(cfg))
     try:
         s = cfg["server"]
         if s.get("host") != "127.0.0.1":
@@ -133,6 +202,53 @@ def validate(cfg: dict) -> dict:
         ad = a["adapter"]
         if ad.get("type") not in ("command", "http", "plugin"):
             raise ConfigError("autoscaler.adapter.type must be command, http or plugin")
+
+        h = cfg["heartbeat"]
+        if not isinstance(h.get("enabled"), bool):
+            raise ConfigError("heartbeat.enabled must be true or false")
+        for key in ("node_id", "peer_id"):
+            if not isinstance(h.get(key), str) or not NODE_ID.fullmatch(h[key]):
+                raise ConfigError(f"heartbeat.{key} must be a short identifier")
+        if h["node_id"] == h["peer_id"]:
+            raise ConfigError("heartbeat.node_id and peer_id must differ")
+        if h.get("transport") not in ("file", "http"):
+            raise ConfigError("heartbeat.transport must be file or http")
+        if not isinstance(h.get("shared_dir"), str) or not h["shared_dir"]:
+            raise ConfigError("heartbeat.shared_dir must be a directory path")
+        if not isinstance(h.get("bind"), str) or not h["bind"]:
+            raise ConfigError("heartbeat.bind must be an address")
+        _int(h, "port", 0, 65535)
+        if not isinstance(h.get("peer_url"), str):
+            raise ConfigError("heartbeat.peer_url must be a string")
+        _peer_url(h["peer_url"])
+        _int(h, "interval_seconds", 1)
+        _int(h, "max_skew_seconds", 1)
+        _int(h, "hook_timeout_seconds", 1)
+        for key in ("miss_threshold", "down_threshold"):
+            if isinstance(h.get(key), bool) or not isinstance(h.get(key), int) or h[key] < 3:
+                raise ConfigError(f"heartbeat.{key} must be an integer >= 3")
+        if h["down_threshold"] < h["miss_threshold"]:
+            raise ConfigError("heartbeat.down_threshold must be >= miss_threshold")
+        if h.get("takeover_priority") not in ("primary", "secondary"):
+            raise ConfigError("heartbeat.takeover_priority must be primary or secondary")
+        if not isinstance(h.get("secret_env"), str) or not ENV_NAME.fullmatch(h["secret_env"]):
+            raise ConfigError("heartbeat.secret_env must name one environment variable")
+        _command(h.get("on_peer_down"), "heartbeat.on_peer_down")
+        _command(h.get("takeover_command"), "heartbeat.takeover_command")
+
+        b = cfg["backup"]
+        if not isinstance(b.get("dir"), str) or not b["dir"]:
+            raise ConfigError("backup.dir must be a directory path")
+        _int(b, "keep", 1, 365)
+
+        health = cfg["health"]
+        _num(health, "router_timeout_seconds", 0, True)
+        _num(health, "autoscaler_stale_seconds", 0, True)
+        _num(health, "watchdog_interval_seconds", 0, True)
+
+        alert = cfg["alert"]
+        _command(alert.get("hook"), "alert.hook")
+        _num(alert, "timeout_seconds", 0, True)
     except ConfigError:
         raise
     except (KeyError, TypeError, AttributeError, ValueError) as e:

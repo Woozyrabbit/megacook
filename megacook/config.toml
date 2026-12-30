@@ -171,3 +171,41 @@ method = "POST"
 json_path = ""
 body_field = "workers"
 token_env = ""
+
+# Two-machine heartbeat. Leave enabled = false on a single machine.
+# Peer address comes from this file; use placeholders such as sentinel.local
+# and bigz.local. Put the shared secret only in ~/.config/megacook/env.
+# On missed heartbeats this node marks the peer down and raises one local alert.
+# Keep on_peer_down and takeover_command empty. A node never kills or restarts the peer.
+[heartbeat]
+enabled = false
+node_id = "sentinel"
+peer_id = "bigz"
+transport = "file"
+shared_dir = "~/.local/state/megacook/heartbeat"
+bind = "127.0.0.1"
+port = 8788
+peer_url = "http://bigz.local:8788"
+interval_seconds = 15
+miss_threshold = 3
+down_threshold = 6
+max_skew_seconds = 60
+secret_env = "MEGACOOK_HEARTBEAT_SECRET"
+on_peer_down = ""
+takeover_command = ""
+# Only primary may run takeover_command. Keep secondary unless this node is the sole primary.
+takeover_priority = "secondary"
+hook_timeout_seconds = 15
+
+[backup]
+dir = "~/.local/state/megacook/backups"
+keep = 14
+
+[health]
+router_timeout_seconds = 2
+autoscaler_stale_seconds = 180
+watchdog_interval_seconds = 10
+
+[alert]
+hook = ""
+timeout_seconds = 15

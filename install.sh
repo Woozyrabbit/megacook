@@ -38,6 +38,8 @@ GROQ_API_KEY=
 CLOUDFLARE_API_TOKEN=
 CLOUDFLARE_ACCOUNT_ID=
 GEMINI_API_KEY=
+# Shared by both machines when heartbeat is enabled. Never commit this value.
+MEGACOOK_HEARTBEAT_SECRET=
 ENV
 fi
 chmod 600 "$CONF/env"
@@ -69,13 +71,20 @@ else
   ln -s "$VENV/bin/megacook" "$BIN"
 fi
 
-cp "$SRC/systemd/megacook-router.service" "$SRC/systemd/megacook-autoscaler.service" "$UNITS/"
+cp "$SRC/systemd/megacook-router.service" "$SRC/systemd/megacook-autoscaler.service" \
+  "$SRC/systemd/megacook-heartbeat.service" "$SRC/systemd/megacook-backup.service" \
+  "$SRC/systemd/megacook-backup.timer" "$SRC/systemd/megacook-alert@.service" "$UNITS/"
 cp "$SRC/uninstall.sh" "$SHARE/uninstall.sh"
-chmod 644 "$UNITS/megacook-router.service" "$UNITS/megacook-autoscaler.service"
+chmod 644 "$UNITS/megacook-router.service" "$UNITS/megacook-autoscaler.service" \
+  "$UNITS/megacook-heartbeat.service" "$UNITS/megacook-backup.service" \
+  "$UNITS/megacook-backup.timer" "$UNITS/megacook-alert@.service"
 
 systemctl --user daemon-reload
-systemctl --user enable megacook-router.service megacook-autoscaler.service
+systemctl --user enable megacook-router.service megacook-autoscaler.service \
+  megacook-backup.timer
 systemctl --user restart megacook-router.service megacook-autoscaler.service
+systemctl --user start megacook-backup.timer
+# Heartbeat stays installed but disabled until [heartbeat] enabled = true.
 
 linger_ok=1
 if ! loginctl enable-linger "$USER_NAME"; then
