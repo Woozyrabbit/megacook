@@ -249,8 +249,8 @@ def test_config_rejects_unsafe_settings(cfg, change):
 
 
 def extra_cfg(cfg):
-    cfg["extra_providers"] = {"zai": "https://api.z.ai/api/paas/v4"}
-    cfg["providers"]["zai"] = {
+    cfg["extra_providers"] = {"zextra": "https://api.z.ai/api/paas/v4"}
+    cfg["providers"]["zextra"] = {
         "enabled": True,
         "base_url": "https://api.z.ai/api/paas/v4",
         "api_key_env": "ZAI_API_KEY",
@@ -261,7 +261,7 @@ def extra_cfg(cfg):
 
 def test_extra_provider_accepted_with_matching_base_url(cfg):
     out = validate(extra_cfg(cfg))
-    p = out["providers"]["zai"]
+    p = out["providers"]["zextra"]
     assert p["base_url"] == "https://api.z.ai/api/paas/v4"
     assert p["rpm"] == 5 and p["daily"] == 20
     assert p["models"][0]["max_output_tokens"] == 2048
@@ -269,11 +269,11 @@ def test_extra_provider_accepted_with_matching_base_url(cfg):
 
 def test_extra_provider_trailing_slash_normalised(cfg):
     extra_cfg(cfg)
-    cfg["providers"]["zai"]["base_url"] = "https://api.z.ai/api/paas/v4/"
-    assert validate(cfg)["providers"]["zai"]["base_url"] == "https://api.z.ai/api/paas/v4"
-    cfg["extra_providers"]["zai"] = "https://api.z.ai/api/paas/v4/"
-    cfg["providers"]["zai"]["base_url"] = "https://api.z.ai/api/paas/v4"
-    assert validate(cfg)["providers"]["zai"]["base_url"] == "https://api.z.ai/api/paas/v4"
+    cfg["providers"]["zextra"]["base_url"] = "https://api.z.ai/api/paas/v4/"
+    assert validate(cfg)["providers"]["zextra"]["base_url"] == "https://api.z.ai/api/paas/v4"
+    cfg["extra_providers"]["zextra"] = "https://api.z.ai/api/paas/v4/"
+    cfg["providers"]["zextra"]["base_url"] = "https://api.z.ai/api/paas/v4"
+    assert validate(cfg)["providers"]["zextra"]["base_url"] == "https://api.z.ai/api/paas/v4"
 
 
 @pytest.mark.parametrize("change", ["wrong_base", "http_base", "unknown", "shadow", "not_table",
@@ -287,33 +287,33 @@ def test_extra_provider_rejects_unsafe_settings(cfg, change):
     elif change == "bad_name":
         cfg["extra_providers"] = {"Z.ai": "https://api.z.ai/api/paas/v4"}
     elif change == "bad_url":
-        cfg["extra_providers"] = {"zai": "https://api.z.ai/api/paas/v4?key=x"}
+        cfg["extra_providers"] = {"zextra": "https://api.z.ai/api/paas/v4?key=x"}
     elif change == "empty_url":
-        cfg["extra_providers"] = {"zai": "https://"}
+        cfg["extra_providers"] = {"zextra": "https://"}
     elif change == "userinfo":
-        cfg["extra_providers"] = {"zai": "https://user:pass@api.z.ai/api/paas/v4"}
+        cfg["extra_providers"] = {"zextra": "https://user:pass@api.z.ai/api/paas/v4"}
     elif change == "fragment":
-        cfg["extra_providers"] = {"zai": "https://api.z.ai/api/paas/v4#frag"}
+        cfg["extra_providers"] = {"zextra": "https://api.z.ai/api/paas/v4#frag"}
     elif change == "whitespace":
-        cfg["extra_providers"] = {"zai": "https://api.z.ai/api/paas v4"}
+        cfg["extra_providers"] = {"zextra": "https://api.z.ai/api/paas v4"}
     elif change == "backslash":
-        cfg["extra_providers"] = {"zai": "https://api.z.ai/api\\paas/v4"}
+        cfg["extra_providers"] = {"zextra": "https://api.z.ai/api\\paas/v4"}
     elif change == "non_string":
-        cfg["extra_providers"] = {"zai": 5}
+        cfg["extra_providers"] = {"zextra": 5}
     else:
         extra_cfg(cfg)
         if change == "wrong_base":
-            cfg["providers"]["zai"]["base_url"] = "https://api.z.ai/api/paas/v3"
+            cfg["providers"]["zextra"]["base_url"] = "https://api.z.ai/api/paas/v3"
         elif change == "http_base":
-            cfg["extra_providers"]["zai"] = "http://api.z.ai/api/paas/v4"
-            cfg["providers"]["zai"]["base_url"] = "http://api.z.ai/api/paas/v4"
+            cfg["extra_providers"]["zextra"] = "http://api.z.ai/api/paas/v4"
+            cfg["providers"]["zextra"]["base_url"] = "http://api.z.ai/api/paas/v4"
         elif change == "unknown":
-            cfg["providers"]["cohere"] = copy.deepcopy(cfg["providers"]["zai"])
+            cfg["providers"]["cohere"] = copy.deepcopy(cfg["providers"]["zextra"])
             cfg["providers"]["cohere"]["base_url"] = "https://api.cohere.ai/compatibility/v1"
         elif change == "non_string_base":
-            cfg["providers"]["zai"]["base_url"] = ["https://api.z.ai/api/paas/v4"]
+            cfg["providers"]["zextra"]["base_url"] = ["https://api.z.ai/api/paas/v4"]
         elif change == "unmarked":
-            cfg["providers"]["zai"]["models"][0]["free"] = False
+            cfg["providers"]["zextra"]["models"][0]["free"] = False
     with pytest.raises(ConfigError):
         validate(cfg)
 
@@ -339,7 +339,7 @@ def test_extra_provider_refuses_paid_provider_name(cfg, monkeypatch):
 
 def test_extra_provider_routes_through_router(cfg, store, upstream, env):
     extra_cfg(cfg)
-    only(cfg, "zai")
+    only(cfg, "zextra")
     store = rebuild(cfg, store)
     env = {**env, "ZAI_API_KEY": "test-zai"}
     urls = []
@@ -349,10 +349,10 @@ def test_extra_provider_routes_through_router(cfg, store, upstream, env):
         return upstream.transport(provider, url, payload, headers, timeout)
 
     router = Router(validate(cfg), store, transport=transport, env=env, rand=lambda: 0.5)
-    selected, _ = router.complete(request("zai/glm-4.7-flash"))
-    assert selected == "zai/glm-4.7-flash"
+    selected, _ = router.complete(request("zextra/glm-4.7-flash"))
+    assert selected == "zextra/glm-4.7-flash"
     assert urls == ["https://api.z.ai/api/paas/v4/chat/completions"]
-    assert upstream.calls[-1]["provider"] == "zai"
+    assert upstream.calls[-1]["provider"] == "zextra"
     assert upstream.calls[-1]["authorization"] == "Bearer test-zai"
 
 
