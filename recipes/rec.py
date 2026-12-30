@@ -58,10 +58,11 @@ def record(name, ok, secs, err=None, version=None, desc=None):
     if ok:
         ent['ok'] = ent.get('ok', 0) + 1
         ent['last_success'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        ent.pop('last_error', None)
+        ent['time_saved_s'] = round(ent.get('time_saved_s', 0) + (ent.get('manual_seconds', 60) - secs), 1)
     ent['last_run'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     ent['last_seconds'] = round(secs, 3)
     ent['success_rate'] = round(ent['ok'] / ent['runs'], 3)
-    ent['time_saved_s'] = round(ent.get('time_saved_s', 0) + (ent.get('manual_seconds', 60) - secs), 1)
     if version is not None:
         ent['version'] = version
     if desc:
@@ -104,6 +105,9 @@ def run(name, **inputs):
 
 
 if __name__ == '__main__':
+    # Recipes do `from rec import chk`: make that resolve to this same module
+    # object so a CheckFailed raised in a recipe is the class caught in run().
+    sys.modules.setdefault('rec', sys.modules[__name__])
     if len(sys.argv) < 2 or sys.argv[1] in ('-h', '--help', 'help'):
         print('usage: rec.py run <name> [k=v ...] | list | show <name>')
         sys.exit(0)
@@ -114,9 +118,15 @@ if __name__ == '__main__':
                   f"rate={v.get('success_rate',0)} last={v.get('last_run','-')} {v.get('what','')[:60]}")
         sys.exit(0)
     if cmd == 'show':
+        if len(sys.argv) < 3:
+            print('usage: rec.py show <name>')
+            sys.exit(1)
         print(json.dumps(load_index().get(sys.argv[2], {}), indent=1))
         sys.exit(0)
     if cmd == 'run':
+        if len(sys.argv) < 3:
+            print('usage: rec.py run <name> [k=v ...]')
+            sys.exit(1)
         name = sys.argv[2]
         kw = {}
         for a in sys.argv[3:]:
