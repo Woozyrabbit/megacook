@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import sqlite3
 import threading
 import time
 import tomllib
@@ -121,6 +122,151 @@ def test_run_worker_timeout_kills_process_group(tmp_path):
                         opencode_bin=b, timeout=0.4)
     assert result.timed_out and not result.success and result.rc == -9
     assert time.monotonic() - started < 10
+
+
+def test_run_worker_aborts_hung_free_limit_error_event(tmp_path):
+    # observed live: opencode logs "Free usage limit reached" and then hangs
+    # forever; the worker must return rate_limited without waiting for exit
+    body = (
+        "printf '%s\\n' "
+        "'{\"type\":\"error\",\"error\":{\"name\":\"APIError\",\"data\":"
+        "{\"message\":\"AI_APICallError: Free usage limit reached. "
+        "Free models work in OpenCode\"}}}'\n"
+        "exec sleep 60\n"
+    )
+    b = fake_bin(tmp_path, body)
+    started = time.monotonic()
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=60)
+    elapsed = time.monotonic() - started
+    assert elapsed < 5, f"waited {elapsed:.1f}s for a hung worker"
+    assert result.rate_limited and not result.success and not result.timed_out
+    assert result.rc == -9
+    assert "usage limit" in (result.error or "").lower()
+
+
+def test_run_worker_aborts_hung_free_limit_stderr_log(tmp_path):
+    # opencode also writes its ERROR log line to stderr (no JSON wrapper)
+    body = (
+        "echo 'message=\"stream error\" error.error=\"AI_APICallError: "
+        "Free usage limit reached; retry-after: 45\"' >&2\n"
+        "exec sleep 60\n"
+    )
+    b = fake_bin(tmp_path, body)
+    started = time.monotonic()
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=60)
+    elapsed = time.monotonic() - started
+    assert elapsed < 5, f"waited {elapsed:.1f}s for a hung worker"
+    assert result.rate_limited and result.retry_after == 45.0
+    assert not result.success and not result.timed_out
+
+
+def test_run_worker_completed_while_logging_429_stays_success(tmp_path, cfg, store):
+    # opencode can log "429 rate limit; retrying" to stderr and still finish:
+    # emitting valid text + step_finish and exiting 0.  That completed job must
+    # keep rc=0/success and must not cool the provider.
+    body = EVENTS_OUT + "echo 'ERROR 429 rate limit; retrying' >&2\n"
+    b = fake_bin(tmp_path, body)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=10)
+    assert result.success and result.rc == 0, result
+    assert result.text == "ZEN_OK"
+    assert not result.rate_limited
+
+    cfg["opencode_workers"]["bin"] = b
+    cfg["opencode_workers"]["job_timeout_seconds"] = 10
+    now = [1000.0]
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    def runner(model, prompt, workdir, **kw):
+        return run_worker(model, prompt, workdir, opencode_bin=b, sandbox=False,
+                          timeout=cfg["opencode_workers"]["job_timeout_seconds"])
+
+    pool = WorkerPool(cfg, store, runner=runner, discover=lambda _: list(DISCOVERED),
+                      sleep=sleep, clock=lambda: now[0])
+    pool.enqueue({"id": "done-with-429-log", "prompt": "p"})
+    summary = pool.run_once(desired=1)
+    assert summary["ran"] == 1 and summary["succeeded"] == 1
+    record = json.loads((pool.state_dir / "opencode_jobs.jsonl").read_text().splitlines()[-1])
+    assert record["success"] is True
+    attempt = record["attempts"][0]
+    assert attempt["rc"] == 0 and attempt["success"] is True
+    assert attempt["rate_limited"] is False
+    assert sleeps == []
+    assert pool._backoff_remaining() == 0
+    assert store.rate_limit_summary()["total"] == 0
+    with sqlite3.connect(store.path) as db:
+        cooled = db.execute("SELECT COUNT(*) FROM cooldowns WHERE provider='opencode'").fetchone()[0]
+    assert cooled == 0
+
+
+def test_run_worker_delayed_completion_after_429_retrying_stays_success(tmp_path):
+    # worker logs a transient "429 ... retrying" line, then sleeps longer than
+    # any abort grace while opencode backs off, and finally completes cleanly.
+    # The pool must keep it alive and record success (not rc=-9 rate_limited).
+    body = (
+        "echo 'ERROR 429 rate limit; retrying' >&2\n"
+        "sleep 1\n"
+        + EVENTS_OUT
+    )
+    b = fake_bin(tmp_path, body)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=10)
+    assert result.success and result.rc == 0, result
+    assert result.text == "ZEN_OK"
+    assert not result.rate_limited
+
+
+def test_run_worker_delayed_completion_after_nonterminal_429_event_stays_success(tmp_path):
+    # an error event carrying a bare 429 (no terminal quota wording) is a
+    # retryable API error, not a refusal: opencode may keep backing off and
+    # finish; only terminal quota text may abort the child.
+    body = (
+        "printf '%s\\n' "
+        "'{\"type\":\"error\",\"error\":{\"name\":\"APIError\",\"data\":"
+        "{\"message\":\"AI_APICallError: 429 Too Many Requests\"}}}' >&2\n"
+        "sleep 0.6\n"
+        + EVENTS_OUT
+    )
+    b = fake_bin(tmp_path, body)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=10)
+    assert result.success and result.rc == 0, result
+    assert result.text == "ZEN_OK"
+    assert not result.rate_limited
+
+
+def test_run_worker_failure_after_429_retrying_is_still_rate_limited(tmp_path):
+    body = (
+        "echo 'ERROR 429 rate limit; retrying' >&2\n"
+        "sleep 0.4\n"
+        "exit 1\n"
+    )
+    b = fake_bin(tmp_path, body)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=10)
+    assert not result.success and result.rc == 1
+    assert result.rate_limited
+
+
+def test_run_worker_answer_text_mentioning_usage_limit_is_not_rate_limited(tmp_path):
+    body = (
+        "printf '%s\\n' "
+        "'{\"type\":\"text\",\"part\":{\"type\":\"text\","
+        "\"text\":\"The usage limit and rate limit are 5 per day\"}}' "
+        "'{\"type\":\"step_finish\",\"part\":{\"tokens\":{\"total\":5,"
+        "\"input\":3,\"output\":2},\"cost\":0}}'\n"
+    )
+    b = fake_bin(tmp_path, body)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=10)
+    assert result.success and not result.rate_limited
+    assert "usage limit" in result.text
 
 
 def test_run_worker_refuses_non_free_model():
@@ -253,6 +399,63 @@ def test_pool_backs_off_shared_bucket_on_429_and_leaves_queue(cfg, store):
     rest = pool.run_once(desired=1)  # b-3, then the retried b-0
     assert rest["succeeded"] == 2 and pool.queue_depth() == 0
     assert not pool.dead_letter_file.exists()  # nothing parked: the retry succeeded
+
+
+def test_pool_aborts_hung_rate_limited_worker_and_leaves_queue(tmp_path, cfg, store):
+    # end-to-end: fake opencode prints the free-limit error event and never
+    # exits; run_worker must abort it fast, so the pool applies backoff and
+    # leaves the later queue items instead of blocking for job_timeout_seconds
+    body = (
+        "printf '%s\\n' "
+        "'{\"type\":\"error\",\"error\":{\"name\":\"APIError\",\"data\":"
+        "{\"message\":\"AI_APICallError: Free usage limit reached. "
+        "Free models work in OpenCode\"}}}'\n"
+        "exec sleep 60\n"
+    )
+    b = fake_bin(tmp_path, body)
+    cfg["opencode_workers"]["bin"] = b
+    cfg["opencode_workers"]["job_timeout_seconds"] = 60
+    cfg["opencode_workers"]["max_attempts"] = 2
+    cfg["opencode_workers"]["backoff_base_seconds"] = 45
+    cfg["opencode_workers"]["backoff_max_seconds"] = 90
+    now = [1000.0]
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(round(seconds, 1))
+        now[0] += seconds
+
+    def runner(model, prompt, workdir, **kw):
+        return run_worker(model, prompt, workdir, opencode_bin=b, sandbox=False,
+                          timeout=cfg["opencode_workers"]["job_timeout_seconds"])
+
+    pool = WorkerPool(cfg, store, runner=runner, discover=lambda _: list(DISCOVERED),
+                      sleep=sleep, clock=lambda: now[0])
+    for i in range(4):
+        pool.enqueue({"id": f"rl-{i}", "prompt": "p"})
+    started = time.monotonic()
+    summary = pool.run_once(desired=1)
+    elapsed = time.monotonic() - started
+    assert elapsed < 10, f"pool waited {elapsed:.1f}s for a hung worker"
+    assert summary["ran"] == 1 and summary["succeeded"] == 0
+    # the 429 failure is re-queued (behind the still-pending jobs) by the
+    # dead-letter retry layer; the rest of the queue is left untouched for
+    # after the shared-bucket backoff
+    assert summary["requeued"] == 1
+    assert pool.queue_depth() == 4
+    queued = [json.loads(line) for line in pool.queue_file.read_text().splitlines() if line.strip()]
+    assert [j["id"] for j in queued] == ["rl-1", "rl-2", "rl-3", "rl-0"]
+    assert queued[-1]["_retries"] == 1 and queued[-1]["_not_before"] > now[0]
+    record = json.loads((pool.state_dir / "opencode_jobs.jsonl").read_text().splitlines()[-1])
+    assert len(record["attempts"]) == 2
+    assert all(a["rate_limited"] and not a["success"] for a in record["attempts"])
+    assert record["attempts"][0]["seconds"] < 10
+    assert "usage limit" in (record["error"] or "").lower()
+    assert any(s >= 44.0 for s in sleeps), sleeps  # retry waited out the first backoff
+    assert pool._backoff_remaining() > 0
+    state = json.loads((pool.state_dir / STATE_FILE).read_text())
+    assert state["backoff_until"] > now[0]
+    assert store.rate_limit_summary()["total"] >= 1
 
 
 def test_pool_honours_desired_file_from_adapter(cfg, store):

@@ -184,7 +184,14 @@ Only `opencode/<id>` ids are accepted (`[opencode_workers] models = []` selects 
 live `opencode models` free list, the named families first); metered `opencode-go/*`
 ids are refused. The free tier is one per-IP limit shared by every worker on the rig,
 so the first 429 cools the whole pool (exponential backoff, honouring `Retry-After`)
-and leaves the rest of the queue for after the cooldown. Each attempt is a usage row
+and leaves the rest of the queue for after the cooldown. Worker stdout/stderr are
+streamed while the process runs: a terminal quota refusal (a rate-limit error
+event, or the CLI's `Free usage limit reached` log line on stderr) kills the hung
+`opencode run` child quickly and returns `rate_limited`, instead of occupying a
+pool slot until `job_timeout_seconds`. A worker that logs a transient
+`429 rate limit; retrying` line (or any non-terminal rate-limit backoff) on the
+way but still exits 0 with a valid answer stays a success and does not cool the
+provider. Each attempt is a usage row
 under `opencode/<id>` with `role = opencode-worker`, so `megacook usage` and `/stats`
 count those tokens next to router calls.
 
