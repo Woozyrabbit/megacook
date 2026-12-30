@@ -17,3 +17,5 @@
 {"ts": "2026-12-30T02:00:37Z", "name": "win_grid", "ok": false, "seconds": 1.01, "version": 3, "error": "rec.CheckFailed: geometry mismatch for AI News & Artificial Intelligence | TechCrunch \u2014 Mozilla Firefox: 1920x2016 @ 20,144 want 1920x2126"}
 {"ts": "2026-12-30T02:01:26Z", "name": "typed_roundtrip", "ok": true, "seconds": 2.215, "version": 1, "error": ""}
 {"ts": "2026-12-30T02:01:29Z", "name": "typed_roundtrip", "ok": true, "seconds": 2.205, "version": 1, "error": ""}
+{"ts": "2026-12-30T02:12:51Z", "name": "win_grid", "ok": true, "seconds": 4.222, "version": 4, "error": ""}
+{"ts": "2026-12-30T02:12:55Z", "name": "win_grid", "ok": true, "seconds": 4.202, "version": 4, "error": ""}

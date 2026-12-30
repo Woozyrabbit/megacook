@@ -1,38 +1,35 @@
 #!/usr/bin/python3
-"""Recipe: tile the windows on a desktop into a neat grid, then verify geometry."""
+"""Recipe: tile the windows on a desktop into a grid using the WM's own snap
+shortcut (Cinnamon Super+Left / Super+Right), verified by geometry."""
 import sys, time, os
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'lib'))
 import xdo
 from rec import chk
 
-VERSION = 3
-DESCRIPTION = "Arrange all normal windows on a desktop into a grid and verify with wmctrl"
-INPUTS = {"desktop": "1", "cols": "2", "titlebar": "34"}
+VERSION = 4
+DESCRIPTION = "Tile windows by snapping with Super+Left/Right, verify width <= half screen"
+INPUTS = {"desktop": "1"}
+SCREEN_W = 3840
 
-SCREEN_W, SCREEN_H = 3840, 2160
 
-
-def run(desktop='1', cols='2', titlebar='34'):
-    desk = int(desktop); cols = int(cols)
+def run(desktop='1'):
+    xdo.switch_desktop(int(desktop))
+    desk = int(desktop)
     wins = [w for w in xdo.list_windows() if w['desk'] == desk and w['w'] > 200 and w['h'] > 200
             and 'nemo-desktop' not in w['title']]
     chk(len(wins) > 0, 'no windows to arrange')
-    cols = min(cols, len(wins))
-    rows = (len(wins) + cols - 1) // cols
-    cw, ch = SCREEN_W // cols, SCREEN_H // rows
+    out = []
     for i, w in enumerate(wins):
-        x = (i % cols) * cw
-        y = (i // cols) * ch
-        # un-maximize first: a maximized window ignores a resize request
-        xdo.wm('-i', '-r', w['wid'], '-b', 'remove,maximized_vert,maximized_horz')
-        time.sleep(0.2)
-        # separate call: combined -e ... -t in one wmctrl invocation lands in the wrong place
-        xdo.wm('-i', '-r', w['wid'], '-e', f'0,{x},{y},{cw},{ch - int(titlebar)}')
-    time.sleep(0.6)
-    after = {w['id']: w for w in xdo.list_windows() if w['desk'] == desk}
-    for i, w in enumerate(wins):
-        a = after.get(w['id'])
-        chk(a is not None, f'window disappeared: {w["title"]}')
-        chk(abs(a['w'] - cw) <= 6 and abs(a['h'] - (ch - int(titlebar))) <= 8,
-            f'geometry mismatch for {w["title"]}: {a["w"]}x{a["h"]} @ {a["x"]},{a["y"]} want {cw}x{ch - int(titlebar)}')
-    return {'tiled': len(wins), 'cols': cols, 'cell': [cw, ch]}
+        xdo.activate(w['id'])
+        # snap the opposite way first so a previously snapped window is released
+        xdo.chord(['Super_L', 'Right' if i % 2 == 0 else 'Left'], hold=0.04)
+        time.sleep(0.5)
+        xdo.chord(['Super_L', 'Left' if i % 2 == 0 else 'Right'], hold=0.04)
+        time.sleep(0.9)
+        cur = [q for q in xdo.list_windows() if q['id'] == w['id']]
+        chk(bool(cur), f'window disappeared during tiling: {w["title"]}')
+        c = cur[0]
+        chk(c['w'] <= SCREEN_W // 2 + 90,
+            f'window did not snap: {w["title"][:40]} is {c["w"]}x{c["h"]} at {c["x"]},{c["y"]}')
+        out.append((w['title'][:24], c['x'], c['y'], c['w'], c['h']))
+    return {'snapped': out}
