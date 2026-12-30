@@ -106,6 +106,9 @@ def main(argv=None):
     use = sub.add_parser("usage", help="show token usage per model")
     use.add_argument("--json", action="store_true")
     sub.add_parser("check-config", help="validate configuration without calling providers")
+    doc = sub.add_parser("doctor",
+                         help="diagnose env, keys (present/absent), providers and GPU")
+    doc.add_argument("--json", action="store_true", help="print the report as redacted JSON")
     sub.add_parser("health", help="check local router, autoscaler and quota health")
     hb = sub.add_parser("heartbeat", help="publish and check the peer heartbeat")
     hb.add_argument("--once", action="store_true", help="run one cycle")
@@ -211,6 +214,10 @@ def main(argv=None):
             # `vibe check` is pure file inspection; `vibe plan` loads config itself.
             from .vibe.cli import vibe_command
             return vibe_command(args)
+        if args.command == "doctor":
+            # Read-only diagnosis: reports a broken config instead of failing on it.
+            from .doctor import run_cli
+            return run_cli(args.config, as_json=args.json)
         cfg = load(args.config)
         if args.command == "check-config":
             if cfg.get("heartbeat", {}).get("takeover_command"):

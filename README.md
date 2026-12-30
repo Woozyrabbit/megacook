@@ -135,6 +135,34 @@ database in `~/.local/state/megacook`.
 See [PROVIDERS.md](PROVIDERS.md) for the configured providers, endpoints and limits.
 Cohere, Z.ai and OpenCode Go ship disabled. SambaNova is excluded because it requires payment.
 
+## Diagnose with `megacook doctor`
+
+One read-only command checks the environment, credentials, providers and GPU. It never
+calls a provider, never writes state, and never prints a credential value — keys are
+reported `present`/`absent` with their source (`environment` or `env-file`), and the
+rendered text/JSON gets a final redaction sweep of every known credential value.
+
+    megacook --config /etc/megacook/config.toml doctor
+    megacook --config /etc/megacook/config.toml doctor --json
+
+    megacook doctor
+    [ok  ] env.python             3.12.3 (needs >= 3.11)
+    [ok  ] env.platform           Linux 6.8.0 (x86_64)
+    [ok  ] env.config             /etc/megacook/config.toml valid (8 provider(s))
+    [info] env.dev_config         not set (production config permission checks apply)
+    [ok  ] env.key_file           ~/.config/megacook/env mode 0600, 4 variable(s)
+    [ok  ] providers.configured   8 configured, 4 enabled, 3 routable
+    [ok  ] providers.routable     3 provider(s) routable
+    [ok  ] providers.paid_deny    paid deny active: nous refused
+    [info] gpu.nvidia             no NVIDIA GPU detected (optional; the router is cloud-only)
+
+Exit code is 0 when no check failed (warnings allowed) and 1 when any check failed. It
+reports a broken config instead of raising on it, so a live-config failure is diagnosed
+rather than hidden: an invalid file falls back to the parsed raw stanzas (or the built-in
+defaults) to still show keys and providers. The GPU check is optional — the router is
+cloud-only; `nvidia-smi` is queried when present and otherwise the driver is probed at
+`/proc/driver/nvidia/version`.
+
 ## OpenCode CLI workers (Zen free models)
 
 The Zen free models are free only through the OpenCode CLI; the raw Zen API answers
