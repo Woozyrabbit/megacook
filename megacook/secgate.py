@@ -69,7 +69,8 @@ def attempts(env: dict | None = None) -> list:
     if get_env("GROQ_API_KEY", env):
         out += [("groq", "openai/gpt-oss-120b"), ("groq", "openai/gpt-oss-20b")]
     if get_env("NVIDIA_API_KEY", env):
-        out += [("nvidia", "openai/gpt-oss-120b"), ("nvidia", "openai/gpt-oss-20b")]
+        out += [("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b"),
+                ("nvidia", "qwen/qwen4-35b-a3b")]
     if get_env("CLOUDFLARE_API_TOKEN", env) and get_env("CLOUDFLARE_ACCOUNT_ID", env):
         out += [("cloudflare", "@cf/openai/gpt-oss-120b"),
                 ("cloudflare", "@cf/openai/gpt-oss-20b")]

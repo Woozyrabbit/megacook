@@ -20,6 +20,7 @@ DEFAULT_TEMPLATE = Path(__file__).with_name("config.toml")
 OFFICIAL = {
     "openrouter": "https://openrouter.ai/api/v1",
     "groq": "https://api.groq.com/openai/v1",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
     "cloudflare": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
     "cohere": "https://api.cohere.ai/compatibility/v1",
@@ -29,6 +30,14 @@ OFFICIAL = {
 
 # Exact free model ids. A paid or unlisted id is refused even if marked free = true.
 FREE_IDS = {
+    # NVIDIA build.nvidia.com free tier (rate-limited, no per-token billing).
+    # Only ids probed live 2026-12-30 are allowlisted: the earlier
+    # openai/gpt-oss-120b / -20b ids are end-of-life there (HTTP 410).
+    "nvidia": frozenset({
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "qwen/qwen4-35b-a3b",
+    }),
     "cohere": frozenset({"command-a-03-2025", "command-r7b-12-2024", "north-mini-code-1.0"}),
     "zai": frozenset({"glm-4.7-flash", "glm-4.6v-flash"}),
     # OpenCode Go Plus is a flat subscription (no per-token billing on this endpoint).

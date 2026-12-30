@@ -93,6 +93,48 @@ rpm = 10
 daily = 100
 max_request_bytes = 24000
 
+# NVIDIA build.nvidia.com free tier: rate-limited only (no per-token billing),
+# documented at up to 40 RPM and 10,000 requests/day (limits vary per model).
+# Base https://integrate.api.nvidia.com/v1 is OpenAI-compatible. Only the three
+# ids probed live on 2026-12-30 are allowlisted in FREE_IDS (config.py); the old
+# openai/gpt-oss-120b / -20b ids return HTTP 410 (end of life) and are refused.
+# All three are reasoning models: a tiny max_tokens returns null content, so
+# min_output_tokens = 512. Account bucket: one 40 RPM / 10,000 RPD shared limit.
+# Ships disabled: set enabled = true (and put NVIDIA_API_KEY in
+# ~/.config/megacook/env) to use it.
+[providers.nvidia]
+enabled = false
+base_url = "https://integrate.api.nvidia.com/v1"
+api_key_env = "NVIDIA_API_KEY"
+rpm = 40
+daily = 10000
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+[[providers.nvidia.models]]
+id = "nvidia/nemotron-3-ultra-550b-a55b"
+free = true
+rpm = 40
+daily = 10000
+min_output_tokens = 512
+max_output_tokens = 2048
+
+[[providers.nvidia.models]]
+id = "nvidia/nemotron-3.5-lightning-30b-a3b"
+free = true
+rpm = 40
+daily = 10000
+min_output_tokens = 512
+max_output_tokens = 2048
+
+[[providers.nvidia.models]]
+id = "qwen/qwen4-35b-a3b"
+free = true
+rpm = 40
+daily = 10000
+min_output_tokens = 512
+max_output_tokens = 2048
+
 # Cloudflare free tier: 10,000 Neurons/day. Local approximation: shared request
 # budget PLUS a conservative estimated Neuron budget. Keep the account on Workers Free.
 [providers.cloudflare]

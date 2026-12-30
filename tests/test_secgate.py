@@ -15,7 +15,8 @@ def test_route_order_prefers_groq_then_nvidia_then_cloudflare():
     routes = secgate.attempts(env)
     assert routes[0] == ("groq", "openai/gpt-oss-120b")
     assert routes[1] == ("groq", "openai/gpt-oss-20b")
-    assert ("nvidia", "openai/gpt-oss-120b") in routes
+    assert ("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b") in routes
+    assert ("nvidia", "qwen/qwen4-35b-a3b") in routes
     assert routes[-2:] == [("cloudflare", "@cf/openai/gpt-oss-120b"),
                            ("cloudflare", "@cf/openai/gpt-oss-20b")]
 
