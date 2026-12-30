@@ -99,8 +99,10 @@ so the first 429 cools the whole pool (exponential backoff, honouring `Retry-Aft
 and leaves the rest of the queue for after the cooldown. Worker stdout/stderr are
 streamed while the process runs: a rate-limit error event (or the CLI's
 `Free usage limit reached` log line on stderr) kills the hung `opencode run` child
-immediately and returns `rate_limited`, instead of occupying a pool slot until
-`job_timeout_seconds`. Each attempt is a usage row
+quickly and returns `rate_limited`, instead of occupying a pool slot until
+`job_timeout_seconds`. A worker that logs a transient `429 rate limit; retrying`
+line on the way but still exits 0 with a valid answer stays a success and does
+not cool the provider. Each attempt is a usage row
 under `opencode/<id>` with `role = opencode-worker`, so `megacook usage` and `/stats`
 count those tokens next to router calls.
 
