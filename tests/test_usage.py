@@ -136,6 +136,40 @@ def test_non_streaming_bad_usage_never_fails_the_completion(cfg, router, upstrea
     assert not router.stats().get("cooldowns")                   # provider not cooled
 
 
+def test_cache_hit_does_not_add_a_usage_row(cfg, router, upstream):
+    cfg["cache"]["enabled"] = True
+    upstream.responses["openrouter"] = [{"body": completion(
+        {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15})}]
+    headers = {"X-Megacook-Agent": "usage-agent"}
+    router.complete(request("openrouter/" + OR), headers=headers)
+    router.complete(request("openrouter/" + OR), headers=headers)
+    assert router.last_flags["cache"] == "hit"
+    summary = router.stats()["usage"]
+    assert summary["requests"] == 1
+    assert summary["total_tokens"] == 15
+    assert len(upstream.calls) == 1
+
+
+def test_private_request_usage_does_not_store_or_log_prompt(cfg, router, upstream, caplog):
+    import logging
+    canary = "PRIVATE_USAGE_CANARY_991"
+    cfg["security"]["private_providers"] = ["openrouter"]
+    upstream.responses["openrouter"] = [{"body": completion(
+        {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12})}]
+    with caplog.at_level(logging.DEBUG):
+        router.complete(
+            {"model": "openrouter/" + OR, "messages": [{"role": "user", "content": canary}]},
+            headers={"X-Megacook-Trust": "private", "X-Megacook-Agent": "usage-agent"},
+        )
+    assert canary not in caplog.text
+    with router.store.tx() as db:
+        rows = db.execute("SELECT * FROM usage").fetchall()
+        events = db.execute("SELECT error FROM events").fetchall()
+    blob = " ".join(str(dict(row)) for row in rows) + " ".join(str(row["error"]) for row in events)
+    assert canary not in blob
+    assert router.stats()["usage"]["requests"] == 1
+
+
 def test_streaming_bad_usage_never_aborts_the_stream(cfg, router, upstream):
     bad = {"prompt_tokens": float("inf"), "completion_tokens": float("nan"),
            "total_tokens": 1e30}
