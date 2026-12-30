@@ -15,7 +15,7 @@ from megacook.config import (
     FREE_IDS, OFFICIAL, TRAINING_MODELS, ConfigError, validate,
 )
 from megacook.privacy import TRAINING_BLOCK_PATTERNS, training_data_ok
-from megacook.router import RequestError, Router, opencode_session_id
+from megacook.router import MODEL_UNAVAILABLE_TTL_SECONDS, RequestError, Router, opencode_session_id
 from megacook.store import Store
 
 GO = "opencode-go"
@@ -222,6 +222,48 @@ def test_training_filter_scans_tool_schemas(cfg):
     assert training_data_ok(body, LABEL, cfg, "public") is False
 
 
+def test_training_filter_scans_dict_content_and_dict_arguments(cfg):
+    """Non-string shapes are serialised, not skipped (review probe 1)."""
+    dict_content = req("auto", messages=[{"role": "user", "content": {"text": "key " + SK}}])
+    assert training_data_ok(dict_content, LABEL, cfg, "public") is False
+    dict_args = req("auto", messages=[{
+        "role": "assistant",
+        "tool_calls": [{"id": "c1", "type": "function", "function": {
+            "name": "note", "arguments": {"text": SK}}}],
+    }])
+    assert training_data_ok(dict_args, LABEL, cfg, "public") is False
+
+
+def test_training_filter_scans_other_outbound_fields(cfg):
+    """response_format / stop / message name are outbound too (review probe 2)."""
+    fmt = req("auto", response_format={"type": "json_schema", "json_schema": {
+        "name": "out", "schema": {"type": "object", "description": "api_key=" + "A1b2C3d4E5f6"}}})
+    assert training_data_ok(fmt, LABEL, cfg, "public") is False
+    stop = req("auto", stop=["password=hunter2secret"])
+    assert training_data_ok(stop, LABEL, cfg, "public") is False
+    named = req("auto", messages=[{"role": "user", "name": "Bearer " + BEARER, "content": CLEAN}])
+    assert training_data_ok(named, LABEL, cfg, "public") is False
+
+
+def test_training_filter_fails_closed_on_unscannable_messages(cfg):
+    body = req("auto", messages=[{"role": "user", "content": None}])
+    assert training_data_ok(body, LABEL, cfg, "public") is False
+    body = req("auto", messages=[{"role": "user", "content": ""}])
+    assert training_data_ok(body, LABEL, cfg, "public") is False
+
+
+def test_training_filter_allows_prose_that_mentions_way(cfg):
+    """Ordinary prose with a number and 'way' must not read as an address."""
+    for text in ("the round trip is 5 ms each way",
+                 "it is 2 miles each way",
+                 "2 minutes each way on foot",
+                 "3 minutes down the road and back",
+                 "we retry 2 times per drive"):
+        assert training_data_ok(req("auto", content=text), LABEL, cfg, "public") is True
+    for text in ("I live at 14 Oak Street", "221B Baker Road", "Flat 2, 9 Elm Court"):
+        assert training_data_ok(req("auto", content=text), LABEL, cfg, "public") is False
+
+
 def test_training_filter_patterns_are_anchored_on_real_shapes():
     assert len(TRAINING_BLOCK_PATTERNS) >= 10
 
@@ -288,6 +330,28 @@ def test_go_training_model_refuses_credentials_and_unlabelled(go, upstream):
     assert upstream.calls == []
 
 
+def test_router_refuses_dict_shapes_before_upstream(go, upstream):
+    """Review probes: dict content, dict tool arguments and a response_format schema
+    description must all be refused without any upstream call."""
+    c, st, r = go
+    probes = [
+        req(f"{GO}/beam-contributor", messages=[{"role": "user", "content": {"text": "key " + SK}}]),
+        req(f"{GO}/beam-contributor", messages=[{
+            "role": "assistant",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {
+                "name": "note", "arguments": {"text": SK}}}]}]),
+        req(f"{GO}/beam-contributor", response_format={"type": "json_schema", "json_schema": {
+            "name": "out", "schema": {"type": "object",
+                                      "description": "api_key=" + "A1b2C3d4E5f6"}}}),
+    ]
+    for body in probes:
+        with pytest.raises(RequestError) as err:
+            r.complete(body, headers=LABEL)
+        assert err.value.status == 403
+        assert err.value.code == "training_data_refused"
+    assert upstream.calls == []
+
+
 def test_go_metered_model_also_needs_the_public_label(go, upstream):
     c, st, r = go
     with pytest.raises(RequestError) as err:
@@ -303,6 +367,22 @@ def test_muse_min_output_floor_is_applied(go, upstream):
     assert upstream.calls[-1]["body"]["max_tokens"] == 512
     r.complete(req(f"{GO}/muse-ember-1.1", max_tokens=1024), headers=LABEL)
     assert upstream.calls[-1]["body"]["max_tokens"] == 1024
+
+
+def test_min_output_floor_is_applied_after_a_role_cap(go, upstream):
+    c, st, r = go
+    c["roles"] = {"code": {"max_output_tokens": 128}}
+    r.complete(req(f"{GO}/muse-ember-1.1"), headers=LABEL, role="code")
+    assert upstream.calls[-1]["body"]["max_tokens"] == 512
+
+
+def test_model_unavailable_mark_expires(go, clock):
+    c, st, r = go
+    key = f"unavailable_model:{GO}/beam-contributor"
+    st.mark_unavailable(key, MODEL_UNAVAILABLE_TTL_SECONDS)
+    assert st.unavailable(key) is True
+    clock.advance(MODEL_UNAVAILABLE_TTL_SECONDS + 1)
+    assert st.unavailable(key) is False
 
 
 @pytest.mark.parametrize("failure", [

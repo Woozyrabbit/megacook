@@ -204,7 +204,8 @@ daily = 200
 # they only ever receive a labelled public request (x-megacook-content-source:
 # code|technical|public_doc) that passes the credential / ID / address / bank /
 # health hard filter in privacy.TRAINING_BLOCK_PATTERNS. They are limited-time: a
-# 400/404 model-not-found answer marks only that model unavailable (never the provider).
+# 400/404 model-not-found answer marks only that model unavailable for an hour
+# (MODEL_UNAVAILABLE_TTL_SECONDS), never the provider.
 # The provider is no_personal_context because it carries training-enabled models;
 # it can never be listed in security.private_providers. Keep max_concurrency <= 3 to
 # stay inside the Go allowance; back off at 80% usage and ring at 90%.

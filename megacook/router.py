@@ -134,6 +134,10 @@ def inspect_event(event):
 
 
 MAX_TOKENS = 2 ** 63 - 1
+# A model-not-found answer (400 model-not-found text or 404) marks that one model
+# unavailable for this long and no longer, so a transient 404 or a fixed catalogue
+# recovers on its own instead of retiring the model for good.
+MODEL_UNAVAILABLE_TTL_SECONDS = 3600
 
 
 def extract_usage(obj):
@@ -590,11 +594,6 @@ class Router:
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
                 raise RequestError(400, "token limits must be positive integers")
         output = min([cap] + requested)
-        floor = m.get("min_output_tokens") or 0
-        if floor:
-            # Reasoning models (e.g. muse-ember-1.1) return null content when the
-            # reasoning budget eats a tiny answer cap; keep a model-specific floor.
-            output = max(output, min(floor, cap))
         role_cfg = (self.cfg.get("roles") or {}).get(role) if role else None
         if isinstance(role_cfg, dict):
             role_cap = role_cfg.get("max_output_tokens")
@@ -603,6 +602,12 @@ class Router:
             effort = role_cfg.get("reasoning_effort")
             if effort and "reasoning_effort" not in payload:
                 payload["reasoning_effort"] = effort
+        floor = m.get("min_output_tokens") or 0
+        if floor:
+            # Reasoning models (e.g. muse-ember-1.1) return null content when the
+            # reasoning budget eats a tiny answer cap; this floor is a property of
+            # the model, so it is applied after any role cap as well.
+            output = max(output, min(floor, cap))
         payload.pop("max_completion_tokens", None)
         payload["max_tokens"] = output
         encoded = json.dumps(payload, ensure_ascii=False).encode()
@@ -804,7 +809,7 @@ class Router:
             if self.store.get_state(f"hard_disabled:{provider}"):
                 errors.append(f"{provider}: hard-disabled until the owner re-enables it")
                 continue
-            if self.store.get_state(f"unavailable_model:{model_key(provider, mid)}"):
+            if self.store.unavailable(f"unavailable_model:{model_key(provider, mid)}"):
                 errors.append(f"{model_key(provider, mid)}: marked unavailable")
                 continue
             key, base = self.credentials(provider)
@@ -916,7 +921,9 @@ class Router:
                     slot.release()
                 latency = time.monotonic() - started
                 if model_not_found(e):
-                    self.store.set_state(f"unavailable_model:{model_key(provider, mid)}", "1")
+                    self.store.mark_unavailable(
+                        f"unavailable_model:{model_key(provider, mid)}",
+                        MODEL_UNAVAILABLE_TTL_SECONDS,)
                     self.store.record(provider, mid, False, latency, "model not found",
                                       task_id=task_id, role=role)
                     log.warning("%s marked unavailable after model-not-found", model_key(provider, mid))

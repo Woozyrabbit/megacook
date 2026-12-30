@@ -172,10 +172,12 @@ TRAINING_BLOCK_PATTERNS = (
     r"\b\d{2}-\d{2}-\d{2}\b",
     r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b",
     r"\b(?:4\d{3}|5[1-5]\d{2}|3[47]\d{2}|6(?:011|5\d{2}))(?:[ -]?\d){11,15}\b",
-    # Addresses: house number + street name + street type.
-    r"(?i)\b\d{1,4}\s+[A-Za-z]+(?:\s+[A-Za-z]+){0,3}\s+"
-    r"(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr|close|cl|way|court|ct|"
-    r"place|pl|terrace|crescent|cres|gardens|grove|hill)\b",
+    # Addresses: house number + CAPITALISED street name + street type. The capital
+    # letter is required so prose like "5 ms each way" or "2 minutes down the road"
+    # is not read as an address (false positives there refuse ordinary code).
+    r"\b\d{1,4}[A-Za-z]?\s+(?:[A-Z][a-zA-Z'-]+\s+){1,3}"
+    r"(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Close|Cl|Way|Court|Ct|"
+    r"Place|Pl|Terrace|Crescent|Cres|Gardens|Grove|Hill)\b",
     # Health / benefits documents.
     r"(?i)\b(?:fit note|sick note|benefit letter|benefits award|benefit award|"
     r"disability living allowance|attendance allowance|personal independence payment|"
@@ -230,27 +232,93 @@ def no_personal_context_ok(body, headers, cfg, trust) -> bool:
     return True
 
 
+def _outbound_value_text(value) -> str:
+    """Text for one outbound value: strings as-is, everything else JSON-dumped.
+
+    Non-string shapes (dict message content, dict tool-call arguments, response_format,
+    stop, metadata, ...) are serialised rather than skipped so nothing answers a provider
+    without being scanned.
+    """
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def outbound_texts(body) -> list[str]:
+    """Every outbound text part of a chat request, including non-string shapes.
+
+    Covers every message field except `role` (str, list of parts or dict content,
+    tool_calls / function_call arguments of any shape) and every other request field
+    (tools, response_format, tool_choice, stop, metadata, ...).
+    """
+    if not isinstance(body, dict):
+        return [_outbound_value_text(body)] if body is not None else []
+    texts = []
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if isinstance(msg, dict):
+                for key, value in msg.items():
+                    if key == "role":
+                        continue
+                    text = _outbound_value_text(value)
+                    if text:
+                        texts.append(text)
+            else:
+                text = _outbound_value_text(msg)
+                if text:
+                    texts.append(text)
+    elif messages is not None:
+        text = _outbound_value_text(messages)
+        if text:
+            texts.append(text)
+    for key, value in body.items():
+        if key == "messages":
+            continue
+        text = _outbound_value_text(value)
+        if text:
+            texts.append(text)
+    return texts
+
+
 def training_data_ok(body, headers, cfg, trust) -> bool:
     """Hard filter for a model that trains on request data (fail closed).
 
     Requires the labelled, non-personal request that no_personal_context_ok already
     checks, then refuses anything shaped like a credential, government ID, bank
     detail, address or health/benefits document. Scans every outbound text part:
-    message content, tool-call arguments and client tool schemas.
+    message content (any shape), tool-call names and arguments, client tool schemas
+    and every other field of the request body. A request carrying messages but no
+    scannable text is refused rather than treated as clean.
     """
     if not no_personal_context_ok(body, headers, cfg, trust):
         return False
-    texts = message_texts(body.get("messages") if isinstance(body, dict) else None)
-    if isinstance(body, dict):
-        arm = tools_text(body.get("tools"))
-        if arm:
-            texts.append(arm)
-    blob = "\n".join(texts)
-    if not blob:
+    messages = body.get("messages") if isinstance(body, dict) else None
+    if isinstance(messages, list) and messages:
+        message_texts_only = []
+        for msg in messages:
+            if isinstance(msg, dict):
+                message_texts_only.extend(
+                    _outbound_value_text(v) for k, v in msg.items() if k != "role")
+            else:
+                message_texts_only.append(_outbound_value_text(msg))
+        # Fail closed: a conversation whose messages carry no scannable text at all
+        # (null content, empty dict, ...) is refused rather than passed as clean.
+        if not any(t.strip() for t in message_texts_only):
+            return False
+    texts = outbound_texts(body)
+    scan = ISO_TIMESTAMP_RE.sub(" ", "\n".join(texts))
+    if not scan.strip():
         return True
-    scan = ISO_TIMESTAMP_RE.sub(" ", blob)
+    # Per-pattern flags: patterns that must be case-insensitive carry their own (?i),
+    # so the capitalised-address rule keeps its capital-letter requirement.
     for pattern in TRAINING_BLOCK_PATTERNS:
-        if re.search(pattern, scan, re.I):
+        if re.search(pattern, scan):
             return False
     return True
 

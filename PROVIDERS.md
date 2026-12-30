@@ -56,8 +56,12 @@ part — message content, tool-call arguments and client tool schemas — for cr
 numbers, bank details, card numbers, addresses and health/benefits documents. A match refuses the
 request (`training_data_refused`, HTTP 403); nothing is redacted and forwarded. The filter fails
 closed. Because these models are limited-time, a 400/404 model-not-found answer marks only that
-model unavailable (also for any other provider); the provider and its other models stay usable.
-The gate relies on honest caller labels.
+model unavailable (also for any other provider) for an hour (`MODEL_UNAVAILABLE_TTL_SECONDS`),
+after which it is tried again; the provider and its other models stay usable.
+The gate relies on honest caller labels. Non-string request shapes (dict content, dict tool-call
+arguments, `response_format` schemas, `stop`, message `name`) are serialised and scanned too,
+and a conversation with no scannable message text is refused rather than treated as clean. The
+address rule requires a capitalised street name, so prose like "2 minutes each way" passes.
 
 ## Enable a disabled adapter
 
