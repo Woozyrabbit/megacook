@@ -231,7 +231,12 @@ def test_pool_backs_off_shared_bucket_on_429_and_leaves_queue(cfg, store):
     # the first job's two attempts both hit 429; the pool then stops claiming and
     # leaves the rest queued rather than hammering the per-IP limit
     assert summary["ran"] == 1 and summary["succeeded"] == 0
-    assert pool.queue_depth() == 3
+    assert summary["requeued"] == 1 and summary["parked"] == 0
+    # the failed job is re-queued (not lost) behind the three still-pending jobs
+    assert pool.queue_depth() == 4
+    queued = [json.loads(line) for line in pool.queue_file.read_text().splitlines() if line.strip()]
+    assert [j["id"] for j in queued] == ["b-1", "b-2", "b-3", "b-0"]
+    assert queued[-1]["_retries"] == 1 and queued[-1]["_not_before"] > now[0]
     state = json.loads((pool.state_dir / STATE_FILE).read_text())
     assert state["backoff_until"] > now[0]
     assert state["rate_limit_streak"] >= 1
@@ -240,13 +245,14 @@ def test_pool_backs_off_shared_bucket_on_429_and_leaves_queue(cfg, store):
     # the rate limit is recorded in megacook's own store, keyed to the shared provider
     assert store.rate_limit_summary()["total"] >= 1
     assert "opencode/" in "".join(store.rate_limit_summary()["by_model"])
-    # after the backoff passes, the same pool drains the rest
+    # after the backoff passes, the same pool drains the rest, then the retry
     now[0] = state["backoff_until"] + 1
     runner.rate_limited = False
     done = pool.run_once(max_jobs=2, desired=1)
-    assert done["succeeded"] == 2 and pool.queue_depth() == 1
-    rest = pool.run_once(desired=1)
-    assert rest["succeeded"] == 1 and pool.queue_depth() == 0
+    assert done["succeeded"] == 2 and pool.queue_depth() == 2
+    rest = pool.run_once(desired=1)  # b-3, then the retried b-0
+    assert rest["succeeded"] == 2 and pool.queue_depth() == 0
+    assert not pool.dead_letter_file.exists()  # nothing parked: the retry succeeded
 
 
 def test_pool_honours_desired_file_from_adapter(cfg, store):
