@@ -162,7 +162,7 @@ def main():
     r.add_argument("--pr", dest="pr", action="store_true", default=False, help="open draft PRs for jobs that set open_pr")
     r.add_argument("--upstream", default="woozyrabbit123/megacook")
     r.add_argument("--head-owner", default="Woozyrabbit")
-    a = r.parse_args()
+    a = ap.parse_args()
 
     jobs = json.loads(Path(a.jobs).read_text(encoding="utf-8"))["jobs"]
     n = min(a.parallel, 5, len(jobs))

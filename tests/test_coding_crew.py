@@ -148,3 +148,11 @@ def test_engine_key_handles_full_builder_command():
 def test_scripts_compile(name):
     src = (CREW / name).read_text(encoding="utf-8")
     compile(src, str(CREW / name), "exec")
+
+
+def test_crew_cli_parses_run_subcommand():
+    # regression: the subcommand parser must consume the "run" token itself
+    p = subprocess.run([sys.executable, str(CREW / "crew.py"), "run", "--help"],
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    assert "--jobs" in p.stdout and "--parallel" in p.stdout

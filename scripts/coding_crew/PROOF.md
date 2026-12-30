@@ -113,6 +113,10 @@ Smoke proofs (each ran inside `sandbox_run.py`, not on the bare host):
 - `openhands --headless --json --override-with-envs` wrote `oh.txt`
   (`hello-from-openhands`) and finished with rc=0 (27s outside, then PASS on the first
   eval task inside the sandbox, 66s).
+- `crew.py run --parallel 2` on a scratch repo (goose + opencode): each job got its own
+  git worktree and branch (`crew/s1`, `crew/s2`), both engines appended their sentinel
+  line (`CREW_OK`, `CREW_OC_OK`), `done_check` rc=0, both commits landed — 10.7s and
+  23.1s. `crew.py` defaults to `--parallel 5` (capped at 5).
 
 ## 4. Scoring on the Goal 9 scoreboard
 
