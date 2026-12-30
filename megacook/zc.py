@@ -52,6 +52,7 @@ SECRET_RE = re.compile(
 _P = 2 ** 255 - 19
 _L = 2 ** 252 + 27742317777372353535851937790883648493
 _D = (-121665 * pow(121666, _P - 2, _P)) % _P
+_D2 = (2 * _D) % _P
 _I = pow(2, (_P - 1) // 4, _P)
 
 
@@ -68,24 +69,63 @@ def _ed_xrecover(y):
 _B_Y = 4 * pow(5, _P - 2, _P) % _P
 _B = (_ed_xrecover(_B_Y), _B_Y)
 
+# Extended twisted Edwards coordinates (X:Y:Z:T), x=X/Z, y=Y/Z, T=XY/Z.
+# Complete addition does no inversion in the loop; one inversion at the end.
+# This is ~50x faster than the affine formulas, which needed two pow(..., P-2)
+# per point add and made `zc verify` take ~131 ms/entry.
+_ED_ID = (0, 1, 1, 0)
+
+
+def _ed_to_ext(P):
+    x, y = P
+    return (x, y, 1, x * y % _P)
+
+
+def _ed_from_ext(P):
+    X, Y, Z, _T = P
+    zinv = pow(Z, _P - 2, _P)
+    return (X * zinv % _P, Y * zinv % _P)
+
+
+def _ed_ext_add(P, Q):
+    X1, Y1, Z1, T1 = P
+    X2, Y2, Z2, T2 = Q
+    A = ((Y1 - X1) * (Y2 - X2)) % _P
+    B = ((Y1 + X1) * (Y2 + X2)) % _P
+    C = (T1 * _D2 * T2) % _P
+    D = (Z1 * 2 * Z2) % _P
+    E = (B - A) % _P
+    F = (D - C) % _P
+    G = (D + C) % _P
+    H = (B + A) % _P
+    return (E * F % _P, G * H % _P, F * G % _P, E * H % _P)
+
+
+def _ed_ext_mul(P, e):
+    R = _ED_ID
+    while e:
+        if e & 1:
+            R = _ed_ext_add(R, P)
+        P = _ed_ext_add(P, P)
+        e >>= 1
+    return R
+
+
+def _ed_ext_eq(P, Q):
+    X1, Y1, Z1, _T1 = P
+    X2, Y2, Z2, _T2 = Q
+    return (X1 * Z2 - X2 * Z1) % _P == 0 and (Y1 * Z2 - Y2 * Z1) % _P == 0
+
+
+_B_EXT = _ed_to_ext(_B)
+
 
 def _ed_add(P, Q):
-    x1, y1 = P
-    x2, y2 = Q
-    t = (_D * x1 * x2 * y1 * y2) % _P
-    x3 = (x1 * y2 + x2 * y1) * pow((1 + t) % _P, _P - 2, _P) % _P
-    y3 = (y1 * y2 + x1 * x2) * pow((1 - t) % _P, _P - 2, _P) % _P
-    return x3, y3
+    return _ed_from_ext(_ed_ext_add(_ed_to_ext(P), _ed_to_ext(Q)))
 
 
 def _ed_mul(P, e):
-    R = (0, 1)
-    while e:
-        if e & 1:
-            R = _ed_add(R, P)
-        P = _ed_add(P, P)
-        e >>= 1
-    return R
+    return _ed_from_ext(_ed_ext_mul(_ed_to_ext(P), e))
 
 
 def _ed_encode(P):
@@ -115,7 +155,7 @@ def ed_public(seed):
     a[0] &= 248
     a[31] &= 127
     a[31] |= 64
-    return _ed_encode(_ed_mul(_B, int.from_bytes(a, "little")))
+    return _ed_encode(_ed_from_ext(_ed_ext_mul(_B_EXT, int.from_bytes(a, "little"))))
 
 
 def ed_sign(seed, msg):
@@ -126,9 +166,9 @@ def ed_sign(seed, msg):
     a[0] &= 248
     a[31] &= 127
     a[31] |= 64
-    A = _ed_encode(_ed_mul(_B, int.from_bytes(a, "little")))
+    A = _ed_encode(_ed_from_ext(_ed_ext_mul(_B_EXT, int.from_bytes(a, "little"))))
     r = int.from_bytes(hashlib.sha512(bytes(h[32:]) + msg).digest(), "little") % _L
-    R = _ed_encode(_ed_mul(_B, r))
+    R = _ed_encode(_ed_from_ext(_ed_ext_mul(_B_EXT, r)))
     k = int.from_bytes(hashlib.sha512(R + A + msg).digest(), "little") % _L
     S = (r + k * int.from_bytes(a, "little")) % _L
     return R + S.to_bytes(32, "little")
@@ -146,7 +186,9 @@ def ed_verify(pub, msg, sig):
         if S >= _L:
             return False
         k = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % _L
-        return _ed_mul(_B, S) == _ed_add(R, _ed_mul(A, k))
+        left = _ed_ext_mul(_B_EXT, S)
+        right = _ed_ext_add(_ed_to_ext(R), _ed_ext_mul(_ed_to_ext(A), k))
+        return _ed_ext_eq(left, right)
     except Exception:
         return False
 
@@ -479,8 +521,10 @@ def _flag_verify(d, results, counts):
     text = (f"ledger verify: {counts['signed-ok']} signed-ok, {counts['unsigned']} unsigned, "
             f"{counts['BAD-SIG']} BAD-SIG" + (f"; first BAD-SIG {bad[0]}" if bad else ""))
     with _lock(d):
-        entry = _seal(d, {"ts": _iso(_now()), "bot": "zc-verify", "kind": "verify",
-                          "text": text[:MAX_TEXT]}, "bigz")
+        # Tool-authored line: not signed by any bot, so leave it unsigned rather than
+        # attributing it to the bot that happens to hold a signing key on this machine.
+        entry = {"ts": _iso(_now()), "bot": "zc-verify", "kind": "verify",
+                 "text": text[:MAX_TEXT]}
         _append_jsonl(_path(d, "timeline.jsonl"), entry)
         _write_json(state_path, {"digest": digest, "at": _iso(_now())})
 
@@ -608,6 +652,32 @@ def cmd_sign(d, rest, bot_arg=None):
     return 0
 
 
+def _clean_unchanged(fn, value):
+    try:
+        return fn(value) == value
+    except Usage:
+        return False
+
+
+def _append_text_invariants_ok(kind, entry):
+    """True when the write-path text checks accept the signed text byte-for-byte.
+
+    append-signed must never rewrite a signed entry, so anything _clean_text /
+    _clean_handoff would reject or normalise is refused instead.
+    """
+    if kind == "claims":
+        return _clean_unchanged(lambda v: _clean_text("note", v, allow_empty=True),
+                                entry.get("note"))
+    if kind == "timeline":
+        if entry.get("kind") == "handoff":
+            return _clean_unchanged(_clean_handoff, entry.get("text"))
+        return _clean_unchanged(lambda v: _clean_text("text", v), entry.get("text"))
+    if kind == "reviews":
+        return all(_clean_unchanged(lambda v, f=f: _clean_text(f, v), entry.get(f))
+                   for f in ("did", "failed", "improvement"))
+    return True
+
+
 def cmd_append_signed(d, payload="", on_behalf=False, bot_arg=None):
     """Verify a signed entry from `zc sign` and append it under the lock.
 
@@ -664,12 +734,19 @@ def cmd_append_signed(d, payload="", on_behalf=False, bot_arg=None):
     else:
         print("refused: unrecognised entry shape", file=sys.stderr)
         return 12
+    if not _append_text_invariants_ok(kind, entry):
+        print("refused: entry text fails write-path invariants (would be rejected or altered)",
+              file=sys.stderr)
+        return 12
     if kind == "active":
         now = _now()
     else:
         now = _parse(entry.get("ts"))
         if now is None:
             print("refused: missing or bad ts", file=sys.stderr)
+            return 12
+        if abs((now - _now()).total_seconds()) > 300:
+            print("refused: entry ts is more than 5 min from the module clock", file=sys.stderr)
             return 12
 
     with _lock(d):
