@@ -123,6 +123,59 @@ def test_run_worker_timeout_kills_process_group(tmp_path):
     assert time.monotonic() - started < 10
 
 
+def test_run_worker_aborts_hung_free_limit_error_event(tmp_path):
+    # observed live: opencode logs "Free usage limit reached" and then hangs
+    # forever; the worker must return rate_limited without waiting for exit
+    body = (
+        "printf '%s\\n' "
+        "'{\"type\":\"error\",\"error\":{\"name\":\"APIError\",\"data\":"
+        "{\"message\":\"AI_APICallError: Free usage limit reached. "
+        "Free models work in OpenCode\"}}}'\n"
+        "exec sleep 60\n"
+    )
+    b = fake_bin(tmp_path, body)
+    started = time.monotonic()
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=60)
+    elapsed = time.monotonic() - started
+    assert elapsed < 5, f"waited {elapsed:.1f}s for a hung worker"
+    assert result.rate_limited and not result.success and not result.timed_out
+    assert result.rc == -9
+    assert "usage limit" in (result.error or "").lower()
+
+
+def test_run_worker_aborts_hung_free_limit_stderr_log(tmp_path):
+    # opencode also writes its ERROR log line to stderr (no JSON wrapper)
+    body = (
+        "echo 'message=\"stream error\" error.error=\"AI_APICallError: "
+        "Free usage limit reached; retry-after: 45\"' >&2\n"
+        "exec sleep 60\n"
+    )
+    b = fake_bin(tmp_path, body)
+    started = time.monotonic()
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=60)
+    elapsed = time.monotonic() - started
+    assert elapsed < 5, f"waited {elapsed:.1f}s for a hung worker"
+    assert result.rate_limited and result.retry_after == 45.0
+    assert not result.success and not result.timed_out
+
+
+def test_run_worker_answer_text_mentioning_usage_limit_is_not_rate_limited(tmp_path):
+    body = (
+        "printf '%s\\n' "
+        "'{\"type\":\"text\",\"part\":{\"type\":\"text\","
+        "\"text\":\"The usage limit and rate limit are 5 per day\"}}' "
+        "'{\"type\":\"step_finish\",\"part\":{\"tokens\":{\"total\":5,"
+        "\"input\":3,\"output\":2},\"cost\":0}}'\n"
+    )
+    b = fake_bin(tmp_path, body)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
+                        opencode_bin=b, timeout=10)
+    assert result.success and not result.rate_limited
+    assert "usage limit" in result.text
+
+
 def test_run_worker_refuses_non_free_model():
     with pytest.raises(ValueError, match="Zen free model id"):
         run_worker("opencode-go/beam-contributor", "hi", "/tmp", opencode_bin="/bin/false")
@@ -253,6 +306,56 @@ def test_pool_backs_off_shared_bucket_on_429_and_leaves_queue(cfg, store):
     rest = pool.run_once(desired=1)  # b-3, then the retried b-0
     assert rest["succeeded"] == 2 and pool.queue_depth() == 0
     assert not pool.dead_letter_file.exists()  # nothing parked: the retry succeeded
+
+
+def test_pool_aborts_hung_rate_limited_worker_and_leaves_queue(tmp_path, cfg, store):
+    # end-to-end: fake opencode prints the free-limit error event and never
+    # exits; run_worker must abort it fast, so the pool applies backoff and
+    # leaves the later queue items instead of blocking for job_timeout_seconds
+    body = (
+        "printf '%s\\n' "
+        "'{\"type\":\"error\",\"error\":{\"name\":\"APIError\",\"data\":"
+        "{\"message\":\"AI_APICallError: Free usage limit reached. "
+        "Free models work in OpenCode\"}}}'\n"
+        "exec sleep 60\n"
+    )
+    b = fake_bin(tmp_path, body)
+    cfg["opencode_workers"]["bin"] = b
+    cfg["opencode_workers"]["job_timeout_seconds"] = 60
+    cfg["opencode_workers"]["max_attempts"] = 2
+    cfg["opencode_workers"]["backoff_base_seconds"] = 45
+    cfg["opencode_workers"]["backoff_max_seconds"] = 90
+    now = [1000.0]
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(round(seconds, 1))
+        now[0] += seconds
+
+    def runner(model, prompt, workdir, **kw):
+        return run_worker(model, prompt, workdir, opencode_bin=b, sandbox=False,
+                          timeout=cfg["opencode_workers"]["job_timeout_seconds"])
+
+    pool = WorkerPool(cfg, store, runner=runner, discover=lambda _: list(DISCOVERED),
+                      sleep=sleep, clock=lambda: now[0])
+    for i in range(4):
+        pool.enqueue({"id": f"rl-{i}", "prompt": "p"})
+    started = time.monotonic()
+    summary = pool.run_once(desired=1)
+    elapsed = time.monotonic() - started
+    assert elapsed < 10, f"pool waited {elapsed:.1f}s for a hung worker"
+    assert summary["ran"] == 1 and summary["succeeded"] == 0
+    assert pool.queue_depth() == 3, "backoff must leave the later queue items"
+    record = json.loads((pool.state_dir / "opencode_jobs.jsonl").read_text().splitlines()[-1])
+    assert len(record["attempts"]) == 2
+    assert all(a["rate_limited"] and not a["success"] for a in record["attempts"])
+    assert record["attempts"][0]["seconds"] < 10
+    assert "usage limit" in (record["error"] or "").lower()
+    assert any(s >= 44.0 for s in sleeps), sleeps  # retry waited out the first backoff
+    assert pool._backoff_remaining() > 0
+    state = json.loads((pool.state_dir / STATE_FILE).read_text())
+    assert state["backoff_until"] > now[0]
+    assert store.rate_limit_summary()["total"] >= 1
 
 
 def test_pool_honours_desired_file_from_adapter(cfg, store):
