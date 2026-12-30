@@ -1109,6 +1109,49 @@ class Router:
             "rate_limits": rl,
             "last_errors": self.store.last_errors(20),
             "paid": paid,
+            "tokens": self.tokens_split(),
+        }
+
+    def tokens_split(self):
+        """Reported token usage split free vs paid, for dashboards.
+
+        Paid rows are the usage table rows whose model key is configured
+        `paid = true` right now; every other row is free. Failed attempts are
+        counted in requests/failed (never in the token sums, which only include
+        success=1 rows in usage_summary()).
+        """
+        u = self.store.usage_summary()
+        paid_keys = set()
+        for name, p in self.cfg["providers"].items():
+            for m in p.get("models") or []:
+                if m.get("paid") is True:
+                    paid_keys.add(model_key(name, m["id"]))
+        paid_rows = [v for k, v in u["by_model"].items() if k in paid_keys]
+        paid_tokens = sum(v["total_tokens"] for v in paid_rows)
+        paid_requests = sum(v["requests"] for v in paid_rows)
+        paid_successful = sum(v["successful"] for v in paid_rows)
+        return {
+            "total": u["total_tokens"],
+            "prompt": u["prompt_tokens"],
+            "completion": u["completion_tokens"],
+            "reasoning": u["reasoning_tokens"],
+            "cached": u["cached_tokens"],
+            "requests": u["requests"],
+            "successful": u["successful"],
+            "failed": u["requests"] - u["successful"],
+            "no_usage": u["no_usage"],
+            "tokens_per_success": u["tokens_per_success"],
+            "free": {
+                "tokens": u["total_tokens"] - paid_tokens,
+                "requests": u["requests"] - paid_requests,
+                "successful": u["successful"] - paid_successful,
+            },
+            "paid": {
+                "tokens": paid_tokens,
+                "requests": paid_requests,
+                "successful": paid_successful,
+                "models": sorted(k for k in paid_keys if k in u["by_model"]),
+            },
         }
 
 
