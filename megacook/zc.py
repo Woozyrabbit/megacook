@@ -10,10 +10,13 @@ State lives in a coordination directory (default ``~/zenith-coord``, override
   timeline.jsonl  {"ts","bot","kind","text"[,"key","sig"]}  kind: event | token | handoff | takeover | verify
   reviews.jsonl   {"ts","bot","date","did","failed","improvement"[,"key","sig"]}
 
-Every write is signed with the bot's Ed25519 key when available (private key in
-``~/.config/zc/keys/<bot>.ed25519``, 0600; public keys in ``<dir>/keys/<bot>.pub``).
-Verification is advisory and never blocks; unsigned entries stay accepted during the
-grace period and are flagged by ``zc verify`` / ``zc brief``.
+Every write is signed with the bot's Ed25519 key once the bot has a registered key
+(private key in ``~/.config/zc/keys/<bot>.ed25519``, 0600; public keys registered in
+``board.json``).  ``zc verify`` exits non-zero (1) when any entry is BAD-SIG
+(``--advisory`` restores report-only rc 0); unsigned entries are accepted only for a bot
+with no registered key yet and are flagged by ``zc verify`` / ``zc brief``.  Retired
+keys still verify history but are refused for new appends; registering a key needs a
+proof-of-possession signature and rotating needs a signature by the current key.
 
 Every mutation takes an exclusive flock on ``.claims.lock`` (shared with the other bots' helpers) and JSON files are replaced
 atomically.  Nothing here stores secrets: callers must keep keys, codes and personal
@@ -120,6 +123,16 @@ def _ed_ext_eq(P, Q):
 _B_EXT = _ed_to_ext(_B)
 
 
+def _ed_is_small_order(P):
+    """True when the point has order dividing 8 (identity or a small-order torsion point).
+
+    Ed25519 verification must refuse small-order public keys and R values: with A or R
+    of small order, [S]B = R + [k]A can hold for crafted signatures (e.g. A=R=identity,
+    S=0 verifies every message).  Three doublings are enough to test order | 8.
+    """
+    return _ed_ext_eq(_ed_ext_mul(P, 8), _ED_ID)
+
+
 def _ed_add(P, Q):
     return _ed_from_ext(_ed_ext_add(_ed_to_ext(P), _ed_to_ext(Q)))
 
@@ -142,8 +155,12 @@ def _ed_decode(b):
     if y >= _P:
         return None
     x = _ed_xrecover(y)
+    if x == 0 and sign:
+        return None          # non-canonical encoding of x = 0
     if x & 1 != sign:
         x = _P - x
+    if x >= _P:
+        return None
     if (-x * x + y * y - 1 - _D * x * x * y * y) % _P != 0:
         return None
     return x, y
@@ -182,6 +199,8 @@ def ed_verify(pub, msg, sig):
         R = _ed_decode(sig[:32])
         if A is None or R is None:
             return False
+        if _ed_is_small_order(_ed_to_ext(A)) or _ed_is_small_order(_ed_to_ext(R)):
+            return False
         S = int.from_bytes(sig[32:], "little")
         if S >= _L:
             return False
@@ -198,12 +217,15 @@ def canonical(entry):
     no whitespace, UTF-8, non-ASCII kept.  The 'key' field is part of the entry and so
     is covered by the signature too."""
     return json.dumps({k: v for k, v in entry.items() if k != "sig"},
-                      ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                      ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8", "surrogatepass")
 
 
 def _clean_text(field, value, allow_empty=False):
     """One line, <=400 chars, no secret-looking content. Returns '' when allowed to be empty."""
     text = " ".join(str(value or "").split())
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        raise Usage(f"{field} contains an invalid Unicode surrogate — refused", 2)
     if not text:
         if allow_empty:
             return ""
@@ -269,7 +291,7 @@ def _read_json(path, default):
 def _write_json(path, obj):
     tmp = f"{path}.tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, sort_keys=True)
+        json.dump(obj, f, ensure_ascii=True, sort_keys=True)
         f.write("\n")
         f.flush()
         os.fsync(f.fileno())
@@ -295,7 +317,7 @@ def _read_jsonl(path):
 
 def _append_jsonl(path, obj):
     with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+        f.write(json.dumps(obj, ensure_ascii=True, separators=(",", ":")) + "\n")
         f.flush()
         os.fsync(f.fileno())
 
@@ -406,34 +428,135 @@ def _decode_pub_arg(arg):
     return pub
 
 
-def _current_pub(d, bot):
-    pub = _read_pub_file(os.path.join(_keys_dir(d), bot + ".pub"))
-    return (_fingerprint(pub), pub) if pub else None
+def _pub_b64(pub):
+    return base64.b64encode(pub).decode("ascii")
 
 
-def _registered_keys(d, bot):
-    """All public keys ever registered for bot (current + retired), fp -> bytes."""
-    out = {}
-    kdir = _keys_dir(d)
+def _decode_board_pub(text):
+    if not isinstance(text, str):
+        return None
     try:
-        names = os.listdir(kdir)
-    except OSError:
-        return out
-    for name in names:
-        if name == bot + ".pub" or (name.startswith(bot + ".") and name.endswith(".pub")):
-            pub = _read_pub_file(os.path.join(kdir, name))
-            if pub:
-                out[_fingerprint(pub)] = pub
+        pub = base64.b64decode(text, validate=True)
+    except Exception:
+        return None
+    return pub if len(pub) == 32 else None
+
+
+def _valid_pub(pub):
+    """A usable Ed25519 public key: valid curve point, not small-order."""
+    if not isinstance(pub, (bytes, bytearray)) or len(pub) != 32:
+        return False
+    P = _ed_decode(bytes(pub))
+    if P is None:
+        return False
+    return not _ed_is_small_order(_ed_to_ext(P))
+
+
+def _board_key_entry(d, bot):
+    keys = _board(d).get("keys")
+    if not isinstance(keys, dict):
+        return {}
+    entry = keys.get(bot)
+    return entry if isinstance(entry, dict) else {}
+
+
+def _fingerprint_matches_file(d, bot, fp):
+    """Legacy boards recorded only the fingerprint; accept a public-key file only when
+    its hash equals that board-recorded fingerprint (never trust a bare file)."""
+    for name in (bot + ".pub", f"{bot}.{fp}.pub"):
+        candidate = _read_pub_file(os.path.join(_keys_dir(d), name))
+        if candidate and _fingerprint(candidate) == fp:
+            return candidate
+    return None
+
+
+def _current_pub(d, bot):
+    entry = _board_key_entry(d, bot)
+    fp = entry.get("fingerprint")
+    if not isinstance(fp, str):
+        return None
+    pub = _decode_board_pub(entry.get("pub"))
+    if pub is None or _fingerprint(pub) != fp:
+        pub = _fingerprint_matches_file(d, bot, fp)
+    return (fp, pub) if pub else None
+
+
+def _retired_fps(d, bot):
+    out = set()
+    for r in _board_key_entry(d, bot).get("retired") or []:
+        fp = r.get("fingerprint") if isinstance(r, dict) else r
+        if isinstance(fp, str):
+            out.add(fp)
     return out
 
 
-def _seal(d, entry, bot, key_id=None, sig=None):
+def _registered_keys(d, bot):
+    """All board-registered public keys for bot (current + retired), fp -> bytes.
+
+    Trust is anchored in board.json (fingerprint + recorded key, or a legacy file whose
+    hash matches the board fingerprint), never in an arbitrary keys/<bot>*.pub file.
+    """
+    out = {}
+    cur = _current_pub(d, bot)
+    if cur:
+        out[cur[0]] = cur[1]
+    for r in _board_key_entry(d, bot).get("retired") or []:
+        if isinstance(r, dict):
+            fp = r.get("fingerprint")
+            pub = _decode_board_pub(r.get("pub"))
+        else:
+            fp, pub = r, None
+        if not isinstance(fp, str):
+            continue
+        if pub is None or _fingerprint(pub) != fp:
+            pub = _fingerprint_matches_file(d, bot, fp)
+        if pub:
+            out[fp] = pub
+    return out
+
+
+def _key_registered_other_bot(d, bot, fp):
+    for other in BOTS:
+        if other == bot:
+            continue
+        if fp == _board_key_entry(d, other).get("fingerprint"):
+            return True
+        if fp in _retired_fps(d, other):
+            return True
+    return False
+
+
+def _registration_message(bot, fp, challenge=None):
+    msg = f"zc-register-key:{bot}:{fp}"
+    return f"{msg}:{challenge}" if challenge else msg
+
+
+def _rotation_message(bot, old_fp, new_fp):
+    return f"zc-rotate-key:{bot}:{old_fp}:{new_fp}"
+
+
+def _decode_sig_arg(sig):
+    if not isinstance(sig, str):
+        raise Usage("--sig must be a base64 Ed25519 signature", 2)
+    try:
+        raw = base64.b64decode(sig, validate=True)
+    except Exception:
+        raise Usage("malformed --sig (want base64 Ed25519 signature)", 2)
+    if len(raw) != 64:
+        raise Usage("malformed --sig (want 64 bytes)", 2)
+    return raw
+
+
+def _seal(d, entry, bot, key_id=None, sig=None, require_signed=True):
     """Add key+sig to an entry.
 
-    Explicit --key-id/--sig are stored as given (the client signed on its own machine).
-    Otherwise, when this machine holds bot's private key and it matches the registered
-    current public key, sign automatically.  Otherwise write unsigned (grace period;
-    verification flags it, never blocks).
+    Explicit --key-id/--sig are verified against the bot's current registered key
+    before being stored (invalid or retired -> refused rc 12).  Otherwise, when this
+    machine holds bot's matching current private key, sign automatically.  A local
+    private key that does not match the current key is refused.  Unsigned writes are
+    accepted only while the bot has no registered key (bootstrap grace period); for a
+    registered bot a write without a valid signature is refused rc 12.  Internal
+    secondary lines may pass require_signed=False.
     """
     out = dict(entry)
     if key_id is not None or sig is not None:
@@ -443,17 +566,29 @@ def _seal(d, entry, bot, key_id=None, sig=None):
             raise Usage("malformed --key-id or --sig", 2)
         out["key"] = str(key_id)
         out["sig"] = str(sig)
+        state = _verify_entry(d, out, allow_retired=False)
+        if state != "signed-ok":
+            raise Usage(f"refused: explicit signature is not valid for {bot}'s current "
+                        f"registered key ({state})", 12)
         return out
     seed = _load_private(bot)
-    if seed is None:
-        return out
-    pub = ed_public(seed)
-    fp = _fingerprint(pub)
     cur = _current_pub(d, bot)
-    if not cur or cur[0] != fp:
-        return out
-    out["key"] = fp
-    out["sig"] = base64.b64encode(ed_sign(seed, canonical(out))).decode("ascii")
+    if seed is not None:
+        fp = _fingerprint(ed_public(seed))
+        if cur and cur[0] == fp:
+            out["key"] = fp
+            out["sig"] = _pub_b64(ed_sign(seed, canonical(out)))
+            return out
+        if cur and cur[0] != fp:
+            if require_signed:
+                raise Usage(f"refused: local private key for {bot} does not match its "
+                            "current registered key", 12)
+            return out
+        if cur is None:
+            return out
+    if cur is not None and require_signed:
+        raise Usage(f"refused: {bot} has a registered key; pass a valid --key-id/--sig "
+                    "or use zc sign + zc append-signed", 12)
     return out
 
 
@@ -466,8 +601,12 @@ def _as_ts(value):
     return t
 
 
-def _verify_entry(d, entry):
-    """'signed-ok' | 'unsigned' | 'BAD-SIG' for one ledger entry."""
+def _verify_entry(d, entry, allow_retired=True):
+    """'signed-ok' | 'unsigned' | 'BAD-SIG' for one ledger entry.
+
+    With allow_retired=False (new writes) a signature by a rotated-out key is reported
+    as 'RETIRED-KEY' and refused; history verification keeps allow_retired=True.
+    """
     if not isinstance(entry, dict):
         return "BAD-SIG"
     if not entry.get("sig"):
@@ -479,11 +618,17 @@ def _verify_entry(d, entry):
     pub = _registered_keys(d, bot).get(key_id)
     if pub is None:
         return "BAD-SIG"
+    if not allow_retired and key_id in _retired_fps(d, bot):
+        return "RETIRED-KEY"
     try:
         raw = base64.b64decode(sig, validate=True)
-    except ValueError:
+    except Exception:
         return "BAD-SIG"
-    return "signed-ok" if ed_verify(pub, canonical(entry), raw) else "BAD-SIG"
+    try:
+        msg = canonical(entry)
+    except Exception:
+        return "BAD-SIG"
+    return "signed-ok" if ed_verify(pub, msg, raw) else "BAD-SIG"
 
 
 def _ledger_entries(d):
@@ -509,18 +654,22 @@ def _verify_counts(d):
 
 
 def _flag_verify(d, results, counts):
-    """Append one timeline audit line when the set of unsigned/BAD-SIG entries changes."""
+    """Append one timeline audit line when the set of unsigned/BAD-SIG entries changes.
+
+    The digest check and append both happen under the directory lock so concurrent
+    verifies cannot both pass the check and duplicate the audit line.
+    """
     flagged = [f"{label}={state}" for label, state in results if state != "signed-ok"]
     if not flagged:
         return
     digest = hashlib.sha256("\n".join(flagged).encode("utf-8")).hexdigest()[:16]
     state_path = _path(d, ".verify-state.json")
-    if (_read_json(state_path, {}) or {}).get("digest") == digest:
-        return
     bad = [label for label, state in results if state == "BAD-SIG"]
     text = (f"ledger verify: {counts['signed-ok']} signed-ok, {counts['unsigned']} unsigned, "
             f"{counts['BAD-SIG']} BAD-SIG" + (f"; first BAD-SIG {bad[0]}" if bad else ""))
     with _lock(d):
+        if (_read_json(state_path, {}) or {}).get("digest") == digest:
+            return
         # Tool-authored line: not signed by any bot, so leave it unsigned rather than
         # attributing it to the bot that happens to hold a signing key on this machine.
         entry = {"ts": _iso(_now()), "bot": "zc-verify", "kind": "verify",
@@ -545,33 +694,53 @@ def cmd_keygen(d, bot_arg=None):
         _write_pub(os.path.join(_keys_dir(d), bot + ".pub"), pub)
         board = _board(d)
         board.setdefault("keys", {})[bot] = {
-            "fingerprint": fp, "since": _iso(_now()), "retired": []}
+            "fingerprint": fp, "pub": _pub_b64(pub), "since": _iso(_now()), "retired": []}
         _write_json(_path(d, "board.json"), board)
     print(f"keygen: {bot} {fp}")
     return 0
 
 
-def cmd_register_key(d, bot_arg=None, pub_arg=None):
+def cmd_register_key(d, bot_arg=None, pub_arg=None, sig=None, challenge=None):
     bot = _bot_from(bot_arg)
     pub = _decode_pub_arg(pub_arg)
+    if not _valid_pub(pub):
+        raise Usage("public key is not a valid Ed25519 point (or is small-order)", 2)
     fp = _fingerprint(pub)
+    if not sig:
+        raise Usage("register-key requires proof of possession: --sig <base64 signature by "
+                    "the new key over '" + _registration_message(bot, fp, challenge) + "'>", 2)
+    raw_sig = _decode_sig_arg(sig)
+    msg = _registration_message(bot, fp, challenge).encode("utf-8")
+    if not ed_verify(pub, msg, raw_sig):
+        raise Usage("refused: proof-of-possession signature does not verify for the new key",
+                    12)
+    now = _now()
     with _lock(d):
         cur = _current_pub(d, bot)
         if cur and cur[0] != fp:
             raise Usage(f"a different key is already registered for {bot}; use rotate-key", 2)
+        if fp in _retired_fps(d, bot):
+            raise Usage(f"refused: key {fp} is retired for {bot}", 12)
+        if _key_registered_other_bot(d, bot, fp):
+            raise Usage(f"refused: key {fp} is already registered to another bot", 12)
         _write_pub(os.path.join(_keys_dir(d), bot + ".pub"), pub)
         board = _board(d)
         ks = board.setdefault("keys", {})
         entry = ks.get(bot) if isinstance(ks.get(bot), dict) else {}
-        entry.update({"fingerprint": fp, "since": entry.get("since") or _iso(_now()),
-                      "retired": entry.get("retired", [])})
+        entry.update({
+            "fingerprint": fp,
+            "pub": _pub_b64(pub),
+            "since": entry.get("since") or _iso(now),
+            "retired": entry.get("retired", []),
+            "registration": {"challenge": challenge or "", "sig": sig, "at": _iso(now)},
+        })
         ks[bot] = entry
         _write_json(_path(d, "board.json"), board)
     print(f"registered {bot} {fp}")
     return 0
 
 
-def cmd_rotate_key(d, bot_arg=None):
+def cmd_rotate_key(d, bot_arg=None, new_pub_arg=None, sig=None):
     bot = _bot_from(bot_arg)
     now = _now()
     with _lock(d):
@@ -579,26 +748,70 @@ def cmd_rotate_key(d, bot_arg=None):
         if not cur:
             raise Usage(f"no current key for {bot}; use keygen", 2)
         old_fp, old_pub = cur
-        seed = os.urandom(32)
-        pub = ed_public(seed)
-        fp = _fingerprint(pub)
+        seed = new_seed = None
+        if new_pub_arg is not None:
+            pub = _decode_pub_arg(new_pub_arg)
+            if not _valid_pub(pub):
+                raise Usage("new public key is not a valid Ed25519 point (or is small-order)",
+                            2)
+            fp = _fingerprint(pub)
+            if fp == old_fp:
+                raise Usage("new key equals the current key", 2)
+            if not sig:
+                raise Usage("rotate-key requires --sig by the current key over '" +
+                            _rotation_message(bot, old_fp, fp) + "'", 2)
+            raw_sig = _decode_sig_arg(sig)
+            if not ed_verify(old_pub, _rotation_message(bot, old_fp, fp).encode("utf-8"),
+                             raw_sig):
+                raise Usage("refused: rotation signature by the current key does not verify",
+                            12)
+        else:
+            seed = _load_private(bot)
+            if seed is None:
+                raise Usage(f"refused: no current private key for {bot} to sign the rotation "
+                            "(or pass --new-pub and --sig)", 12)
+            if ed_public(seed) != old_pub:
+                raise Usage(f"refused: local private key for {bot} does not match the current "
+                            "registered key", 12)
+            new_seed = os.urandom(32)
+            pub = ed_public(new_seed)
+            fp = _fingerprint(pub)
+            if fp == old_fp:
+                raise Usage("refused: generated key equals the current key", 12)
+            sig = _pub_b64(ed_sign(seed, _rotation_message(bot, old_fp, fp).encode("utf-8")))
+        if fp in _retired_fps(d, bot):
+            raise Usage(f"refused: key {fp} is retired for {bot}", 12)
+        if _key_registered_other_bot(d, bot, fp):
+            raise Usage(f"refused: key {fp} is already registered to another bot", 12)
         old_priv = _priv_path(bot)
         if os.path.exists(old_priv):
             retired_key = os.path.join(default_key_dir(), f"{bot}.{old_fp}.ed25519")
             os.replace(old_priv, retired_key)
             os.chmod(retired_key, 0o600)
-        _write_private_path(old_priv, seed)
+        if new_seed is not None:
+            _write_private_path(old_priv, new_seed)
         _write_pub(os.path.join(_keys_dir(d), f"{bot}.{old_fp}.pub"), old_pub)
         _write_pub(os.path.join(_keys_dir(d), bot + ".pub"), pub)
         board = _board(d)
         ks = board.setdefault("keys", {})
         entry = ks.get(bot) if isinstance(ks.get(bot), dict) else {}
         retired = list(entry.get("retired") or [])
-        retired.append({"fingerprint": old_fp, "at": _iso(now)})
-        ks[bot] = {"fingerprint": fp, "since": _iso(now), "retired": retired}
+        retired.append({"fingerprint": old_fp, "pub": _pub_b64(old_pub), "at": _iso(now)})
+        ks[bot] = {
+            "fingerprint": fp, "pub": _pub_b64(pub), "since": _iso(now),
+            "retired": retired,
+            "rotation": {"old_fingerprint": old_fp, "new_fingerprint": fp,
+                         "sig": sig, "at": _iso(now)},
+        }
         _write_json(_path(d, "board.json"), board)
-        ev = _seal(d, {"ts": _iso(now), "bot": bot, "kind": "event",
-                       "text": f"key rotated for {bot}: {old_fp} -> {fp}"}, bot)
+        # Signed by the key that authorised the rotation (now retired); verifies as
+        # signed-ok for history.  On the --new-pub path the old private key may not be
+        # present, so the audit line stays unsigned.
+        ev = {"ts": _iso(now), "bot": bot, "kind": "event",
+              "text": f"key rotated for {bot}: {old_fp} -> {fp}"}
+        if seed is not None:
+            ev["key"] = old_fp
+            ev["sig"] = _pub_b64(ed_sign(seed, canonical(ev)))
         _append_jsonl(_path(d, "timeline.jsonl"), ev)
     print(f"rotated {bot}: {old_fp} -> {fp}")
     return 0
@@ -646,7 +859,12 @@ def cmd_sign(d, rest, bot_arg=None):
     seed = _load_private(bot)
     if seed is None:
         raise Usage(f"no private key for {bot} at {_priv_path(bot)}; run zc keygen {bot}", 2)
-    entry["key"] = _fingerprint(ed_public(seed))
+    fp = _fingerprint(ed_public(seed))
+    cur = _current_pub(d, bot)
+    if not cur or cur[0] != fp:
+        raise Usage(f"private key for {bot} is not the current registered key "
+                    "(retired or unregistered); rotate-key / register first", 2)
+    entry["key"] = fp
     entry["sig"] = base64.b64encode(ed_sign(seed, canonical(entry))).decode("ascii")
     print(json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
     return 0
@@ -700,9 +918,14 @@ def cmd_append_signed(d, payload="", on_behalf=False, bot_arg=None):
     if bot not in BOTS:
         print("refused: unknown bot", file=sys.stderr)
         return 12
-    if _verify_entry(d, entry) != "signed-ok":
-        print("refused: signature is not valid for a key registered to "
-              f"{bot} (appended nothing)", file=sys.stderr)
+    state = _verify_entry(d, entry, allow_retired=False)
+    if state != "signed-ok":
+        if state == "RETIRED-KEY":
+            print(f"refused: key for {bot} is retired; re-sign with the current key "
+                  "(appended nothing)", file=sys.stderr)
+        else:
+            print("refused: signature is not valid for a key registered to "
+                  f"{bot} (appended nothing)", file=sys.stderr)
         return 12
     if bot_arg and _bot_from(bot_arg) != bot:
         print("refused: entry bot does not match --bot", file=sys.stderr)
@@ -805,7 +1028,7 @@ def cmd_append_signed(d, payload="", on_behalf=False, bot_arg=None):
     return 0
 
 
-def cmd_verify(d, as_json=False):
+def cmd_verify(d, as_json=False, advisory=False):
     if os.path.isdir(d):
         results, counts = _verify_counts(d)
         try:
@@ -822,7 +1045,9 @@ def cmd_verify(d, as_json=False):
             print(f"{label} {state}")
         print(f"summary: {counts['signed-ok']} signed-ok, {counts['unsigned']} unsigned, "
               f"{counts['BAD-SIG']} BAD-SIG")
-    return 0
+    if advisory or not counts["BAD-SIG"]:
+        return 0
+    return 1
 
 
 def cmd_verify_counts_line(d):
@@ -871,8 +1096,16 @@ def _hhmm(ts):
     return dt.strftime("%H:%M") if dt else "--:--"
 
 
+def _safe_text(value):
+    """Render any string safely for terminal output (lone surrogates -> U+FFFD)."""
+    try:
+        return str(value).encode("utf-8", "surrogatepass").decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
 def _one_line(text, limit=110):
-    return " / ".join(str(text).replace("\r", "").splitlines()).strip()[:limit]
+    return " / ".join(_safe_text(text).replace("\r", "").splitlines()).strip()[:limit]
 
 
 # ---------------------------------------------------------------- commands
@@ -893,14 +1126,14 @@ def cmd_active(d, bot, channel=None, handoff=None, ts=None, since=None,
             if handoff:
                 _append_jsonl(_path(d, "timeline.jsonl"), _seal(d, {
                     "ts": _iso(now), "bot": prev, "kind": "handoff",
-                    "text": _clean_handoff(handoff)}, prev))
+                    "text": _clean_handoff(handoff)}, prev, require_signed=False))
             _append_jsonl(_path(d, "timeline.jsonl"), _seal(d, {
                 "ts": _iso(now), "bot": bot, "kind": "token",
-                "text": f"token {prev} -> {bot}"}, bot))
+                "text": f"token {prev} -> {bot}"}, bot, require_signed=False))
         elif handoff:
             _append_jsonl(_path(d, "timeline.jsonl"), _seal(d, {
                 "ts": _iso(now), "bot": bot, "kind": "handoff",
-                "text": _clean_handoff(handoff)}, bot))
+                "text": _clean_handoff(handoff)}, bot, require_signed=False))
         since_val = act.get("since") if (holder == bot and act.get("since")) else _iso(now)
         if since is not None:
             if _parse(since) is None:
@@ -1190,7 +1423,7 @@ def cmd_brief(d, bot_arg=None):
     else:
         lines = [f"Jarvis brief {now.strftime('%Y-%m-%d')} {now.strftime('%H:%M')}Z | "
                  f"token: none | stale: none", "open claims: none"]
-    print("\n".join(lines))
+    print("\n".join(_safe_text(line) for line in lines))
     return 0
 
 
@@ -1288,15 +1521,30 @@ def _build_parser():
     kg = sub.add_parser("keygen", help="generate this bot's Ed25519 key and publish its public key")
     kg.add_argument("bot", nargs="?", choices=BOTS, default=None)
 
-    rk = sub.add_parser("register-key", help="register a bot's public key (base64/hex or '-' for stdin)")
+    rk = sub.add_parser("register-key",
+                        help="register a bot's public key with a proof-of-possession signature")
     rk.add_argument("bot", choices=BOTS)
     rk.add_argument("pub", nargs="?", default=None)
+    rk.add_argument("--sig", default=None,
+                    help="base64 Ed25519 signature by the new key over "
+                         "'zc-register-key:<bot>:<fp>' (or ':challenge')")
+    rk.add_argument("--challenge", default=None,
+                    help="optional nonce included in the signed registration message")
 
-    rot = sub.add_parser("rotate-key", help="rotate this bot's key; old key is retired, not deleted")
+    rot = sub.add_parser("rotate-key",
+                         help="rotate this bot's key (signed by the current key); old key is retired")
     rot.add_argument("bot", nargs="?", choices=BOTS, default=None)
+    rot.add_argument("--new-pub", default=None,
+                     help="new public key held elsewhere (requires --sig by the current key)")
+    rot.add_argument("--sig", default=None,
+                     help="base64 Ed25519 signature by the current key over "
+                          "'zc-rotate-key:<bot>:<old_fp>:<new_fp>'")
 
-    v = sub.add_parser("verify", help="verify signatures on the ledger (advisory)")
+    v = sub.add_parser("verify",
+                       help="verify ledger signatures (exit 1 when any BAD-SIG; --advisory for report-only)")
     v.add_argument("--json", action="store_true", dest="as_json")
+    v.add_argument("--advisory", action="store_true",
+                   help="report only: exit 0 even when BAD-SIG entries are present")
 
     sg = sub.add_parser("sign", help="print a signed entry for a write command; does not write")
     sg.add_argument("entry_args", nargs=argparse.REMAINDER)
@@ -1365,11 +1613,12 @@ def main(argv=None):
         if args.cmd == "keygen":
             return cmd_keygen(d, args.bot)
         if args.cmd == "register-key":
-            return cmd_register_key(d, args.bot, args.pub)
+            return cmd_register_key(d, args.bot, args.pub, sig=args.sig,
+                                    challenge=args.challenge)
         if args.cmd == "rotate-key":
-            return cmd_rotate_key(d, args.bot)
+            return cmd_rotate_key(d, args.bot, new_pub_arg=args.new_pub, sig=args.sig)
         if args.cmd == "verify":
-            return cmd_verify(d, as_json=args.as_json)
+            return cmd_verify(d, as_json=args.as_json, advisory=args.advisory)
         if args.cmd == "sign":
             return cmd_sign(d, args.entry_args, bot_arg=args.bot)
         if args.cmd == "append-signed":
