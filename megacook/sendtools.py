@@ -38,7 +38,18 @@ def is_send_tool(name, configured=None) -> bool:
     if not isinstance(name, str) or not name.strip():
         return False
     patterns = configured or DEFAULT_SEND_TOOL_PATTERNS
-    return any(isinstance(p, str) and pattern_match(name, p) for p in patterns)
+    # Namespaced / prefixed tool names (slack_send_message, mcp__slack__send_message)
+    # must not bypass the pattern list: match the full name, the tail after the last
+    # "__" separator, and bare patterns as substrings of the tail.
+    tail = _norm(name).split("__")[-1]
+    for p in patterns:
+        if not isinstance(p, str):
+            continue
+        if pattern_match(name, p) or pattern_match(tail, p):
+            return True
+        if "*" not in p and pattern_match(tail, "*" + _norm(p) + "*"):
+            return True
+    return False
 
 
 def tool_names_from_message(message) -> list[str]:
@@ -96,9 +107,19 @@ def request_has_send_tools(body, patterns) -> bool:
 
 
 def _walk_all(obj, path):
-    """Return every case-insensitive match for a dotted path."""
+    """Return every case-insensitive match for a dotted path, walking lists."""
     parts = path.split(".")
-    current = [obj]
+
+    def flatten(items):
+        out = []
+        for item in items:
+            if isinstance(item, (list, tuple)):
+                out.extend(flatten(item))
+            else:
+                out.append(item)
+        return out
+
+    current = flatten([obj])
     for part in parts:
         nxt = []
         want = part.lower()
@@ -107,7 +128,7 @@ def _walk_all(obj, path):
                 for key, value in cur.items():
                     if isinstance(key, str) and key.lower() == want:
                         nxt.append(value)
-        current = nxt
+        current = flatten(nxt)
         if not current:
             return []
     return current
@@ -291,11 +312,24 @@ def assemble_tool_calls(chunks) -> list[dict]:
 
 
 def event_has_tool_calls(event: bytes) -> bool:
-    try:
-        text = event.decode("utf-8")
-    except UnicodeDecodeError:
+    obj, done = parse_sse_obj(event)
+    if done:
         return False
-    return "tool_calls" in text or "function_call" in text
+    if obj is None:
+        # Unparseable data: keep the raw substring guard as a fail-closed fallback.
+        try:
+            text = event.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        return "tool_calls" in text or "function_call" in text
+    for choice in obj.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        for key in ("delta", "message"):
+            part = choice.get(key)
+            if isinstance(part, dict) and (part.get("tool_calls") or part.get("function_call")):
+                return True
+    return False
 
 
 def parse_sse_obj(event: bytes):

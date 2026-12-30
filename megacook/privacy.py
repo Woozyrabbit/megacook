@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -67,7 +68,31 @@ def message_texts(messages) -> list[str]:
                     texts.append(part["text"])
                 elif isinstance(part, str):
                     texts.append(part)
+        calls = msg.get("tool_calls")
+        if isinstance(calls, list):
+            for call in calls:
+                fn = call.get("function") if isinstance(call, dict) and isinstance(call.get("function"), dict) else {}
+                if isinstance(fn.get("name"), str):
+                    texts.append(fn["name"])
+                if isinstance(fn.get("arguments"), str):
+                    texts.append(fn["arguments"])
+        fn = msg.get("function_call")
+        if isinstance(fn, dict):
+            if isinstance(fn.get("name"), str):
+                texts.append(fn["name"])
+            if isinstance(fn.get("arguments"), str):
+                texts.append(fn["arguments"])
     return texts
+
+
+def tools_text(tools) -> str:
+    """Serialised client tool schemas (names, descriptions, parameters)."""
+    if not tools:
+        return ""
+    try:
+        return json.dumps(tools, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return str(tools)
 
 
 def tagged_private(body, headers) -> bool:
@@ -91,6 +116,10 @@ def tagged_private(body, headers) -> bool:
 def content_private(body, cfg) -> bool:
     sec = cfg.get("security") or {}
     texts = message_texts(body.get("messages") if isinstance(body, dict) else None)
+    if isinstance(body, dict):
+        arm = tools_text(body.get("tools"))
+        if arm:
+            texts.append(arm)
     blob = "\n".join(texts)
     lowered = blob.lower()
     try:
@@ -226,6 +255,10 @@ def redact_messages(messages, terms, patterns=None):
     if (not terms and not patterns) or not isinstance(messages, list):
         return messages
     terms = terms or []
+
+    def clean(s):
+        return redact_patterns(redact_text(s, terms), patterns)
+
     out = []
     for msg in messages:
         if not isinstance(msg, dict):
@@ -234,22 +267,66 @@ def redact_messages(messages, terms, patterns=None):
         item = dict(msg)
         content = item.get("content")
         if isinstance(content, str):
-            item["content"] = redact_patterns(redact_text(content, terms), patterns)
+            item["content"] = clean(content)
         elif isinstance(content, list):
             parts = []
             for part in content:
                 if isinstance(part, dict):
                     p = dict(part)
                     if isinstance(p.get("text"), str):
-                        p["text"] = redact_patterns(redact_text(p["text"], terms), patterns)
+                        p["text"] = clean(p["text"])
                     parts.append(p)
                 elif isinstance(part, str):
-                    parts.append(redact_patterns(redact_text(part, terms), patterns))
+                    parts.append(clean(part))
                 else:
                     parts.append(part)
             item["content"] = parts
+        calls = item.get("tool_calls")
+        if isinstance(calls, list):
+            new_calls = []
+            for call in calls:
+                if isinstance(call, dict):
+                    c = dict(call)
+                    fn = c.get("function")
+                    if isinstance(fn, dict):
+                        f = dict(fn)
+                        if isinstance(f.get("arguments"), str):
+                            f["arguments"] = clean(f["arguments"])
+                        c["function"] = f
+                    new_calls.append(c)
+                else:
+                    new_calls.append(call)
+            item["tool_calls"] = new_calls
+        fn = item.get("function_call")
+        if isinstance(fn, dict):
+            f = dict(fn)
+            if isinstance(f.get("arguments"), str):
+                f["arguments"] = clean(f["arguments"])
+            item["function_call"] = f
         out.append(item)
     return out
+
+
+def redact_tools(tools, terms, patterns=None):
+    """Redact denylist terms from client tool schemas (descriptions, defaults...)."""
+    if (not terms and not patterns) or not isinstance(tools, list):
+        return tools
+
+    def clean(s):
+        return redact_patterns(redact_text(s, terms), patterns)
+
+    def walk(value):
+        if isinstance(value, str):
+            return clean(value)
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        if isinstance(value, dict):
+            # Never rewrite tool/field names or type keywords: they are dispatch keys.
+            skip = {"name", "type", "format", "pattern"}
+            return {k: (v if k in skip else walk(v)) for k, v in value.items()}
+        return value
+
+    return walk(tools)
 
 
 def kill_switch_on(cfg) -> bool:

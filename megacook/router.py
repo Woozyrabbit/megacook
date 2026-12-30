@@ -16,7 +16,7 @@ from .cache import Inflight, ResponseCache, cache_key, cache_opt_out
 from .config import ConfigError, check_free
 from .privacy import (
     agent_identity, classify_trust, content_source_label, kill_switch_on, load_denylist,
-    no_personal_context_ok, personal_source_markers, redact_messages,
+    no_personal_context_ok, personal_source_markers, redact_messages, redact_tools,
 )
 from .routing import classify_task, order_for_task, provider_allows
 from .sendtools import (
@@ -647,6 +647,8 @@ class Router:
             if isinstance(pattern, str) and pattern and pattern not in patterns:
                 patterns.append(pattern)
         work["messages"] = redact_messages(work["messages"], terms, patterns)
+        if work.get("tools"):
+            work["tools"] = redact_tools(work["tools"], terms, patterns)
         if trust == "private":
             allowed = set(self.cfg.get("security", {}).get("private_providers") or [])
             candidates = [(p, m) for p, m in candidates if p in allowed]
@@ -683,6 +685,9 @@ class Router:
             content_source_label(body, headers),
             ",".join(sorted(personal_source_markers(body, headers))),
             "1" if no_personal_context_ok(body, headers, self.cfg, trust) else "0",
+            str(role or ""),
+            str(task_id or ""),
+            str(session or ""),
         ])
         if use_cache:
             ckey = cache_key(work, agent, trust, gate)
