@@ -1,6 +1,6 @@
 # Council scoreboard roll-up
 
-Generated 2026-12-30T06:30:12Z · 6 tasks scored (8 scoreboard rows)
+Generated 2026-12-30T07:19:51Z · 6 tasks scored (8 scoreboard rows)
 
 ## Win rate
 - Council 0 · solo 0 · ties 6

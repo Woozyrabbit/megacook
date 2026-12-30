@@ -32,8 +32,27 @@ One append-only JSON line per scored task, no personal data:
   agrees with the evidence
 - `score` (`solo`, `council` = survived claims / total claims), `time_s`,
   `calls_used`, `winner` (`council` / `solo` / `tie`)
+- `call_meta` — per role (`solo`, `proposer`, `falsifier`, `arbiter`, `grader`):
+  configured model, `served_by` (the model the transport reports it actually
+  served, when it reports one), transport, `finish_reason`, usage, `ok`/`error`.
+  `served_by` is also surfaced as a role map; `served_by_mismatches` lists any
+  role whose reported `served_by` differs from the configured model id (a silent
+  fallback is visible, not misattributed). `grader.served_by` repeats the
+  grader's value.
 - `council` — proposer answer, falsifier verdict/issues, whether the arbiter changed
   the proposal
+- Rows 1–5 predate `call_meta`/`served_by` and carry `legacy: true` plus a
+  `legacy_reason`; they were written by an earlier working copy and are not
+  reproducible by the committed runner. Rows with `call_meta` are reproducible.
+
+Grading isolation: the answer's repaired Python function is executed in a
+child process (`python -I`) with a minimal cwd and a scrubbed environment
+(no inherited provider keys; `HOME`/`TMPDIR` point at a throwaway directory).
+The Node grade runs use the same scrubbed environment in a temporary workdir.
+Before scoring, `scoreboard.jsonl`, `rollup.json` and `rollup.md` are
+snapshotted; if an answer changes any of them (or a verifier crashes / returns
+`ok: false`), the files are restored and the row is refused rather than
+recorded as a wrong answer.
 
 ## The tasks
 
@@ -96,7 +115,9 @@ Override any role with `--solo-model`, `--proposer-model`, `--falsifier-model`,
 
 Six tasks scored end to end (`council/scoreboard.jsonl`, 8 rows: b01 and b02 were
 re-run once after the falsifier's 1500-token cap cut its reply off empty; the roll-up
-uses the latest row per task). Result: **6 ties — solo 1.0 and council 1.0 on every
+uses the latest row per task). Rows 1–5 were written before `call_meta` was
+recorded and are marked `legacy: true`; rows 6–8 record `call_meta` (without
+`served_by`, which was added in the review-fix branch). Result: **6 ties — solo 1.0 and council 1.0 on every
 task.** The task set is at ceiling for the solo model: nothing separated the arms, so
 the roll-up routes every type to `hold`, marks the arbiter and falsifier as not (yet)
 earning their calls, and keeps only the blind grader (it agreed with the evidence on

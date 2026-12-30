@@ -53,6 +53,39 @@ def _clip(text, n=1200):
     return text if len(text) <= n else text[:n] + f"...[{len(text) - n} more chars]"
 
 
+CALL_ROLES = ("solo", "proposer", "falsifier", "arbiter", "grader")
+
+
+def _call_meta(r):
+    """Per-role call provenance stored in the scoreboard row."""
+    return {
+        "model": r.get("model"),
+        "served_by": r.get("served_by"),
+        "transport": r.get("transport"),
+        "finish_reason": r.get("finish_reason"),
+        "usage": r.get("usage"),
+        "ok": r.get("ok"),
+        "error": r.get("error"),
+    }
+
+
+def _served_by_matches(configured, served_by):
+    """Does the model that actually answered match the configured model id?
+
+    Returns None when the transport did not report served_by (unknown, not a
+    proven mismatch), else True/False.
+    """
+    if served_by is None:
+        return None
+    s = str(served_by).strip()
+    candidates = {configured}
+    if configured.startswith("go/"):
+        candidates.add(configured[3:])
+    elif configured.startswith("local/"):
+        candidates.add(configured[6:])
+    return s in candidates
+
+
 def solo_messages(task):
     return [{"role": "user", "content":
              task["prompt"] + "\n\n" + task["answer_hint"] + "\n" + ANSWER_ONLY}]
@@ -157,8 +190,7 @@ def run_task(task, client, models=None, run_id="run", scorer=verify.verify,
     calls["solo"] += r.get("attempts", 1)
     times["solo"] += r.get("seconds", 0.0)
     raw["solo"] = _clip(r.get("content", "") if r.get("ok") else (r.get("error") or ""))
-    meta["solo"] = {"finish_reason": r.get("finish_reason"), "usage": r.get("usage"),
-                    "ok": r.get("ok"), "error": r.get("error")}
+    meta["solo"] = _call_meta(r)
     solo_answer, solo_err = (common.parse_json_answer(r["content"], _required_keys(task))
                              if r.get("ok") else (None, r.get("error") or "call failed"))
 
@@ -168,8 +200,7 @@ def run_task(task, client, models=None, run_id="run", scorer=verify.verify,
     calls["council"] += rp.get("attempts", 1)
     times["council"] += rp.get("seconds", 0.0)
     raw["proposer"] = _clip(rp.get("content", "") if rp.get("ok") else (rp.get("error") or ""))
-    meta["proposer"] = {"finish_reason": rp.get("finish_reason"), "usage": rp.get("usage"),
-                        "ok": rp.get("ok"), "error": rp.get("error")}
+    meta["proposer"] = _call_meta(rp)
     proposal, prop_err = (common.parse_json_answer(rp["content"], _required_keys(task))
                           if rp.get("ok") else (None, rp.get("error") or "call failed"))
     proposal = proposal or {}
@@ -179,8 +210,7 @@ def run_task(task, client, models=None, run_id="run", scorer=verify.verify,
     calls["council"] += rf.get("attempts", 1)
     times["council"] += rf.get("seconds", 0.0)
     raw["falsifier"] = _clip(rf.get("content", "") if rf.get("ok") else (rf.get("error") or ""))
-    meta["falsifier"] = {"finish_reason": rf.get("finish_reason"), "usage": rf.get("usage"),
-                         "ok": rf.get("ok"), "error": rf.get("error")}
+    meta["falsifier"] = _call_meta(rf)
     critique, crit_err = (common.parse_json_answer(rf["content"], ("verdict",))
                           if rf.get("ok") else (None, rf.get("error") or "call failed"))
     critique = critique or {"verdict": None, "issues": [], "suggested_answer": None}
@@ -191,24 +221,35 @@ def run_task(task, client, models=None, run_id="run", scorer=verify.verify,
     calls["council"] += ra.get("attempts", 1)
     times["council"] += ra.get("seconds", 0.0)
     raw["arbiter"] = _clip(ra.get("content", "") if ra.get("ok") else (ra.get("error") or ""))
-    meta["arbiter"] = {"finish_reason": ra.get("finish_reason"), "usage": ra.get("usage"),
-                       "ok": ra.get("ok"), "error": ra.get("error")}
+    meta["arbiter"] = _call_meta(ra)
     council_answer, council_err = (common.parse_json_answer(ra["content"], _required_keys(task))
                                    if ra.get("ok") else (None, ra.get("error") or "call failed"))
 
     # ---- programmatic evidence (authoritative)
+    # Snapshot protected artifacts first: no answer (or code it injects) may
+    # rewrite the scoreboard or roll-up while it is being graded.
+    snap = verify.snapshot_protected()
     ver = {}
     for arm, ans, err in (("solo", solo_answer, solo_err), ("council", council_answer, council_err)):
         if ans is None:
-            ver[arm] = {"ok": False, "error": f"answer not usable: {err}", "score": 0.0,
-                        "passed": False, "claims": [], "evidence_summary": ""}
+            ver[arm] = {"ok": True, "error": None, "score": 0.0,
+                        "passed": False, "claims": [],
+                        "evidence_summary": f"no usable answer: {err}"}
         else:
             ver[arm] = scorer(task, ans)
     if proposal:
         ver["proposal"] = scorer(task, proposal)
     else:
-        ver["proposal"] = {"ok": False, "error": "no proposal answer", "score": 0.0,
-                           "passed": False, "claims": [], "evidence_summary": ""}
+        ver["proposal"] = {"ok": True, "error": None, "score": 0.0,
+                           "passed": False, "claims": [],
+                           "evidence_summary": "no usable proposal answer"}
+    verify.check_protected(snap)
+    failed = [arm for arm in ("solo", "council", "proposal")
+              if ver[arm].get("ok") is False]
+    if failed:
+        detail = {arm: ver[arm].get("error") for arm in failed}
+        raise verify.VerifyError(
+            f"verifier failed for {', '.join(failed)}; refusing to record the row: {detail}")
 
     # ---- blind grader (opinion only; never sets the score)
     bmap = blind_map(run_id, tid)
@@ -222,8 +263,7 @@ def run_task(task, client, models=None, run_id="run", scorer=verify.verify,
     calls["grader"] += rg.get("attempts", 1)
     times["grader"] += rg.get("seconds", 0.0)
     raw["grader"] = _clip(rg.get("content", "") if rg.get("ok") else (rg.get("error") or ""))
-    meta["grader"] = {"finish_reason": rg.get("finish_reason"), "usage": rg.get("usage"),
-                      "ok": rg.get("ok"), "error": rg.get("error")}
+    meta["grader"] = _call_meta(rg)
     grader_out, grader_err = (common.parse_json_answer(rg["content"], ("winner",))
                               if rg.get("ok") else (None, rg.get("error") or "call failed"))
 
@@ -246,6 +286,14 @@ def run_task(task, client, models=None, run_id="run", scorer=verify.verify,
     ka, kb = verify.answer_key(task, solo_answer), verify.answer_key(task, council_answer)
     agree = ka is not None and kb is not None and ka == kb
 
+    served_by = {role: meta.get(role, {}).get("served_by") for role in CALL_ROLES}
+    served_by_mismatches = {}
+    for role in CALL_ROLES:
+        configured = models.get(role)
+        served = meta.get(role, {}).get("served_by")
+        if configured and _served_by_matches(configured, served) is False:
+            served_by_mismatches[role] = {"configured": configured, "served_by": served}
+
     record.update({
         "answers": {"solo": solo_answer, "council": council_answer},
         "parse_errors": {"solo": solo_err if not solo_answer else None,
@@ -255,6 +303,8 @@ def run_task(task, client, models=None, run_id="run", scorer=verify.verify,
                          "grader": grader_err if not grader_out else None},
         "raw": raw,
         "call_meta": meta,
+        "served_by": served_by,
+        "served_by_mismatches": served_by_mismatches,
         "council": {
             "proposer": proposal,
             "falsifier": {"verdict": critique.get("verdict"), "issues": critique.get("issues"),
@@ -265,6 +315,7 @@ def run_task(task, client, models=None, run_id="run", scorer=verify.verify,
         "verification": ver,
         "grader": {
             "model": models["grader"],
+            "served_by": meta["grader"].get("served_by"),
             "blind": bmap,
             "raw": grader_out,
             "winner_arm": grader_winner_arm,
@@ -285,6 +336,9 @@ def run_task(task, client, models=None, run_id="run", scorer=verify.verify,
         print(f"[{tid}] winner={winner} score solo={scores['solo']} council={scores['council']} "
               f"agree={agree} grader_agrees={record['grader']['agrees_with_evidence']} "
               f"calls={record['calls_used']['total']} time={record['time_s']['total']}s")
+        if served_by_mismatches:
+            print(f"[{tid}] WARNING served_by mismatch: "
+                  f"{json.dumps(served_by_mismatches, ensure_ascii=False)}")
     return record
 
 
@@ -357,6 +411,10 @@ def main(argv=None):
             print(str(e), file=sys.stderr)
             rc = 3
             break
+        except verify.VerifyError as e:
+            print(f"[{t['id']}] verification failed; row not recorded: {e}", file=sys.stderr)
+            rc = 4
+            continue
         if uses_router:
             remaining = client.router.openrouter_remaining()
             if remaining is not None:
