@@ -1,5 +1,18 @@
 # megacook
 
+> **North star.** "It can be used on anything and any rig, and it gets shit DONE, very
+> fast, as fast as the resources you give it."
+>
+> Every change is judged against four criteria:
+>
+> - **Any rig** — one-command install on any Linux/Mac/WSL; auto-detects CPU/RAM/GPU/VRAM
+>   and available keys, sets worker counts and local-model use. Raspberry Pi to big server.
+> - **Any task** — research, docs, data jobs, sign-up-free automations and builds through
+>   the same pipeline: spec, DAG, parallel workers, verify, prove.
+> - **As fast as the resources allow** — scales up to the hardware and the free quotas,
+>   and scales down safely with brakes.
+> - **Gets it DONE** — nothing counts without proof; the eval harness keeps score rising.
+
 A small, **free-only** local LLM router and quota-aware worker autoscaler for Linux.
 It puts one OpenAI-compatible endpoint on `127.0.0.1:8787` in front of several free
 provider tiers and decides how many local agent workers the machine can afford to run.
