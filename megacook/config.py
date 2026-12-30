@@ -12,6 +12,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from .privacy import DEFAULT_PRIVATE_PATTERNS
+
 DEFAULT_TEMPLATE = Path(__file__).with_name("config.toml")
 
 # Built-in providers: only these documented official endpoints may receive provider credentials.
@@ -565,13 +567,7 @@ def validate(cfg: dict) -> dict:
                 raise ConfigError(f"security.private_providers: unknown provider {name}")
             if name in ("cohere", "zai") or providers[name].get("no_personal_context") is True:
                 raise ConfigError(f"security.private_providers: {name} cannot receive private requests")
-        sec.setdefault("private_patterns", [
-            r"\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b",
-            r"\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b",
-            r"(?:\+?\d[\d\s().-]{8,}\d)",
-            r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
-            r"\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b",
-        ])
+        sec.setdefault("private_patterns", list(DEFAULT_PRIVATE_PATTERNS))
         if not isinstance(sec["private_patterns"], list) or any(not isinstance(x, str) or not x for x in sec["private_patterns"]):
             raise ConfigError("security.private_patterns must be an array of non-empty regex strings")
         sec.setdefault("redact_denylist", [])

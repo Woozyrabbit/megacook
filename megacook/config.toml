@@ -312,7 +312,7 @@ private_markers = []
 private_patterns = [
   '\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b',
   '\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b',
-  '(?:\+?\d[\d\s().-]{8,}\d)',
+  '(?<![\w+])(?:\+44[\s.-]?(?:\(0\)[\s.-]?)?|\(?0)[1-9](?:[\s().-]*\d){9}(?!\w)',
   '\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b',
   '\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b',
 ]
