@@ -39,6 +39,73 @@ class VerifyError(RuntimeError):
     """The grader could not run (never silently scored as a failed answer)."""
 
 
+# Artifacts an untrusted answer must never be able to change while it is graded.
+PROTECTED_PATHS = (
+    common.SCOREBOARD,
+    common.COUNCIL_DIR / "rollup.json",
+    common.COUNCIL_DIR / "rollup.md",
+)
+
+
+def snapshot_protected(paths=None):
+    """Capture the bytes of scoreboard/rollup files before running an answer."""
+    snap = {}
+    for p in (PROTECTED_PATHS if paths is None else paths):
+        p = Path(p)
+        try:
+            snap[str(p)] = p.read_bytes()
+        except FileNotFoundError:
+            snap[str(p)] = None
+    return snap
+
+
+def check_protected(snapshot):
+    """Restore and report any protected artifact changed since the snapshot."""
+    changed = []
+    for raw, original in snapshot.items():
+        p = Path(raw)
+        current = p.read_bytes() if p.exists() else None
+        if current != original:
+            changed.append(raw)
+            if original is None:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(original)
+    if changed:
+        raise VerifyError("untrusted answer modified protected artifact(s), restored: "
+                          + ", ".join(changed))
+
+
+def _scrubbed_env(home, extra=None, path_extra=None):
+    """Minimal environment for subprocesses that run untrusted model code.
+
+    Built from scratch so provider keys (or any other parent secret) are never
+    inherited. HOME/TMPDIR point at a throwaway directory and cwd is the caller's
+    minimal temp dir; no PYTHONPATH or user site is visible.
+    """
+    path = "/usr/local/bin:/usr/bin:/bin"
+    if path_extra:
+        path = os.pathsep.join([str(path_extra), path])
+    env = {
+        "PATH": path,
+        "HOME": str(home),
+        "TMPDIR": str(home),
+        "TEMP": str(home),
+        "TMP": str(home),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    for k, v in (extra or {}).items():
+        env[str(k)] = str(v)
+    return env
+
+
 # --------------------------------------------------------------------------
 # single-line edit (b01, b02)
 
@@ -116,9 +183,7 @@ def verify_bug_js_tests(task, answer):
             return _result(claims, f"edit rejected: {e}")
         src.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
-        env = dict(os.environ)
-        env.pop("PYTHONPATH", None)
-        env.update(p.get("env") or {})
+        env = _scrubbed_env(tmp, extra=p.get("env"), path_extra=Path(node).parent)
         env["EVAL_WORKDIR"] = str(wd)
 
         base = subprocess.run([node, "--test", "--test-reporter=tap", "tests"], cwd=wd, env=env,
@@ -135,8 +200,8 @@ def verify_bug_js_tests(task, answer):
         for c in p["claims"]:
             names = c.get("tests") or []
             ok = bool(names) and all(n in passed for n in names) and not gbad
-            detail = "ok" if ok else ("missing/failed: " + ", ".join(
-                n for n in names if n not in passed) or "test output")
+            detail = "ok" if ok else ("missing/failed: " + (
+                ", ".join(n for n in names if n not in passed) or "test output"))
             claims.append({
                 "claim": c["claim"],
                 "survived": ok,
@@ -191,6 +256,91 @@ def _day_window_checks(fn, checks):
     return out
 
 
+_B02_RUNNER = r'''
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+
+def main():
+    src_path, checks_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+    with open(src_path, encoding="utf-8") as f:
+        src = f.read()
+    with open(checks_path, encoding="utf-8") as f:
+        checks = json.load(f)
+    ns = {"datetime": datetime, "timedelta": timedelta, "ZoneInfo": ZoneInfo,
+          "timezone": timezone}
+    try:
+        exec(compile(src, "candidate.py", "exec"), ns)
+        fn = ns["day_window"]
+        if not callable(fn):
+            raise TypeError("day_window is not callable")
+    except Exception as e:
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump({"load_error": f"{type(e).__name__}: {e}", "results": []}, f)
+        return
+    results = []
+    for ch in checks:
+        now = datetime.fromisoformat(ch["now"]).timestamp()
+        try:
+            start, end = fn(now, ch["tz"], ch["reset"])
+            err = None
+        except Exception as e:
+            start = end = None
+            err = f"{type(e).__name__}: {e}"
+        ok = True
+        detail = []
+        if err:
+            ok = False
+            detail.append(err)
+        else:
+            if "start_iso" in ch:
+                want = datetime.fromisoformat(ch["start_iso"]).timestamp()
+                if abs(start - want) > 1:
+                    ok = False
+                    detail.append("start=%s want %s" % (
+                        datetime.fromtimestamp(start, timezone.utc).isoformat(),
+                        ch["start_iso"]))
+            if "duration_s" in ch and abs((end - start) - ch["duration_s"]) > 1:
+                ok = False
+                detail.append("duration=%.0fs want %ss" % (end - start, ch["duration_s"]))
+            if ch.get("contains_now") and not (start <= now < end):
+                ok = False
+                detail.append("window does not contain now")
+        results.append({"ok": ok, "detail": "; ".join(detail) if detail else "ok"})
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump({"load_error": None, "results": results}, f)
+
+
+main()
+'''
+
+
+def _run_b02_subprocess(new_lines, checks):
+    """Execute the candidate function in an isolated child with a scrubbed env."""
+    with tempfile.TemporaryDirectory(prefix="council-b02-") as tmp:
+        d = Path(tmp)
+        src = d / "candidate.py"
+        checks_path = d / "checks.json"
+        runner = d / "runner.py"
+        out = d / "result.json"
+        src.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        checks_path.write_text(json.dumps(checks), encoding="utf-8")
+        runner.write_text(_B02_RUNNER, encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(runner), str(src), str(checks_path), str(out)],
+            cwd=d, env=_scrubbed_env(d), capture_output=True, text=True, timeout=30)
+        try:
+            data = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            tail = (proc.stderr or proc.stdout or f"exit={proc.returncode}")[:400]
+            raise VerifyError(f"behaviour subprocess produced no result: {tail}")
+        return data
+
+
 def verify_bug_py_behaviour(task, answer):
     p = task["verify"]["params"]
     snippet = p["snippet"].splitlines()
@@ -201,24 +351,33 @@ def verify_bug_py_behaviour(task, answer):
                   for c in p["checks"]]
         return _result(claims, f"edit rejected: {e}")
 
-    ns = {"datetime": datetime, "timedelta": timedelta, "ZoneInfo": ZoneInfo, "timezone": timezone}
     try:
-        exec("\n".join(new_lines) + "\n", ns)  # noqa: S102 - repairing a pure stdlib function
-        fn = ns["day_window"]
-        if not callable(fn):
-            raise TypeError("day_window is not callable")
-        results = _day_window_checks(fn, p["checks"])
-    except Exception as e:  # noqa: BLE001
+        data = _run_b02_subprocess(new_lines, p["checks"])
+    except subprocess.TimeoutExpired:
         claims = [{"claim": c["claim"], "survived": False,
-                   "evidence": f"edited function failed to load: {type(e).__name__}: {e}"}
+                   "evidence": f"{c['desc']}: candidate timed out in the behaviour subprocess"}
                   for c in p["checks"]]
-        return _result(claims, f"edited function failed to load: {type(e).__name__}: {e}")
+        return _result(claims, "behaviour subprocess timed out")
 
-    claims = [{"claim": ch["claim"], "survived": ok,
-               "evidence": f"{ch['desc']}: {detail}"} for ch, ok, detail in results]
-    green = sum(1 for _, ok, _ in results if ok)
+    load_error = data.get("load_error")
+    if load_error:
+        claims = [{"claim": c["claim"], "survived": False,
+                   "evidence": f"edited function failed to load: {load_error}"}
+                  for c in p["checks"]]
+        return _result(claims, f"edited function failed to load: {load_error}")
+
+    raw_results = data.get("results")
+    if not isinstance(raw_results, list) or len(raw_results) != len(p["checks"]):
+        raise VerifyError("behaviour subprocess returned malformed results")
+    claims = []
+    for ch, res in zip(p["checks"], raw_results):
+        ok = bool(res.get("ok")) if isinstance(res, dict) else False
+        detail = res.get("detail", "") if isinstance(res, dict) else ""
+        claims.append({"claim": ch["claim"], "survived": ok,
+                       "evidence": f"{ch['desc']}: {detail}"})
+    green = sum(1 for c in claims if c["survived"])
     return _result(claims, f"edited line {info['line_number']} ({info['matched_by']}); "
-                           f"{green}/{len(results)} behavioural checks pass")
+                           f"{green}/{len(claims)} behavioural checks pass")
 
 
 # --------------------------------------------------------------------------
@@ -358,6 +517,40 @@ def _norm_set(value):
     return {re.sub(r"[^a-z0-9]", "", str(x).lower()) for x in value if str(x).strip()}
 
 
+def _int_tokens(text):
+    return {int(m.replace(",", "").replace("_", "")) for m in re.findall(r"\d[\d,_]*", text)}
+
+
+def _check_fact_anchor(fact, doc):
+    """Require the fact's anchor in the doc AND the expected value to agree with it.
+
+    Mirrors the doc text so a task edit that drifts away from its anchor (or a
+    wording edit that keeps an anchor but changes the number) fails loudly
+    instead of silently scoring against stale hardcoded truth.
+    """
+    key = fact.get("key")
+    anchor = fact.get("anchor")
+    if not isinstance(anchor, str) or not anchor:
+        raise VerifyError(f"fact {key!r} has no anchor")
+    if anchor not in doc:
+        raise VerifyError(f"source document changed: anchor for {key} missing: {anchor!r}")
+    op = fact.get("op")
+    exp = fact.get("expect")
+    if op == "eq_int":
+        if isinstance(exp, bool) or not isinstance(exp, int) or exp not in _int_tokens(anchor):
+            raise VerifyError(f"anchor/expected mismatch for {key}: expected {exp!r} not in anchor {anchor!r}")
+    elif op == "contains_ci":
+        if not isinstance(exp, str) or exp.lower() not in anchor.lower():
+            raise VerifyError(f"anchor/expected mismatch for {key}: expected {exp!r} not in anchor {anchor!r}")
+    elif op == "set_eq":
+        norm_anchor = re.sub(r"[^a-z0-9]", "", anchor.lower())
+        vals = _norm_set(exp)
+        if not vals or any(v not in norm_anchor for v in vals):
+            raise VerifyError(f"anchor/expected mismatch for {key}: expected {exp!r} not in anchor {anchor!r}")
+    else:
+        raise VerifyError(f"unknown fact op {op}")
+
+
 def verify_doc_facts(task, answer):
     p = task["verify"]["params"]
     doc_path = common.REPO_ROOT / p["doc"]
@@ -367,6 +560,8 @@ def verify_doc_facts(task, answer):
     missing = [a for a in p["anchors"] if a not in doc]
     if missing:
         raise VerifyError(f"source document changed: anchors missing {missing}")
+    for fact in p["facts"]:
+        _check_fact_anchor(fact, doc)
 
     claims = []
     for fact in p["facts"]:
@@ -420,24 +615,29 @@ def _result(claims, summary):
 
 
 def verify(task, answer):
-    """Run the task's programmatic verifier. Never raises for a bad answer."""
-    if answer is None:
-        fn = VERIFIERS[task["verify"]["kind"]]
-        # still run the verifier: it reports each claim as failed against an empty answer
-        try:
-            return fn(task, {})
-        except VerifyError as e:
-            return {"ok": False, "error": str(e), "score": 0.0, "passed": False,
-                    "claims": [], "evidence_summary": ""}
+    """Run the task's programmatic verifier. Never raises for a bad answer.
+
+    Protected artifacts (scoreboard/rollup) are snapshotted before the verifier
+    runs and restored if the untrusted answer changed them; any change turns the
+    result into ok=False so the harness refuses to record it.
+    """
     fn = VERIFIERS[task["verify"]["kind"]]
+    snap = snapshot_protected()
     try:
-        return fn(task, answer)
+        # for an empty answer still run the verifier: each claim fails against {}
+        res = fn(task, {} if answer is None else answer)
+    except VerifyError as e:
+        res = {"ok": False, "error": str(e), "score": 0.0, "passed": False,
+               "claims": [], "evidence_summary": ""}
+    except Exception as e:  # noqa: BLE001 - verifier crash is a grader error, never a pass
+        res = {"ok": False, "error": f"{type(e).__name__}: {e}", "score": 0.0, "passed": False,
+               "claims": [], "evidence_summary": ""}
+    try:
+        check_protected(snap)
     except VerifyError as e:
         return {"ok": False, "error": str(e), "score": 0.0, "passed": False,
                 "claims": [], "evidence_summary": ""}
-    except Exception as e:  # noqa: BLE001 - verifier crash is a grader error, never a pass
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "score": 0.0, "passed": False,
-                "claims": [], "evidence_summary": ""}
+    return res
 
 
 # --------------------------------------------------------------------------
@@ -467,12 +667,32 @@ def answer_key(task, answer):
             return ("rank",) + tuple(
                 round(float(answer.get(m)), 3) for m in models) + (str(answer.get("winner")),)
         if kind == "doc_facts":
+            facts = task["verify"]["params"]["facts"]
+            roots = {f["key"].split(".")[0] for f in facts}
+            if any(root not in answer for root in roots):
+                return None
             parts = []
-            for f in task["verify"]["params"]["facts"]:
+            for f in facts:
                 v = _dig(answer, f["key"])
-                if isinstance(v, list):
-                    v = sorted(str(x).lower() for x in v)
-                parts.append((f["key"], str(v).lower().strip()))
+                if v is None:
+                    return None
+                if f["op"] == "eq_int":
+                    if isinstance(v, bool):
+                        return None
+                    try:
+                        v = int(str(v).strip().replace(",", "").replace("_", ""))
+                    except (TypeError, ValueError):
+                        return None
+                elif f["op"] == "contains_ci":
+                    if not isinstance(v, str) or not v.strip():
+                        return None
+                    v = v.strip().lower()
+                elif f["op"] == "set_eq":
+                    norm = _norm_set(v)
+                    if not norm:
+                        return None
+                    v = tuple(sorted(norm))
+                parts.append((f["key"], v))
             return ("facts",) + tuple(parts)
     except Exception:  # noqa: BLE001
         return None
