@@ -157,6 +157,8 @@ def test_min_output_tokens_must_not_exceed_cap(cfg):
 SK = "sk" + "-" + "proj-" + "A1b2C3d4E5f6G7h8I9j0K1l2"
 GHP = "ghp" + "_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 BEARER = "abcdefghij" + "klmnopqrst" + "uvwx1234"
+JWT = ("eyJ" + "hbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+       + "dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk")
 
 BLOCKED = [
     "OPENAI_API_KEY=" + SK,
@@ -165,6 +167,11 @@ BLOCKED = [
     'api_key = "s3cr3tvalue123"',
     "password: hunter2secret",
     "my NHS number is 943 476 5919",
+    # NI number, compact and spaced (review follow-up)
+    "my NI is AB123456C",
+    "NI no AB 12 34 56 C",
+    # bare JWT with no Bearer prefix (assembled so no token-shaped literal sits in the repo)
+    "here is the token " + JWT,
     "sort code 12-34-56 account 12345678",
     "acct: 00123456789",
     "GB29 NWBK 6016 1331 9268 19",

@@ -162,6 +162,11 @@ TRAINING_BLOCK_PATTERNS = (
     r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b",
     r"\bAKIA[0-9A-Z]{16}\b",
     r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}",
+    # Bare JWT (three base64url parts, header starting eyJ) — credential-bearing even
+    # without a "Bearer" prefix.
+    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+    # National Insurance numbers: compact AB123456C and the spaced AB 12 34 56 C.
+    r"\b[A-CEGHJ-PR-TW-Z]{2}(?:\s?\d{2}){3}\s?[A-D]\b",
     r"(?i)\b(?:api[ _-]?key|access[ _-]?token|auth[ _-]?token|secret[ _-]?key|"
     r"client[ _-]?secret|password|passwd|passphrase)\b\s*(?:[:=]|is)\s*"
     r"[\"']?[A-Za-z0-9_!@#$%^&*+=/-]{6,}",
