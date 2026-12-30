@@ -320,9 +320,13 @@ def parse_events(stdout: str) -> dict:
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 cost += float(value)
         elif kind == "error":
-            err = event.get("error")
-            if isinstance(err, dict):
-                err = err.get("message") or err.get("name") or json.dumps(err)[:200]
+            err_raw = event.get("error")
+            if isinstance(err_raw, dict):
+                data = err_raw.get("data") if isinstance(err_raw.get("data"), dict) else {}
+                err = err_raw.get("message") or data.get("message") \
+                    or err_raw.get("name") or json.dumps(err_raw)[:200]
+            else:
+                err = err_raw
             errors.append(str(err)[:400])
         if session is None and event.get("sessionID"):
             session = str(event["sessionID"])
@@ -330,6 +334,51 @@ def parse_events(stdout: str) -> dict:
         tokens["total"] = tokens["input"] + tokens["output"]
     return {"text": "\n".join(parts).strip(), "tokens": tokens, "cost": cost,
             "session_id": session, "errors": errors, "steps": steps}
+
+
+def _rate_limit_line(line: str) -> str | None:
+    """Return the error text if one streamed output line reports a rate limit.
+
+    ``opencode run --format json`` emits one JSON event per stdout line; only
+    ``error`` events are inspected there, because a successful answer may
+    legitimately mention "usage limit" in its text and must not be aborted.
+    Non-JSON lines (opencode's stderr log lines, plain CLI errors) are matched
+    directly.
+    """
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if stripped.startswith("{"):
+        try:
+            event = json.loads(stripped)
+        except ValueError:
+            event = None
+        if isinstance(event, dict):
+            if event.get("type") != "error":
+                return None
+            blob = json.dumps(event)
+            return blob[:400] if RATE_LIMIT_RE.search(blob) else None
+    return stripped[:400] if RATE_LIMIT_RE.search(stripped) else None
+
+
+def _has_rate_limit(out: str, err: str) -> bool:
+    """True if any completed stream line (or stderr) reports a rate limit."""
+    for chunk in (out, err):
+        for line in (chunk or "").splitlines():
+            if _rate_limit_line(line) is not None:
+                return True
+    return False
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """SIGKILL a worker process and every child in its process group."""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except OSError:  # pragma: no cover - already gone
+            pass
 
 
 def sandbox_argv(opencode_bin: str, inner: list[str], workdir, *, home=None,
@@ -431,29 +480,83 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
                             seconds=round(time.monotonic() - t0, 3),
                             error=f"cannot start opencode: {e}", started=started)
     timed_out = False
-    out = err = ""
+    rate_limit_abort = False
+    abort_state: dict[str, str | None] = {"error": None}
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    watch = threading.Event()
+
+    def _pump(stream, chunks: list[str]) -> None:
+        try:
+            for line in iter(stream.readline, ""):
+                chunks.append(line)
+                if not watch.is_set():
+                    hit = _rate_limit_line(line)
+                    if hit is not None and abort_state["error"] is None:
+                        abort_state["error"] = hit
+                        watch.set()
+        except (OSError, ValueError):  # stream closed during shutdown
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:  # pragma: no cover - defensive
+                pass
+
+    # Pipeline stdout/stderr live instead of waiting for process exit: on a
+    # "Free usage limit reached" refusal opencode logs the error (stderr) and
+    # emits an error event (stdout), then can hang forever.  The pool must see
+    # the rate limit immediately to cool down, not after job_timeout_seconds.
+    readers = [
+        threading.Thread(target=_pump, args=(proc.stdout, out_chunks), daemon=True),
+        threading.Thread(target=_pump, args=(proc.stderr, err_chunks), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    deadline = time.monotonic() + max(0.0, timeout)
+    rc: int | None = None
     try:
-        out, err = proc.communicate(timeout=timeout)
-        rc = proc.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):  # pragma: no cover - defensive
-            proc.kill()
-        try:
-            out, err = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
-            out, err = "", ""
-        rc = -9
+        while True:
+            if watch.is_set():
+                rate_limit_abort = True
+                _kill_group(proc)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                    pass
+                rc = -9
+                break
+            rc = proc.poll()
+            if rc is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                _kill_group(proc)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                    pass
+                rc = -9
+                break
+            # short wait so a streamed error aborts the child promptly
+            watch.wait(min(remaining, 0.05))
+    finally:
+        join_deadline = time.monotonic() + 5.0
+        for reader in readers:
+            reader.join(timeout=max(0.0, join_deadline - time.monotonic()))
+    out = "".join(out_chunks)
+    err = "".join(err_chunks)
     seconds = round(time.monotonic() - t0, 3)
     parsed = parse_events(out)
     text = parsed["text"]
     combined = f"{out or ''}\n{err or ''}"
-    rate_limited = bool(RATE_LIMIT_RE.search(combined))
+    rate_limited = bool(rate_limit_abort or _has_rate_limit(out, err))
     match = RETRY_AFTER_RE.search(combined)
     retry_after = float(match.group(1)) if match else None
     error = parsed["errors"][0] if parsed["errors"] else None
+    if rate_limit_abort and not error:
+        error = abort_state["error"]
     if timed_out:
         error = f"timeout after {timeout:g}s"
     elif rc != 0 and not error:
