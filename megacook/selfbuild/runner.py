@@ -183,14 +183,36 @@ def prepare_worktree(job: dict, store: JobStore, cfg: BuildConfig) -> Path:
     return wt
 
 
+def test_env(worktree) -> dict:
+    """The environment the test command runs in.
+
+    Deliberately minimal: the tests get no provider keys or tokens (the service
+    loads them from ``~/.config/megacook/env``, and existing tests such as
+    ``test_secgate.py`` assume an empty environment — leaking the keys into
+    pytest makes them fail).  ``TMPDIR`` is pointed at a scratch dir next to the
+    worktree (not ``/tmp``): the sandbox tests run ``bwrap`` with a private
+    ``--tmpfs /tmp``, so a tmp_path under ``/tmp`` does not exist inside it.
+    """
+    env = {}
+    for key in ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LANGUAGE",
+                "TZ", "VIRTUAL_ENV", "PYTHONPATH", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    wt = Path(worktree)
+    tmp = wt.parent / ".testtmp" / wt.name
+    tmp.mkdir(parents=True, exist_ok=True)
+    env["TMPDIR"] = str(tmp)
+    return env
+
+
 def run_tests(worktree, cfg: BuildConfig) -> dict:
     argv = shlex.split(cfg.test_cmd)
     # Stale bytecode: a worker can rewrite a file within the same second and to
     # the same size, and Python then reuses the old .pyc (same mtime + size).
     for cache in Path(worktree).rglob("__pycache__"):
         shutil.rmtree(cache, ignore_errors=True)
-    env = dict(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env = test_env(worktree)
     try:
         proc = subprocess.run(argv, cwd=str(worktree), capture_output=True, text=True,
                               timeout=cfg.test_timeout, stdin=subprocess.DEVNULL, env=env)

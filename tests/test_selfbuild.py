@@ -234,7 +234,10 @@ def test_bwrap_argv_masks_home_and_clears_env(tmp_path):
     assert argv[0] == "bwrap"
     assert ["--ro-bind", "/", "/"] == argv[1:4]
     assert ["--tmpfs", "/home/someone"] == argv[4:6]
-    assert ["--bind", str(work), str(work)] == argv[6:9]
+    assert ["--tmpfs", "/tmp"] == argv[6:8]
+    # the worktree bind comes after the private /tmp, so a worktree under /tmp
+    # (pytest tmp_path) is still visible and writable inside the sandbox
+    assert ["--bind", str(work), str(work)] == argv[8:11]
     assert "--clearenv" in argv and "--unshare-pid" in argv and "--die-with-parent" in argv
     assert "--unshare-net" not in argv  # the model API needs the network
     assert "--setenv" in argv and "HOME" in argv
@@ -354,7 +357,9 @@ def test_command_worker_runs_inside_sandbox(tmp_path):
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
     (home / ".ssh" / "id_rsa").write_text("SECRET")
-    script = tmp_path / "worker.py"
+    # the worker script lives inside the bound worktree: only that directory
+    # (and the read-only system) exists inside the sandbox
+    script = work / "worker.py"
     script.write_text(
         "import os, pathlib\n"
         "seen = pathlib.Path(os.environ['HOME'], '.ssh', 'id_rsa').exists()\n"
@@ -393,6 +398,41 @@ def test_failure_signature_falls_back_to_summary_line():
     sig = failure_signature("Traceback...\n3 passed, 2 failed in 0.1s\n")
     assert "2 failed" in sig["text"]
     assert failure_signature("")["text"] == "empty-output"
+
+
+def test_test_env_scrubs_secrets_and_keeps_tmp_off_system_tmp(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-secret")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-secret")
+    monkeypatch.setenv("GH_TOKEN", "gh-secret")
+    monkeypatch.setenv("TMPDIR", "/tmp")
+    wt = tmp_path / "worktrees" / "sb-x"
+    wt.mkdir(parents=True)
+    env = runner.test_env(wt)
+    assert "CLOUDFLARE_API_TOKEN" not in env and "NVIDIA_API_KEY" not in env
+    assert "GH_TOKEN" not in env
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert env["TMPDIR"] == str(wt.parent / ".testtmp" / "sb-x")
+    assert Path(env["TMPDIR"]).is_dir()
+    assert env["TMPDIR"] != "/tmp"
+    assert Path(env["TMPDIR"]).parent.name == ".testtmp"  # next to the worktree, never /tmp itself
+
+
+def test_run_tests_hides_service_secrets_from_pytest(repo, fake_bin, tmp_path, monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-secret")
+    monkeypatch.setenv("TMPDIR", "/tmp")
+    wt = tmp_path / "wt-env"
+    (wt / "tests").mkdir(parents=True)
+    expected_tmp = str(wt.parent / ".testtmp" / "wt-env")
+    (wt / "tests" / "test_envprobe.py").write_text(
+        "import os\n\n\n"
+        "def test_clean_env():\n"
+        "    assert 'CLOUDFLARE_API_TOKEN' not in os.environ\n"
+        f"    assert os.environ['TMPDIR'] == {expected_tmp!r}\n",
+        encoding="utf-8",
+    )
+    cfg = make_cfg(repo, fake_bin, tmp_path, test_cmd=f"{sys.executable} -m pytest -q")
+    result = runner.run_tests(wt, cfg)
+    assert result["ok"] is True, result["output_tail"]
 
 
 # --------------------------------------------------------------------------- happy path and failures

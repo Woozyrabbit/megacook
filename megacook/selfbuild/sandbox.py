@@ -69,6 +69,10 @@ def bwrap_argv(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap"
         bwrap,
         "--ro-bind", "/", "/",
         "--tmpfs", str(home_path),
+        # The private /tmp comes *before* the worktree bind: if the worktree
+        # lives under /tmp (pytest's tmp_path, a dev run), the explicit bind
+        # must win over the blanket tmpfs.
+        "--tmpfs", "/tmp",
         "--bind", str(work), str(work),
     ]
     for item in ro_files:
@@ -78,7 +82,6 @@ def bwrap_argv(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap"
             src, dest = Path(item), str(item)
         argv += ["--ro-bind", str(src), str(dest)]
     argv += [
-        "--tmpfs", "/tmp",
         "--dev", "/dev",
         "--proc", "/proc",
         "--unshare-pid",
