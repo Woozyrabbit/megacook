@@ -207,7 +207,12 @@ unparseable queue line — is **parked** in the dead-letter file
 job id, retry count, failure reason and attempt summary. `GET /v1/status`
 exposes the parked list under `dead_letter` (`file`, `count`, and the 20 newest
 `items` — job id, retries, reason, failed_at, models; never the prompt or the
-job payload).
+job payload). An unreadable or corrupt dead-letter file is surfaced (the status
+block carries `count: null` and an `error`) rather than looking empty. Move one
+parked job back onto the queue with its retry state reset via
+`megacook opencode requeue <job-id>` (`WorkerPool.requeue_dead_letter`). The
+queue, dead-letter and jobs JSONL files are written `0600` because they carry
+prompt and error text.
 
 To let the autoscaler size the opencode pool, use the plugin adapter:
 
