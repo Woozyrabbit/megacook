@@ -11,6 +11,7 @@ dependencies = []
 
 [project.scripts]
 megacook = "megacook.cli:main"
+zc = "megacook.zc:main"
 
 [tool.setuptools]
 packages = ["megacook"]

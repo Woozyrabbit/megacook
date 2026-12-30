@@ -26,6 +26,8 @@ from .sendtools import (
 from .config import load as load_config, provider_allowed
 from .store import model_key
 from .untrusted import wrap_tool_messages
+from .store import day_window
+from . import zc as jarvis_zc
 
 log = logging.getLogger("megacook")
 
@@ -984,6 +986,7 @@ class Router:
             "rate_limits": self.store.rate_limit_summary(),
             "prefix": self.store.prefix_summary(),
             "cache": self.cache.snapshot(),
+            "jarvis": jarvis_zc.snapshot(),
         }
 
     def status_report(self):
