@@ -1,0 +1,167 @@
+"""bubblewrap sandbox for build workers.
+
+A build worker is an LLM agent that edits files and runs commands inside a git
+worktree.  It must not be able to read the rig's secrets, so it runs under
+``bwrap`` with:
+
+* the whole filesystem mounted **read-only**,
+* a **tmpfs over $HOME** — so ``~/.ssh``, ``~/.config/gh``, the Gmail token,
+  ``~/.config/megacook/env``, browser profiles and the ``zc`` keys simply do
+  not exist inside the sandbox,
+* a **tmpfs over /run** — so the user D-Bus socket (``/run/user/<uid>/bus``),
+  the system bus (``/run/dbus``) and systemd's control paths do not exist: a
+  read-only mount alone does not stop ``connect()`` to a unix socket, and a
+  worker on the user bus could ask ``systemd-run --user`` to start a transient
+  unit *outside* bwrap with the real ``$HOME``.  Only the systemd-resolved
+  directory is re-bound read-only when ``/etc/resolv.conf`` points into /run,
+  so the model API host still resolves,
+* only the job worktree bound **read-write** (plus a private ``/tmp``),
+* the worker binary and its own credential file re-bound read-only after the
+  tmpfs, because the model call needs them,
+* a clean environment (PATH, HOME, LANG, TMPDIR only — no inherited tokens),
+* user/IPC/UTS namespaces unshared and ``--die-with-parent`` so a killed
+  service takes its worker down with it.
+
+Network stays on: the model API is remote.  Nothing here grants the worker
+GitHub, Gmail, SSH or zc access — the GitHub push/PR step runs *outside* the
+sandbox, after the worker has finished.
+
+``bwrap_argv`` is a pure function (tested without running bwrap); ``probe``
+runs a real sandbox control check.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+# Environment a sandboxed worker is allowed to see.  Everything else
+# (OPENCODE_GO_API_KEY, HERMES_*, BIGZ_*, GH_*, AWS_*, ...) is dropped.
+SANDBOX_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+
+class SandboxError(RuntimeError):
+    """The sandbox could not be built or the worker binary is missing."""
+
+
+def opencode_realpath(binary: str = "opencode") -> Path:
+    """Resolve the opencode executable to the real file a bind mount needs."""
+    found = shutil.which(binary) or binary
+    path = Path(found).expanduser()
+    if not path.exists():
+        raise SandboxError(f"worker binary not found: {binary!r}")
+    return path.resolve()
+
+
+def default_auth_file(home=None) -> Path:
+    base = Path(home) if home else Path.home()
+    return base / ".local" / "share" / "opencode" / "auth.json"
+
+
+def bwrap_argv(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap",
+               path: str = SANDBOX_PATH, env=None) -> list[str]:
+    """Build the ``bwrap`` argv that runs ``command`` inside the sandbox.
+
+    ``ro_files`` are ``(source, dest)`` pairs (or bare paths) re-bound
+    read-only *after* $HOME is masked — used for the worker binary and its own
+    credential file.  ``home`` defaults to the real home directory so the
+    default is the restrictive one.
+    """
+    if not command:
+        raise SandboxError("empty sandbox command")
+    home_path = Path(home or Path.home())
+    work = Path(workdir).expanduser().resolve()
+    argv = [
+        bwrap,
+        "--ro-bind", "/", "/",
+        "--tmpfs", str(home_path),
+        # A read-only / does not block connect() to a unix socket.  /run/user
+        # holds the user D-Bus socket; reaching it lets a worker ask
+        # systemd-run --user to start a transient unit *outside* bwrap with the
+        # real $HOME.  /run/dbus is the system bus.  Mask all of /run.
+        "--tmpfs", "/run",
+    ]
+    # systemd-resolved puts resolv.conf under /run; keep only its directory
+    # visible so the worker can still resolve the model API host.
+    try:
+        resolv = Path("/etc/resolv.conf").resolve()
+        if resolv.is_relative_to("/run") and resolv.exists():
+            resolver_dir = resolv.parent
+            argv += ["--ro-bind", str(resolver_dir), str(resolver_dir)]
+    except OSError:
+        pass
+    argv += [
+        # The private /tmp comes *before* the worktree bind: if the worktree
+        # lives under /tmp (pytest's tmp_path, a dev run), the explicit bind
+        # must win over the blanket tmpfs.
+        "--tmpfs", "/tmp",
+        "--bind", str(work), str(work),
+    ]
+    for item in ro_files:
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            src, dest = Path(item[0]), item[1]
+        else:
+            src, dest = Path(item), str(item)
+        argv += ["--ro-bind", str(src), str(dest)]
+    argv += [
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--new-session",
+        "--chdir", str(work),
+        "--clearenv",
+        "--setenv", "PATH", path,
+        "--setenv", "HOME", str(home_path),
+        "--setenv", "TMPDIR", "/tmp",
+        "--setenv", "LANG", os.environ.get("LANG", "C.UTF-8"),
+    ]
+    for key, value in (env or {}).items():
+        if key in ("PATH", "HOME", "TMPDIR", "LANG"):
+            continue
+        argv += ["--setenv", str(key), str(value)]
+    argv += ["--", *[str(part) for part in command]]
+    return argv
+
+
+def sandbox_available(bwrap: str = "bwrap") -> bool:
+    return shutil.which(bwrap) is not None
+
+
+def run_sandboxed(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap",
+                  timeout: float = 60.0) -> subprocess.CompletedProcess:
+    """Run one command inside the sandbox (used for control checks, not workers)."""
+    argv = bwrap_argv(command, workdir=workdir, home=home, ro_files=ro_files, bwrap=bwrap)
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL)
+
+
+def probe(*, workdir, home=None, bwrap: str = "bwrap") -> dict:
+    """Real control check: inside the sandbox $HOME is empty and the worktree is writable.
+
+    Returns ``{"ok": bool, "home_hidden": bool, "worktree_writable": bool, ...}``.
+    """
+    home_path = Path(home or Path.home())
+    secret = home_path / ".ssh" / "id_ed25519"
+    script = (
+        "set -u; "
+        f"if [ -e {str(secret)!r} ]; then echo HOME_VISIBLE; else echo HOME_HIDDEN; fi; "
+        f"touch {str(Path(workdir) / '.sb-write-probe')!r} && echo WT_WRITABLE"
+    )
+    if not sandbox_available(bwrap):
+        return {"ok": False, "error": "bwrap not installed"}
+    proc = run_sandboxed(["/bin/sh", "-c", script], workdir=workdir, home=home_path, bwrap=bwrap)
+    out = (proc.stdout or "").strip()
+    home_hidden = "HOME_HIDDEN" in out
+    writable = "WT_WRITABLE" in out
+    return {
+        "ok": bool(proc.returncode == 0 and home_hidden and writable),
+        "home_hidden": home_hidden,
+        "worktree_writable": writable,
+        "rc": proc.returncode,
+        "output": out[:400],
+        "stderr": (proc.stderr or "")[:400],
+    }
