@@ -3,9 +3,21 @@
 
 Each job runs one coding engine (openhands | opencode | goose) inside the
 bubblewrap sandbox from sandbox_run.py, in its own git worktree on its own
-branch, with only its model endpoint reachable.  After the engine stops the crew
-runs the job's `done_check` (a shell command, e.g. the test suite), commits the
-worktree, and optionally pushes + opens a DRAFT PR for Sentinel review.
+branch, with only its model endpoint reachable.  After the engine stops:
+
+  * the job's `done_check` runs INSIDE a fresh sandbox (never on the host as
+    zenith — the worker had rw on the worktree, so the check command or the
+    tests it runs may be attacker-controlled);
+  * the worktree's `.git` pointer is validated against the admin dir git
+    created for it (a worker could repoint it at a fake gitdir with hooks or
+    core.fsmonitor);
+  * host-side git status/add/commit/push run with core.hooksPath=/dev/null,
+    core.fsmonitor=false and commit.gpgsign=false;
+  * commits land on the job branch, and with --pr + `open_pr` the branch is
+    pushed and a DRAFT PR is opened for Sentinel review.
+
+Branches named `main`/`master` or equal to the job's `base` are refused before
+any worktree, commit or push happens.
 
 Usage:
   crew.py run --jobs jobs.json [--parallel 5] [--out results.json] [--no-pr]
@@ -48,6 +60,11 @@ sys.path.insert(0, str(CREW))
 from sandbox_run import run_sandbox  # noqa: E402
 from crew_worker import engine_spec  # noqa: E402
 
+PROTECTED_BRANCHES = ("main", "master")
+# applied to every host-side git invocation in a worker-owned worktree
+GIT_SAFE = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+            "-c", "commit.gpgsign=false")
+
 
 def sh(cmd, cwd=None, env=None, timeout=120, check=False):
     e = None
@@ -62,6 +79,66 @@ def sh(cmd, cwd=None, env=None, timeout=120, check=False):
     return p
 
 
+def validate_branch(branch: str, base: str) -> str:
+    """Refuse protected branches (main/master) and branch == base."""
+    b = (branch or "").strip()
+    if not b:
+        raise ValueError("branch must not be empty")
+    if b in PROTECTED_BRANCHES or b == (base or "").strip():
+        raise ValueError(
+            f"refusing to use branch {b!r}: protected branch or equal to base {base!r}")
+    return b
+
+
+def safe_git(wt: Path, *argv: str, timeout: float = 60, env: dict | None = None):
+    """Host-side git in a worker-owned worktree with hooks/fsmonitor disabled."""
+    return sh(["git", "-C", str(wt), *GIT_SAFE, *argv], timeout=timeout, env=env)
+
+
+def worktree_gitdir_pointer(wt: Path) -> Path:
+    """Resolve <wt>/.git as a plain pointer file (no symlink, no junk)."""
+    ptr = Path(wt) / ".git"
+    if ptr.is_symlink() or not ptr.is_file():
+        raise RuntimeError(f"refusing worktree: {ptr} is not a regular .git pointer file")
+    lines = ptr.read_text(encoding="utf-8", errors="replace").splitlines()
+    if not lines or not lines[0].startswith("gitdir:"):
+        raise RuntimeError(f"refusing worktree: {ptr} has no gitdir: pointer")
+    raw = lines[0][len("gitdir:"):].strip()
+    if not raw:
+        raise RuntimeError(f"refusing worktree: {ptr} has an empty gitdir pointer")
+    gd = Path(raw)
+    if not gd.is_absolute():
+        gd = Path(wt) / gd
+    if not gd.is_dir():
+        raise RuntimeError(f"refusing worktree: gitdir {gd} does not exist")
+    return gd.resolve()
+
+
+def validate_worktree_gitdir(wt: Path, expected: Path, common_dir: Path) -> Path:
+    """Prove the worktree still points at the admin dir git created for it."""
+    gd = worktree_gitdir_pointer(wt)
+    exp = expected.resolve()
+    common = common_dir.resolve()
+    if gd != exp:
+        raise RuntimeError(f"refusing worktree: .git points at {gd}, expected {exp}")
+    if gd.parent.name != "worktrees" or gd.parent.parent != common:
+        raise RuntimeError(
+            f"refusing worktree: gitdir {gd} is not under {common / 'worktrees'}")
+    return gd
+
+
+def _resolve_worktree_admin(repo: str, wt: Path):
+    """Return (common_git_dir, expected_worktree_gitdir) for a fresh worktree."""
+    cg = sh(["git", "-C", repo, "rev-parse", "--path-format=absolute",
+             "--git-common-dir"], timeout=60)
+    if cg.returncode != 0:
+        raise RuntimeError(f"cannot resolve repo common git dir: {cg.stderr[-300:]}")
+    eg = sh(["git", "-C", str(wt), "rev-parse", "--absolute-git-dir"], timeout=60)
+    if eg.returncode != 0:
+        raise RuntimeError(f"cannot resolve worktree gitdir: {eg.stderr[-300:]}")
+    return Path(cg.stdout.strip()).resolve(), Path(eg.stdout.strip()).resolve()
+
+
 def run_job(job: dict, args) -> dict:
     jid = job["id"]
     repo = str(Path(job.get("repo") or args.repo).resolve())
@@ -72,16 +149,30 @@ def run_job(job: dict, args) -> dict:
     timeout = job.get("timeout", args.timeout)
     res = {"id": jid, "engine": engine, "model": model, "branch": branch, "repo": repo,
            "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    try:
+        branch = validate_branch(branch, base)
+    except ValueError as e:
+        res["error"] = str(e)
+        res["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return res
     wt = Path(args.worktree_root) / jid
     if wt.exists():
         res["error"] = f"worktree dir exists: {wt}"
         return res
     wt.parent.mkdir(parents=True, exist_ok=True)
-    p = sh(["git", "-C", repo, "worktree", "add", "-B", branch, str(wt), base], timeout=120)
+    p = sh(["git", "-C", repo, *GIT_SAFE, "worktree", "add", "-B", branch, str(wt), base],
+           timeout=120)
     if p.returncode != 0:
         res["error"] = f"git worktree add failed: {p.stderr[-500:]}"
         return res
     res["worktree"] = str(wt)
+    try:
+        common_dir, expected_gd = _resolve_worktree_admin(repo, wt)
+        validate_worktree_gitdir(wt, expected_gd, common_dir)
+    except RuntimeError as e:
+        res["error"] = str(e)
+        res["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return res
 
     if job.get("prompt_file"):
         prompt = Path(job["prompt_file"]).read_text(encoding="utf-8")
@@ -96,54 +187,85 @@ def run_job(job: dict, args) -> dict:
     res.update({"rc": meta["rc"], "timed_out": meta["timed_out"], "seconds": meta["seconds"],
                 "log": log_path, "sandbox_run": meta["run_dir"], "allowed": allow})
 
-    # done check on the host worktree
+    # done check INSIDE a fresh sandbox: the worktree is worker-writable, so the
+    # check command and anything it runs must never execute as zenith on the host.
     dc = job.get("done_check")
     if dc:
-        d = sh(dc, cwd=str(wt), timeout=job.get("done_check_timeout", 300))
-        res["done_check"] = {"cmd": dc, "rc": d.returncode,
-                             "tail": ((d.stdout or "") + "\n" + (d.stderr or ""))[-800:]}
+        dc_timeout = job.get("done_check_timeout", 300)
+        dc_log = Path(args.log_dir) / f"{jid}.donecheck.log"
+        try:
+            dc_log.unlink()
+        except OSError:
+            pass
+        dc_meta = run_sandbox(
+            str(wt), ["/bin/sh", "-c", dc], allow=[], env={}, timeout=dc_timeout,
+            job_id=f"crew-{jid}-donecheck", quiet=True, log_path=str(dc_log))
+        try:
+            dc_tail = dc_log.read_text(encoding="utf-8", errors="replace")[-800:]
+        except OSError:
+            dc_tail = ""
+        res["done_check"] = {"cmd": dc, "rc": dc_meta["rc"], "tail": dc_tail,
+                             "in_sandbox": True, "sandbox_run": dc_meta["run_dir"]}
     else:
         res["done_check"] = None
 
-    # commit whatever the worker changed
-    st = sh(["git", "-C", str(wt), "status", "--porcelain"], timeout=60)
+    # the worker had rw on the worktree, including its .git pointer file
+    try:
+        validate_worktree_gitdir(wt, expected_gd, common_dir)
+    except RuntimeError as e:
+        res["error"] = str(e)
+        res["changed"] = True
+        res["committed"] = False
+        res["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return res
+
+    # commit whatever the worker changed (hooks + fsmonitor disabled)
+    st = safe_git(wt, "status", "--porcelain", timeout=60)
     changed = bool(st.stdout.strip())
     res["changed"] = changed
     committed = False
     if changed:
-        sh(["git", "-C", str(wt), "add", "-A"], timeout=60)
+        safe_git(wt, "add", "-A", timeout=60)
         title = job.get("pr_title") or f"crew({engine}): {jid}"
-        c = sh(["git", "-C", str(wt), "-c", "user.name=megacook crew",
-                "-c", "user.email=crew@localhost", "commit", "-m", f"{title}\n\nsandboxed {engine} worker ({model or 'default'})"],
-               timeout=120)
+        c = safe_git(wt, "-c", "user.name=megacook crew",
+                     "-c", "user.email=crew@localhost", "commit", "--no-verify",
+                     "-m", f"{title}\n\nsandboxed {engine} worker ({model or 'default'})",
+                     timeout=120)
         committed = c.returncode == 0
         if not committed:
             res["commit_error"] = (c.stderr or "")[-400:]
     res["committed"] = committed
-    ds = sh(["git", "-C", str(wt), "diff", "--stat", f"{base}..HEAD"], timeout=60)
+    ds = safe_git(wt, "diff", "--stat", f"{base}..HEAD", timeout=60)
     res["diffstat"] = (ds.stdout or "").strip()[-800:]
 
-    if changed and committed and job.get("open_pr", args.pr):
-        head = f"{args.head_owner}:{branch}"
-        push = sh(["git", "-C", str(wt), "push", "-u", "origin", branch],
-                  timeout=180, env={"GH_ALLOW_MUTATIONS": "1"})
-        res["pushed"] = push.returncode == 0
-        if not res["pushed"]:
-            res["push_error"] = (push.stderr or "")[-400:]
-        else:
-            title = job.get("pr_title") or f"[crew] {jid}"
-            body = job.get("pr_body") or (
-                f"Opened by the sandboxed coding crew (bubblewrap + allowlisted bridge).\n\n"
-                f"- engine: `{engine}` model `{model or 'default'}`\n"
-                f"- done_check: `{dc or 'n/a'}` rc={res.get('done_check', {}).get('rc') if dc else 'n/a'}\n"
-                f"- sandbox log: `{log_path}`\n\nDraft for Sentinel review; not merged."
-            )
-            pr = sh(["gh", "pr", "create", "--repo", args.upstream, "--base", base,
-                     "--head", head, "--draft", "--title", title, "--body", body], timeout=120)
-            res["pr_url"] = (pr.stdout or "").strip().splitlines()[-1] if pr.returncode == 0 else None
-            if pr.returncode != 0:
-                res["pr_error"] = (pr.stderr or "")[-400:]
     res["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if changed and committed and args.pr and job.get("open_pr", True):
+        try:
+            validate_branch(branch, base)
+            validate_worktree_gitdir(wt, expected_gd, common_dir)
+        except (ValueError, RuntimeError) as e:
+            res["pushed"] = False
+            res["push_error"] = f"refused: {e}"
+        else:
+            head = f"{args.head_owner}:{branch}"
+            push = safe_git(wt, "push", "-u", "origin", branch,
+                            timeout=180, env={"GH_ALLOW_MUTATIONS": "1"})
+            res["pushed"] = push.returncode == 0
+            if not res["pushed"]:
+                res["push_error"] = (push.stderr or "")[-400:]
+            else:
+                title = job.get("pr_title") or f"[crew] {jid}"
+                body = job.get("pr_body") or (
+                    f"Opened by the sandboxed coding crew (bubblewrap + allowlisted bridge).\n\n"
+                    f"- engine: `{engine}` model `{model or 'default'}`\n"
+                    f"- done_check: `{dc or 'n/a'}` rc={res.get('done_check', {}).get('rc') if dc else 'n/a'} (in sandbox)\n"
+                    f"- sandbox log: `{log_path}`\n\nDraft for Sentinel review; not merged."
+                )
+                pr = sh(["gh", "pr", "create", "--repo", args.upstream, "--base", base,
+                         "--head", head, "--draft", "--title", title, "--body", body], timeout=120)
+                res["pr_url"] = (pr.stdout or "").strip().splitlines()[-1] if pr.returncode == 0 else None
+                if pr.returncode != 0:
+                    res["pr_error"] = (pr.stderr or "")[-400:]
     return res
 
 

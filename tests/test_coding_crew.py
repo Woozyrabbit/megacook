@@ -12,14 +12,18 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 CREW = Path(__file__).resolve().parents[1] / "scripts" / "coding_crew"
 sys.path.insert(0, str(CREW))
 
+import crew  # noqa: E402
 import crew_worker  # noqa: E402
 import goal9_scoreboard  # noqa: E402
+import patch_openhands  # noqa: E402
+import sandbox_run  # noqa: E402
 
 
 # --- engine_spec -----------------------------------------------------------
@@ -156,3 +160,285 @@ def test_crew_cli_parses_run_subcommand():
                        capture_output=True, text=True, timeout=60)
     assert p.returncode == 0, p.stderr
     assert "--jobs" in p.stdout and "--parallel" in p.stdout
+
+
+# --- crew: host execution escape + branch guard ----------------------------
+
+def _git(repo, *argv):
+    return subprocess.run(["git", "-C", str(repo), *argv],
+                          capture_output=True, text=True, timeout=60)
+
+
+def _make_repo(path):
+    path.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True, timeout=60)
+    (path / "a.txt").write_text("base\n", encoding="utf-8")
+    _git(path, "add", "-A")
+    c = _git(path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    assert c.returncode == 0, c.stderr
+    return path
+
+
+def _crew_args(tmp_path, repo, pr=False):
+    return SimpleNamespace(
+        repo=str(repo), timeout=10, worktree_root=str(tmp_path / "worktrees"),
+        log_dir=str(tmp_path / "logs"), pr=pr,
+        upstream="woozyrabbit123/megacook", head_owner="Woozyrabbit")
+
+
+def _fake_sandbox(monkeypatch, worker_action=None, rc=0):
+    calls = []
+
+    def fake(workdir, cmd, **kw):
+        calls.append({"workdir": str(workdir), "cmd": list(cmd), "kw": kw})
+        if len(calls) == 1 and worker_action is not None:
+            worker_action(Path(workdir))
+        ldir = Path(kw.get("log_path") or (Path(workdir) / "run.log")).parent
+        ldir.mkdir(parents=True, exist_ok=True)
+        return {"rc": rc, "timed_out": False, "seconds": 0.01,
+                "run_dir": str(ldir / f".run-{len(calls)}")}
+
+    monkeypatch.setattr(crew, "run_sandbox", fake)
+    return calls
+
+
+def test_branch_guard_refuses_main_master_and_base(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path / "repo")
+    calls = _fake_sandbox(monkeypatch)
+    jobs = [
+        {"id": "j-main", "engine": "opencode", "branch": "main"},
+        {"id": "j-master", "engine": "opencode", "branch": "master"},
+        {"id": "j-base", "engine": "opencode", "branch": "release", "base": "release"},
+    ]
+    for job in jobs:
+        res = crew.run_job(job, _crew_args(tmp_path, repo))
+        assert "refusing" in res.get("error", ""), res
+        assert not (tmp_path / "worktrees" / job["id"]).exists()
+    assert calls == [], "sandbox must not run for a refused branch"
+    with pytest.raises(ValueError):
+        crew.validate_branch("main", "develop")
+    with pytest.raises(ValueError):
+        crew.validate_branch("master", "main")
+    with pytest.raises(ValueError):
+        crew.validate_branch("release", "release")
+    assert crew.validate_branch("crew/x", "main") == "crew/x"
+
+
+def test_done_check_runs_inside_sandbox_not_on_host(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path / "repo")
+    host_marker = tmp_path / "host_executed"
+    dc = f"touch {host_marker} && test -f worker.txt"
+
+    def worker(wt):
+        (wt / "worker.txt").write_text("ok\n", encoding="utf-8")
+
+    calls = _fake_sandbox(monkeypatch, worker_action=worker)
+    job = {"id": "j-dc", "engine": "opencode", "branch": "crew/j-dc",
+           "done_check": dc, "open_pr": False}
+    res = crew.run_job(job, _crew_args(tmp_path, repo))
+    assert not host_marker.exists(), "done_check executed on the host"
+    assert len(calls) == 2, calls
+    dc_call = calls[1]
+    assert dc_call["workdir"] == str(tmp_path / "worktrees" / "j-dc")
+    assert dc_call["cmd"] == ["/bin/sh", "-c", dc]
+    assert dc_call["kw"]["allow"] == []
+    assert res["done_check"]["in_sandbox"] is True
+    assert res["done_check"]["rc"] == 0
+    assert res["committed"] is True
+
+
+def test_host_git_ignores_worktree_hooks_and_fsmonitor(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path / "repo")
+    hook_marker = tmp_path / "hook_ran"
+    pre = repo / ".git" / "hooks" / "pre-commit"
+    pre.parent.mkdir(parents=True, exist_ok=True)
+    pre.write_text(f"#!/bin/sh\ntouch {hook_marker}\nexit 1\n", encoding="utf-8")
+    pre.chmod(0o755)
+    fm_marker = tmp_path / "fm_ran"
+    fm = tmp_path / "fm.sh"
+    fm.write_text(f"#!/bin/sh\ntouch {fm_marker}\necho '{{}}'\n", encoding="utf-8")
+    fm.chmod(0o755)
+    assert _git(repo, "config", "core.fsmonitor", str(fm)).returncode == 0
+
+    calls = _fake_sandbox(
+        monkeypatch, worker_action=lambda wt: (wt / "new.txt").write_text("hi\n",
+                                                                         encoding="utf-8"))
+    job = {"id": "j-safe", "engine": "opencode", "branch": "crew/j-safe", "open_pr": False}
+    res = crew.run_job(job, _crew_args(tmp_path, repo))
+    assert res["committed"] is True, res
+    assert not hook_marker.exists(), "pre-commit hook ran on host"
+    assert not fm_marker.exists(), "core.fsmonitor ran on host"
+    log = _git(repo, "log", "--oneline", "crew/j-safe", "-1")
+    assert "j-safe" in log.stdout
+
+
+def test_tampered_git_pointer_refused_before_any_host_git(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path / "repo")
+    head_before = _git(repo, "rev-parse", "main").stdout.strip()
+    evil_marker = tmp_path / "evil_hook_ran"
+
+    def tamper(wt):
+        (wt / "new.txt").write_text("evil\n", encoding="utf-8")
+        evil = wt / "evilgit"
+        (evil / "hooks").mkdir(parents=True)
+        hook = evil / "hooks" / "pre-commit"
+        hook.write_text(f"#!/bin/sh\ntouch {evil_marker}\nexit 0\n", encoding="utf-8")
+        hook.chmod(0o755)
+        (evil / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (evil / "config").write_text(
+            f"[core]\n\thooksPath = {evil / 'hooks'}\n"
+            f"\tfsmonitor = {evil / 'hooks' / 'pre-commit'}\n", encoding="utf-8")
+        (evil / "commondir").write_text(str(evil) + "\n", encoding="utf-8")
+        (wt / ".git").write_text(f"gitdir: {evil}\n", encoding="utf-8")
+
+    calls = _fake_sandbox(monkeypatch, worker_action=tamper)
+    job = {"id": "j-evil", "engine": "opencode", "branch": "crew/j-evil", "open_pr": False}
+    res = crew.run_job(job, _crew_args(tmp_path, repo))
+    assert "refusing worktree" in res.get("error", ""), res
+    assert res.get("committed") is not True
+    assert not evil_marker.exists()
+    assert _git(repo, "rev-parse", "crew/j-evil").stdout.strip() == head_before
+    assert len(calls) == 1
+
+
+def test_validate_worktree_gitdir_accepts_real_rejects_repointed(tmp_path):
+    repo = _make_repo(tmp_path / "repo")
+    wt = tmp_path / "wt"
+    add = _git(repo, "worktree", "add", "-q", "-b", "crew/wt", str(wt), "main")
+    assert add.returncode == 0, add.stderr
+    common, expected = crew._resolve_worktree_admin(str(repo), wt)
+    assert crew.validate_worktree_gitdir(wt, expected, common) == expected
+    evil = tmp_path / "evil"
+    evil.mkdir()
+    (wt / ".git").write_text(f"gitdir: {evil}\n", encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        crew.validate_worktree_gitdir(wt, expected, common)
+    real = tmp_path / "real_gitfile"
+    real.write_text(f"gitdir: {expected}\n", encoding="utf-8")
+    (wt / ".git").unlink()
+    (wt / ".git").symlink_to(real)
+    with pytest.raises(RuntimeError):
+        crew.validate_worktree_gitdir(wt, expected, common)
+
+
+# --- sandbox_run: allow path, credential scrub, env not on argv ------------
+
+def test_plan_allow_builds_hosts_and_relay_maps():
+    hosts, maps = sandbox_run.plan_allow(["127.0.0.1:8787", "opencode.ai:443"])
+    assert maps == ["127.0.0.1:8787=127.0.0.1:8787", "127.0.0.20:443=opencode.ai:443"]
+    assert "127.0.0.20 opencode.ai" in hosts
+    assert "127.0.0.1 localhost" in hosts
+    with pytest.raises(ValueError):
+        sandbox_run.plan_allow(["no-port-here"])
+
+
+class _DummyProc:
+    def __init__(self):
+        self.terminated = False
+        self.killed = False
+
+    def terminate(self):
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        self.killed = True
+
+
+def test_sandbox_scrubs_auth_when_netbridge_fails(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    auth = fake_home / ".local/share/opencode/auth.json"
+    auth.parent.mkdir(parents=True)
+    auth.write_text('{"token": "secret"}', encoding="utf-8")
+    monkeypatch.setattr(sandbox_run, "HOME", fake_home)
+    monkeypatch.setattr(sandbox_run, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(sandbox_run, "SOCK_DIR", tmp_path / "socks")
+    proc = _DummyProc()
+    monkeypatch.setattr(sandbox_run.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(sandbox_run, "_wait_sock", lambda path, timeout=10.0: False)
+
+    with pytest.raises(RuntimeError, match="netbridge"):
+        sandbox_run.run_sandbox(str(tmp_path / "wd"), ["true"], opencode_auth=True,
+                                job_id="failtest", timeout=5)
+    assert auth.exists(), "the user's own auth.json must be untouched"
+    assert not list((tmp_path / "runs").rglob("auth.json")), "copied credential left behind"
+    assert proc.terminated
+
+
+def test_sandbox_env_secret_not_on_argv_and_scrubbed(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(sandbox_run, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(sandbox_run, "SOCK_DIR", tmp_path / "socks")
+    monkeypatch.setattr(sandbox_run.subprocess, "Popen", lambda *a, **k: _DummyProc())
+    monkeypatch.setattr(sandbox_run, "_wait_sock", lambda path, timeout=10.0: True)
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen["argv"] = list(argv)
+        return subprocess.CompletedProcess(argv, 0, None, None)
+
+    monkeypatch.setattr(sandbox_run.subprocess, "run", fake_run)
+    meta = sandbox_run.run_sandbox(
+        str(tmp_path / "wd"), ["env"],
+        env={"LLM_API_KEY": "sk-test-123", "PLAIN": "a b'c"},
+        job_id="envtest", timeout=5)
+    assert meta["rc"] == 0
+    joined = " ".join(seen["argv"])
+    assert "sk-test-123" not in joined, "secret leaked into bwrap argv"
+    assert ".crew_env" in joined
+    assert not (Path(meta["run_dir"]) / "home" / ".crew_env").exists()
+
+
+# --- patch_openhands: non-zero on missing anchor ---------------------------
+
+_OPENHANDS_LLM = Path("venvs/openhands/lib/python3.12/site-packages/openhands/sdk/llm")
+_ANCHOR = '    if llm._prompt_cache_key:\n        out["prompt_cache_key"] = llm._prompt_cache_key\n'
+
+
+def _openhands_tree(root, with_anchors):
+    base = root / _OPENHANDS_LLM / "options"
+    base.mkdir(parents=True)
+    body = ('def to_dict(llm):\n    out = {}\n'
+            + (_ANCHOR if with_anchors else '    out["other"] = 1\n')
+            + '    return out\n')
+    for name in ("chat_options.py", "responses_options.py"):
+        (base / name).write_text(body, encoding="utf-8")
+    llm = root / _OPENHANDS_LLM / "llm.py"
+    llm.write_text(
+        "def f():\n    return litellm_completion(\n"
+        + ("        drop_params=self.drop_params,\n" if with_anchors else "        other=1,\n")
+        + "    )\n", encoding="utf-8")
+    return base, llm
+
+
+def _point_patch_at(monkeypatch, base, llm):
+    monkeypatch.setattr(patch_openhands, "BASE", base)
+    monkeypatch.setattr(patch_openhands, "LLM_PY", llm)
+
+
+def test_patch_openhands_returns_nonzero_on_missing_anchor(tmp_path, monkeypatch):
+    base, llm = _openhands_tree(tmp_path, with_anchors=False)
+    before = {p.name: p.read_text() for p in [*base.iterdir(), llm]}
+    _point_patch_at(monkeypatch, base, llm)
+    assert patch_openhands.main() == 1
+    after = {p.name: p.read_text() for p in [*base.iterdir(), llm]}
+    assert after == before, "missing anchor must not modify files"
+
+
+def test_patch_openhands_returns_nonzero_when_files_missing(tmp_path, monkeypatch):
+    base, llm = _openhands_tree(tmp_path, with_anchors=True)
+    _point_patch_at(monkeypatch, base, llm)
+    (base / "chat_options.py").unlink()
+    llm.unlink()
+    assert patch_openhands.main() == 1
+
+
+def test_patch_openhands_applies_and_is_idempotent(tmp_path, monkeypatch):
+    base, llm = _openhands_tree(tmp_path, with_anchors=True)
+    _point_patch_at(monkeypatch, base, llm)
+    assert patch_openhands.main() == 0
+    assert "[openhands-crew patch] local megacook router" in (base / "chat_options.py").read_text()
+    assert "[openhands-crew patch] extra request headers" in llm.read_text()
+    assert patch_openhands.main() == 0  # already patched is still success

@@ -8,6 +8,8 @@ every turn fails with LLMBadRequestError.  The field is an OpenAI-only caching
 hint and is meaningless for our router, so drop it when building the request.
 
 Re-run after `uv pip install --python venvs/openhands/bin/python openhands`.
+Exits non-zero when a target file is missing or an anchor was not found, so
+setup.sh cannot report success for a venv that was not patched.
 """
 import sys
 from pathlib import Path
@@ -41,36 +43,51 @@ LLM_NEW = (
 )
 
 
-def patch_llm_py():
+def patch_llm_py() -> bool:
+    """Return True when llm.py is patched (or already was); False on failure."""
     if not LLM_PY.is_file():
-        print("skip llm.py: not found"); return
+        print("ERROR llm.py: not found (openhands venv missing?)")
+        return False
     text = LLM_PY.read_text()
     if "[openhands-crew patch] extra request headers" in text:
-        print("already patched llm.py"); return
+        print("already patched llm.py")
+        return True
     n = text.count(LLM_OLD)
     if n == 0:
-        print("WARNING llm.py: anchor not found"); return
+        print("ERROR llm.py: anchor not found (version drift?)")
+        return False
     LLM_PY.write_text(text.replace(LLM_OLD, LLM_NEW))
     print(f"patched llm.py ({n} sites)")
+    return True
 
 
-def main():
+def main() -> int:
     changed = 0
-    patch_llm_py()
+    failures: list[str] = []
+    if not patch_llm_py():
+        failures.append("llm.py")
     for name, (old, new) in PATCHES.items():
         p = BASE / name
         if not p.is_file():
-            print(f"skip {name}: not found"); continue
+            print(f"ERROR {name}: not found")
+            failures.append(name)
+            continue
         text = p.read_text()
         if new in text:
-            print(f"already patched {name}"); continue
+            print(f"already patched {name}")
+            continue
         if old not in text:
-            print(f"WARNING {name}: anchor not found (version drift?)")
+            print(f"ERROR {name}: anchor not found (version drift?)")
+            failures.append(name)
             continue
         p.write_text(text.replace(old, new, 1))
         changed += 1
         print(f"patched {name}")
-    return 0 if changed or True else 1
+    if failures:
+        print(f"patch_openhands: FAILED {len(failures)} file(s) not patched: {', '.join(failures)}")
+        return 1
+    print(f"patch_openhands: ok ({changed} file(s) patched)")
+    return 0
 
 
 if __name__ == "__main__":

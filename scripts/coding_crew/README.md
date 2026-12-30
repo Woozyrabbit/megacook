@@ -23,7 +23,7 @@ for Sentinel review** (never merged here).  Three engines are supported:
 | `netbridge.py` | host side of the allowlisted bridge: unix socket, `host:port` allowlist, logs every ALLOW/DENY |
 | `netrelay.py` | inside-sandbox loopback listeners that tunnel to the bridge; `--map BINDIP:PORT=HOST:PORT` |
 | `crew_worker.py` | eval-harness builder adapter (`run_eval.py --builder ...`): one engine, one workdir, writes builder_meta |
-| `crew.py` | parallel crew runner: jobs.json → worktrees/branches → sandboxed engines → done_check → commit → optional draft PR |
+| `crew.py` | parallel crew runner: jobs.json → worktrees/branches → sandboxed engines → sandboxed done_check → validated gitdir + hooks-disabled commit → optional draft PR |
 | `patch_openhands.py` | post-install patch for the OpenHands CLI venv (see below) |
 | `goal9_scoreboard.py` | turns eval rows into the Goal 9 scoreboard (`goal9-scoreboard.md` + `.jsonl`) |
 | `setup.sh` | reproducible install of the user-space parts (goose, openhands venv, patch) — no sudo |
@@ -46,9 +46,11 @@ Inside a run:
   Result: `opencode.ai:443` works; `127.0.0.1:9222` (Chrome CDP), sshd, other
   host services and arbitrary internet hosts are **unreachable**.
 - The opencode-go `auth.json` is copied into the sandbox HOME for the run only
-  (0600) and scrubbed afterwards.  goose/OpenHands get their key via env (they
-  need it for the same OpenCode Go endpoint); `LLM_API_KEY` is not written to disk
-  inside the sandbox.
+  (0600) and scrubbed in a `finally` block — also when the bridge or bwrap fails
+  to start.  goose/OpenHands get their key via env: env values are **not** on the
+  bwrap argv (no secrets in `ps`); they are written to a 0600 `.crew_env` in the
+  private HOME, which the wrapper sources and deletes before `exec`, and which is
+  scrubbed in the same `finally` block.
 - `--uid 0 --gid 0 --cap-add CAP_NET_BIND_SERVICE`: inside maps to the host uid;
   the single capability lets `netrelay` bind 443 in the sandbox's own netns (it
   can bind nothing on the host).
@@ -82,6 +84,28 @@ then `python3 patch_openhands.py`.  The patch exists because:
 
 Without those two fixes OpenHands fails on its first LLM call against either
 endpoint.  Both patches are local to `venvs/openhands/` (re-run after re-install).
+`patch_openhands.py` exits non-zero when a target file is missing or an anchor is
+not found (version drift), and `setup.sh` aborts instead of printing "done".
+
+## Host-side hardening in `crew.py`
+
+The sandboxed worker has read-write access to its own worktree, so nothing in
+that tree is trusted on the host:
+
+- **`done_check` runs inside a fresh sandbox** (`run_sandbox`, no network), never
+  on the host as the user — a worker could otherwise edit a test or package
+  script that the check executes.
+- **The worktree's `.git` pointer is validated** before any host `git` command:
+  it must be a regular pointer file resolving to the admin dir git created for
+  that worktree under `<common-git-dir>/worktrees/`; a repointed or symlinked
+  `.git` is refused and the job fails.
+- **Host git runs with `-c core.hooksPath=/dev/null -c core.fsmonitor=false
+  -c commit.gpgsign=false`** (and `commit --no-verify`), so repository hooks and
+  fsmonitor commands cannot execute.
+- **Branches `main`/`master` or equal to the job `base` are refused** before any
+  worktree, commit or push.
+- `--no-pr` always wins over a job's `"open_pr": true`; a PR needs both `--pr`
+  and `open_pr` (default true when `--pr` is given).
 
 ## Gotchas (all hit and fixed during bring-up)
 
