@@ -84,6 +84,10 @@ max_identical_requests_per_task = 3
 enabled = true
 max_retries = 2
 max_wait_seconds = 8.0
+# £0 mode: when every free lane is cooling, wait for the soonest one to free up
+# instead of failing the call. 0 = off (fail fast, as before); max 300.
+queue_when_exhausted = false
+queue_max_wait_seconds = 0
 
 # One-time tool-result normalisation (deterministic, idempotent; default off).
 # NOTE: the rewritten content is compacted JSON plus a trailing marker line, so it is

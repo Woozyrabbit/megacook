@@ -167,7 +167,7 @@ def make_server(router, port=None):
             # Avoid logging request URLs, headers, prompts or credentials.
             pass
 
-        def send_json(self, status, obj, selected=None):
+        def send_json(self, status, obj, selected=None, extra_headers=None):
             data = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -182,6 +182,10 @@ def make_server(router, port=None):
                 self.send_header("X-Megacook-Trust", flags["trust"])
             if flags.get("cache"):
                 self.send_header("X-Megacook-Cache", flags["cache"])
+            if flags.get("queued_seconds"):
+                self.send_header("X-Megacook-Queued-Seconds", str(flags["queued_seconds"]))
+            for name, value in (extra_headers or {}).items():
+                self.send_header(name, str(value))
             self.end_headers()
             self.wfile.write(data)
 
@@ -209,8 +213,13 @@ def make_server(router, port=None):
             self.wfile.write(data)
 
         def error(self, e):
-            self.send_json(e.status, {"error": {
-                "message": str(e), "type": "megacook_error", "code": e.code}})
+            payload = {"error": {"message": str(e), "type": "megacook_error", "code": e.code}}
+            extra = None
+            retry_after = getattr(e, "retry_after", None)
+            if e.code == "free_lanes_exhausted_queued" and retry_after:
+                payload["retry_after"] = retry_after
+                extra = {"Retry-After": retry_after}
+            self.send_json(e.status, payload, extra_headers=extra)
 
         def do_GET(self):
             try:
@@ -315,6 +324,8 @@ def make_server(router, port=None):
                 flags = getattr(router, "last_flags", {}) or {}
                 if flags.get("trust"):
                     self.send_header("X-Megacook-Trust", flags["trust"])
+                if flags.get("queued_seconds"):
+                    self.send_header("X-Megacook-Queued-Seconds", str(flags["queued_seconds"]))
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.close_connection = True

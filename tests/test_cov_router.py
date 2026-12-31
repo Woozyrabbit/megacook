@@ -341,7 +341,8 @@ def test_private_patterns_filter(router, cfg, upstream):
     private_body = {"messages": [{"role": "user", "content": "status of project-omega"}]}
     model, obj = router.complete(private_body)
     assert obj["choices"]
-    assert model.startswith("openrouter/")
+    # Routed on a public free lane (the load spread may pick any free provider).
+    assert model.split("/")[0] in {p for p, _ in router.models() if p != "cohere"}
     sent = json.dumps(upstream.calls[-1]["body"]["messages"])
     assert "project-omega" not in sent
     assert "[REDACTED]" in sent

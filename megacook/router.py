@@ -46,10 +46,11 @@ IGNORED = {"model", "user", "metadata", "store", "cache"}
 
 
 class RequestError(Exception):
-    def __init__(self, status, message, code="invalid_request"):
+    def __init__(self, status, message, code="invalid_request", retry_after=None):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.retry_after = retry_after
 
 
 class UpstreamError(Exception):
@@ -479,6 +480,7 @@ class Router:
         self.rand = rand
         self.sleep = sleep
         self._local = threading.local()
+        self._spread_index = 0
         # Guards publication of cfg and derived state (slots/cache limits) and
         # paired reads of them. Re-entrant so reload_config can be called while
         # the lock is held by the same thread.
@@ -618,6 +620,74 @@ class Router:
         if self.model_trains(provider, mid) and not training_data_ok(body, headers, self.cfg, trust):
             return "training_data_refused"
         return None
+
+    def _spread(self, candidates, task):
+        """Rotate the leading equal-priority group of free candidates.
+
+        A bounded, deterministic (in-process counter) spread so one free
+        provider's per-minute limit is not hit first by every auto request.
+        Only the leading run of candidates that share the same availability /
+        demotion tier and the same task-preference status is rotated, so task
+        preference, adaptive health and the failover tail keep their order.
+        Explicit-model requests never reach here.
+        """
+        if len(candidates) < 2:
+            return candidates
+        routing = self.cfg.get("routing") or {}
+        prefer = set()
+        if routing.get("enabled", True):
+            prefer = set((routing.get("prefer") or {}).get(task) or [])
+        adaptive = (self.cfg.get("adaptive") or {}).get("enabled", True)
+        health = self.store.provider_health([p for p, _ in candidates]) if adaptive else {}
+
+        def tier(pair):
+            provider, mid = pair
+            demoted = 1 if (health.get(provider) or {}).get("demoted") else 0
+            available = 0 if self.store.status(provider, mid)["available"] else 1
+            return (available, demoted)
+
+        first_pref = f"{candidates[0][0]}/{candidates[0][1]}" in prefer
+        first_tier = tier(candidates[0])
+        head = 0
+        for pair in candidates:
+            if tier(pair) != first_tier:
+                break
+            if (f"{pair[0]}/{pair[1]}" in prefer) != first_pref:
+                break
+            head += 1
+        if head < 2:
+            return candidates
+        shift = self._spread_index % head
+        self._spread_index = (self._spread_index + 1) % head
+        return candidates[shift:head] + candidates[:shift] + candidates[head:]
+
+    def _queue_bound(self, headers):
+        """Longest wait (seconds) this request may spend queued for a free lane.
+
+        0 means never queue (the default). Queueing is enabled by
+        ``[retry] queue_when_exhausted = true`` and/or a per-request
+        ``x-megacook-queue: <seconds>`` header, always clamped by
+        ``[retry] queue_max_wait_seconds`` (which must be > 0).
+        """
+        r = self.cfg.get("retry") or {}
+        try:
+            cfg_bound = float(r.get("queue_max_wait_seconds", 0) or 0)
+        except (TypeError, ValueError):
+            cfg_bound = 0.0
+        if cfg_bound <= 0:
+            return 0.0
+        want = cfg_bound if r.get("queue_when_exhausted") else 0.0
+        if headers and hasattr(headers, "items"):
+            for key, value in headers.items():
+                if str(key).lower() == "x-megacook-queue" and isinstance(value, str):
+                    try:
+                        asked = float(value.strip())
+                    except ValueError:
+                        raise RequestError(400, "x-megacook-queue must be a number of seconds") from None
+                    if asked < 0:
+                        raise RequestError(400, "x-megacook-queue must not be negative")
+                    want = max(want, min(asked, cfg_bound))
+        return min(want, cfg_bound) if want > 0 else 0.0
 
     def _retry_policy(self):
         """(enabled, retry passes, longest wait) for 429/503 recovery per call."""
@@ -812,6 +882,8 @@ class Router:
                 # Task-class preference is off, but 429/slow-provider avoidance is not.
                 candidates = adaptive_order(self.cfg, self.store, candidates)
         candidates = [(p, m) for p, m in candidates if provider_allows(self.cfg, p, task)]
+        if requested == "auto":
+            candidates = self._spread(candidates, task)
         if requested != "auto" and not pinned_cohere:
             primary = len(candidates)
         if not candidates:
@@ -926,7 +998,8 @@ class Router:
                                                         task_id=task_id, role=role,
                                                         max_attempts=max_attempts,
                                                         pinned_cohere=pinned_cohere,
-                                                        session=session, primary=primary)
+                                                        session=session, primary=primary,
+                                                        queue_bound=self._queue_bound(headers))
             if use_cache and isinstance(result, dict):
                 self.cache.put(ckey, {"model": selected, "body": result})
             if slot is not None:
@@ -940,7 +1013,8 @@ class Router:
             raise
 
     def _complete_upstream(self, work, candidates, streaming, task_id=None, role=None,
-                           max_attempts=6, pinned_cohere=False, session=None, primary=0):
+                           max_attempts=6, pinned_cohere=False, session=None, primary=0,
+                           queue_bound=0.0):
         """One walk down the candidate chain per pass, retrying transient 429/503s.
 
         A call that only saw 429/503 (or found every candidate cooling) waits
@@ -957,14 +1031,51 @@ class Router:
         _, retry_max, retry_wait = self._retry_policy()
         errors = []
         tries = 0
+        queued = 0.0
+        queue_tried = False
         while True:
             out = self._attempt_pass(
                 work, candidates, streaming, errors, task_id=task_id, role=role,
                 max_attempts=max_attempts, pinned_cohere=pinned_cohere,
                 session=session, primary=primary, retry_pass=tries > 0)
             if out[0] is not None:
+                if queued > 0:
+                    self.last_flags["queued_seconds"] = round(queued, 2)
                 return out
             retryable_only = out[1]
+
+            # Queue rather than fail when every free lane is cooling and the
+            # caller allowed it (queue_bound > 0): wait out the soonest
+            # cooldown in slices, rechecking, then walk the chain again. A wait
+            # longer than the bound is refused at once with Retry-After.
+            if queue_bound > 0 and not queue_tried and retryable_only:
+                queue_tried = True
+                delay = self._next_retry_delay(candidates)
+                if delay is not None and delay > 0:
+                    if delay > queue_bound:
+                        raise RequestError(
+                            503, "every free lane is cooling; earliest free lane in "
+                                 f"{math.ceil(delay)}s", "free_lanes_exhausted_queued",
+                            retry_after=math.ceil(delay))
+                    waited = 0.0
+                    while waited < queue_bound:
+                        step = min(0.1, queue_bound - waited)
+                        self.sleep(step)
+                        waited += step
+                        delay = self._next_retry_delay(candidates)
+                        if delay is None or delay <= 0:
+                            break
+                    if delay is None or delay <= 0:
+                        log.warning("all free lanes were cooling; queued %.1fs then retrying", waited)
+                        queued += waited
+                        tries = 0
+                        errors = []
+                        continue
+                    raise RequestError(
+                        503, "every free lane is still cooling after queueing "
+                             f"{waited:.1f}s; earliest free lane in {math.ceil(delay)}s",
+                        "free_lanes_exhausted_queued", retry_after=math.ceil(delay))
+
             if tries >= retry_max or not retryable_only:
                 break
             if task_id and self.store.task_attempts(task_id) >= max_attempts:
