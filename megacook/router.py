@@ -17,8 +17,8 @@ from . import __version__
 from .config import ConfigError, check_free
 from .privacy import (
     agent_identity, classify_trust, content_source_label, kill_switch_on, load_denylist,
-    no_personal_context_ok, personal_source_markers, redact_messages, redact_tools,
-    training_data_ok,
+    local_only_private, no_personal_context_ok, personal_source_markers, redact_messages,
+    redact_tools, redact_value, training_data_ok,
 )
 from .routing import adaptive_order, classify_task, order_for_task, provider_allows
 from .sendtools import (
@@ -822,17 +822,32 @@ class Router:
         except (FileNotFoundError, OSError):
             terms = []
             denylist_unreadable = True
-        from .privacy import effective_private_patterns
-        patterns = effective_private_patterns((self.cfg.get("security") or {}).get("private_patterns"))
-        work["messages"] = redact_messages(work["messages"], terms, patterns)
-        if work.get("tools"):
-            work["tools"] = redact_tools(work["tools"], terms, patterns)
-        # Mask before classification: the provider only ever receives the masked
-        # payload, so classify what would actually be sent. Explicit private tags
-        # and private markers are not redacted and keep a request private; any
-        # private pattern that survived masking keeps it private too, and a
-        # denylist that could not be read fails closed.
-        trust = classify_trust(work, headers, self.cfg)
+        from .privacy import redaction_patterns
+        patterns = redaction_patterns((self.cfg.get("security") or {}).get("private_patterns"))
+        try:
+            # Judged on the raw request, before masking: a masked medical or
+            # benefits term must not downgrade to the public lane, and a marker
+            # inside a masked email still counts. The local-only scan and the
+            # classifier run inside the same guard: neither may throw raw.
+            local_only = local_only_private(work, self.cfg)
+            work["messages"] = redact_messages(work["messages"], terms, patterns)
+            if work.get("tools"):
+                work["tools"] = redact_tools(work["tools"], terms, patterns)
+            for field in ("stop", "response_format", "tool_choice"):
+                if work.get(field) is not None:
+                    work[field] = redact_value(work[field], terms, patterns)
+            # Mask before classification: the provider only ever receives the
+            # masked payload, so classify what would actually be sent. Explicit
+            # private tags and private markers are not redacted and keep a
+            # request private; any private pattern that survived masking keeps
+            # it private too, and an unreadable denylist fails closed below.
+            trust = classify_trust(work, headers, self.cfg)
+        except Exception as e:
+            # A masker (or classifier) that fails must refuse the request,
+            # never send raw text or throw a raw server error.
+            raise RequestError(500, "request refused: masking failed", "masker_failed") from e
+        if local_only:
+            trust = "private"
         if denylist_unreadable:
             trust = "private"
         self.last_flags = {"trust": trust, "agent": agent, "task": task, "send_tools": []}
