@@ -206,7 +206,7 @@ def test_run_tests_timeout_returns_minus_nine(repo, tmp_path, monkeypatch):
         raise subprocess.TimeoutExpired(cmd="tests", timeout=5.0)
 
     monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", boom)
-    cfg = make_cfg(repo, tmp_path, test_cmd="pytest", test_timeout=5.0)
+    cfg = make_cfg(repo, tmp_path, test_cmd=f"{sys.executable} -m pytest", test_timeout=5.0)
 
     result = run_tests(repo, cfg)
 
