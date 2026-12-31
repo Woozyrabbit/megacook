@@ -218,6 +218,9 @@ def cmd_status(args) -> int:
         reason = f" reason={job['parked_reason']}" if job["parked_reason"] else ""
         print(f"  {job['id']} {job['status']:<8} stage={job['stage']:<10} "
               f"rounds={job['rounds']}{extra}{reason}  {job['title']}")
+    parked = [job["id"] for job in data["jobs"] if job["status"] == "parked"]
+    if parked:
+        print(f"parked: {len(parked)} " + " ".join(parked))
     return EXIT_OK
 
 
