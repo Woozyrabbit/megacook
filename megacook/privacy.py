@@ -144,10 +144,27 @@ ISO_TIMESTAMP_RE = re.compile(
 # a privacy pattern ("my\u200b health", "my\u00ad health"). Strip them before any
 # privacy match, and fold fullwidth/compatibility forms with NFKC.
 INVISIBLE_MATCH_CHARS_RE = re.compile(
-    "[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]"
+    "[\u00ad\u034f\u061c\u115f\u1160\u180b-\u180f\u200b-\u200f\u202a-\u202e"
+    "\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb]"
 )
 MATCH_SEPARATOR_RE = re.compile(r"[\s\u2010-\u2015\u2212-]+")
 TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
+
+
+def _strip_invisible(text: str) -> str:
+    """Remove invisible/format characters that could split a token for matching.
+
+    The regex class covers the common invisible characters; on top of it any
+    remaining Unicode format character (category Cf) is removed, so a format
+    control nobody thought of yet cannot reopen the gap that the enumerated
+    list leaves.  ASCII text short-circuits: it can contain neither.
+    """
+    text = INVISIBLE_MATCH_CHARS_RE.sub("", text)
+    if text.isascii():
+        return text
+    if any(unicodedata.category(ch) == "Cf" for ch in text):
+        text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return text
 
 
 def fold_for_match(text):
@@ -155,7 +172,7 @@ def fold_for_match(text):
     if not isinstance(text, str):
         text = _outbound_value_text(text)
     text = unicodedata.normalize("NFKC", text)
-    text = INVISIBLE_MATCH_CHARS_RE.sub("", text)
+    text = _strip_invisible(text)
     return text.casefold()
 
 
@@ -164,7 +181,7 @@ def strip_invisible_nfkc(text):
     if not isinstance(text, str):
         text = _outbound_value_text(text)
     text = unicodedata.normalize("NFKC", text)
-    return INVISIBLE_MATCH_CHARS_RE.sub("", text)
+    return _strip_invisible(text)
 
 
 def normalise_for_match(text):
@@ -668,10 +685,13 @@ def redact_patterns(text: str, patterns) -> str:
     for pattern in patterns or []:
         if isinstance(pattern, str) and pattern:
             out = re.sub(pattern, "[REDACTED]", out, flags=re.I)
-    if out == text and patterns:
+    if patterns:
         # Invisible or compatibility characters can split a secret so the raw
-        # scan misses it. If the normalised text matches, drop the whole string
-        # rather than let an obfuscated credential through unmasked.
+        # scan misses it - and a raw pass that already substituted a visible
+        # prefix leaves the hidden remainder with no pattern left to find.
+        # Fold the ORIGINAL text and re-scan it whenever any pattern is set:
+        # if the folded text matches anything, drop the whole string rather
+        # than let an obfuscated credential through unmasked.
         visible = strip_invisible_nfkc(text)
         if visible != text and any(
             isinstance(pattern, str) and pattern and re.search(pattern, visible, flags=re.I)
