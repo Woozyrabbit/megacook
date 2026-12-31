@@ -26,6 +26,7 @@ HARMLESS = [
     "git clone git@github.com:woozyrabbit123/megacook.git",
     "mailer-daemon@googlemail.com returned the message",
     "the prescription for this bug: add an fsync before rename",
+    "systemd[1]: Started user@1000.service - User Manager for UID 1000",
 ]
 
 PRIVATE = [
@@ -55,6 +56,11 @@ def test_personal_data_still_private(text):
 
 def test_noreply_mask_does_not_hide_a_real_address_beside_it():
     text = "noreply@github.com cc jane.doe@gmail.com"
+    assert content_private(body(text), CFG) is True
+
+
+def test_cgroup_mask_does_not_hide_a_real_address_beside_it():
+    text = "user@1000.service; contact jane.doe@gmail.com"
     assert content_private(body(text), CFG) is True
 
 

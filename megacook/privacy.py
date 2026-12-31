@@ -58,7 +58,10 @@ LEGACY_PRIVATE_PATTERNS = {
 NON_PERSONAL_EMAIL_RE = re.compile(
     r"\b[A-Z0-9._%+-]+@users\.noreply\.github\.com\b"
     r"|\b(?:no-?reply|do-?not-?reply|mailer-daemon|postmaster|notifications?|git)"
-    r"@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+    r"@[A-Z0-9.-]+\.[A-Z]{2,}\b"
+    # systemd cgroup/session ids and similar numeric domain labels, e.g.
+    # user@1000.service in journal output - not an email address.
+    r"|\b[A-Z0-9._%+-]+@[0-9]+\.service\b",
     re.I,
 )
 # ISO-8601 dates/timestamps are not personal identifiers. Strip them before
