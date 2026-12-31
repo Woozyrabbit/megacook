@@ -20,9 +20,15 @@ import json
 import os
 import secrets
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX: process-local fallback only
+    fcntl = None
 
 from . import ledger_path
 from .errors import UsageError
@@ -111,17 +117,56 @@ def validate_row(row: dict) -> dict:
     return clean
 
 
+_fallback_lock = threading.Lock()
+
+
+def _lock(target: Path) -> int:
+    """Exclusive lock serialising ledger writers; leaves no sidecar file behind.
+
+    POSIX: ``flock(LOCK_EX)`` on the ledger's directory inode -- an flock belongs to
+    the open file description, so separate ``os.open`` calls (threads or processes)
+    do block each other, and replacing the ledger file does not invalidate the lock.
+    Non-POSIX fallback: a process-local ``threading.Lock`` (single-process only).
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:  # pragma: no cover - non-POSIX
+        _fallback_lock.acquire()
+        return -1
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(target.parent, flags)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _unlock(fd: int) -> None:
+    if fd < 0:  # pragma: no cover - non-POSIX
+        _fallback_lock.release()
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def append_row(row: dict, path: Path | str | None = None) -> dict:
     clean = validate_row(row)
     target = _path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(clean, ensure_ascii=False, sort_keys=True) + "\n"
-    fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    lock_fd = _lock(target)
     try:
-        os.write(fd, line.encode("utf-8"))
-        os.fsync(fd)
+        fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        _unlock(lock_fd)
     return clean
 
 
@@ -168,26 +213,33 @@ def record_outcome(consult_id: str, *, result: str, changed=None, hit_for=None,
                    path: Path | str | None = None) -> dict:
     """Update the ledger row for ``consult_id`` with the verified outcome."""
     target = _path(path)
-    rows = load_rows(target)
-    idx = None
-    for i in range(len(rows) - 1, -1, -1):
-        if rows[i].get("id") == consult_id:
-            idx = i
-            break
-    if idx is None:
-        raise UsageError(f"no consult with id {consult_id!r} in {target}")
-    row = dict(rows[idx])
-    row["result"] = result
-    if changed is not None:
-        row["changed"] = changed
-    if hit_for is not None:
-        row["hit_for"] = hit_for if isinstance(hit_for, list) else [hit_for]
-    row["verified"] = bool(verified)
-    if note is not None:
-        row["note"] = note
-    rows[idx] = validate_row(row)
-    _rewrite(rows, target)
-    return rows[idx]
+    # Serialise read-modify-rewrite with append_row: flock the ledger's directory
+    # so concurrent writers cannot drop each other's update.  A directory lock leaves
+    # no sidecar file beside the ledger (unlike a .lock file) and survives os.replace.
+    lock_fd = _lock(target)
+    try:
+        rows = load_rows(target)
+        idx = None
+        for i in range(len(rows) - 1, -1, -1):
+            if rows[i].get("id") == consult_id:
+                idx = i
+                break
+        if idx is None:
+            raise UsageError(f"no consult with id {consult_id!r} in {target}")
+        row = dict(rows[idx])
+        row["result"] = result
+        if changed is not None:
+            row["changed"] = changed
+        if hit_for is not None:
+            row["hit_for"] = hit_for if isinstance(hit_for, list) else [hit_for]
+        row["verified"] = bool(verified)
+        if note is not None:
+            row["note"] = note
+        rows[idx] = validate_row(row)
+        _rewrite(rows, target)
+        return rows[idx]
+    finally:
+        _unlock(lock_fd)
 
 
 def _is_hit(row: dict) -> bool:
