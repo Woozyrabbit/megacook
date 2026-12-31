@@ -1112,6 +1112,7 @@ class Router:
                     raise_embedded(obj)
                     if not isinstance(obj.get("choices"), list) or not obj["choices"]:
                         raise UpstreamError(502, message="upstream response has no choices")
+                    self._check_routed_model(provider, mid, obj)
                     obj = self._enforce_send_tools(obj)
                     finish(True, None, usage=safe_usage(obj))
                     resp.close()
@@ -1132,6 +1133,9 @@ class Router:
                     if u is not None:
                         prefix_usage = u
                     if has_data:
+                        if not done:
+                            event_obj, _ = parse_sse_obj(event)
+                            self._check_routed_model(provider, mid, event_obj)
                         break
                     if len(prefix) > 100:
                         raise UpstreamError(502, message="upstream stream had no data")
@@ -1158,6 +1162,21 @@ class Router:
                 if slot is not None:
                     slot.release()
                 latency = time.monotonic() - started
+                if isinstance(e, RoutedModelError):
+                    # openrouter/free answered with a model that is not proven free:
+                    # record the failure and move on; the response never reaches the
+                    # caller, and an explicitly requested model is reported, not
+                    # silently replaced.
+                    errors.append(f"{model_key(provider, mid)}: "
+                                  f"{self._failure(provider, mid, latency, e, task_id=task_id, role=role)}")
+                    # _failure leaves 400-class rejections uncooled (they are usually
+                    # the caller's fault); this one is the upstream's, so cool just
+                    # this model so the same route is not retried on every call.
+                    self.store.cool(model_key(provider, mid), None, self.rand(), 0)
+                    retryable_only = False
+                    if index < primary:
+                        break
+                    continue
                 if model_not_found(e):
                     self.store.mark_unavailable(
                         f"unavailable_model:{model_key(provider, mid)}",
@@ -1219,6 +1238,26 @@ class Router:
                 log.info("prefix change scope=%s reasons=%s", scope, ",".join(reasons))
         self.store.set_state(key, json.dumps({"hash": cur["hash"], "canonical": cur["canonical"],
                                               "tool_names": cur["tool_names"]}))
+
+    def _check_routed_model(self, provider, mid, obj):
+        """Refuse an answer whose routed model is not proven free.
+
+        Only openrouter/free is checked (routed_model_is_free): its upstream
+        response must name a concrete ``vendor/model:free`` model. Anything else
+        raises RoutedModelError so the candidate chain moves on and the response
+        never reaches the caller.
+        """
+        routed = obj.get("model") if isinstance(obj, dict) else None
+        if routed_model_is_free(provider, mid, routed):
+            return
+        shown = repr(routed)
+        if len(shown) > 80:
+            shown = shown[:77] + "..."
+        raise RoutedModelError(
+            400,
+            message=(f"{model_key(provider, mid)}: routed model {shown} is not a free model; "
+                     "response refused"),
+        )
 
     def _enforce_send_tools(self, obj):
         before = json.dumps(obj, sort_keys=True, default=str)
@@ -1450,6 +1489,30 @@ def opencode_session_id(body, session=None, task_id=None) -> str:
     seed = json.dumps({"role": head.get("role"), "content": head.get("content")},
                       ensure_ascii=False, sort_keys=True, default=str)
     return "megacook-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+
+
+class RoutedModelError(UpstreamError):
+    """The upstream answered with a model that is not proven free."""
+
+
+ORFREE_ID = "openrouter/free"
+OPENROUTER_FREE_ID = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:free")
+
+
+def routed_model_is_free(provider, mid, routed) -> bool:
+    """Whether the upstream response proves the model that answered is free.
+
+    Only OpenRouter's auto free router (``openrouter/free``) needs the proof: it
+    chooses the real model per call, so the response's top-level ``model`` field
+    is the only evidence of what answered. The value must be a concrete free id
+    (``vendor/model:free`` — the same shape config.check_free accepts for
+    openrouter). Missing, null or anything else fails closed.
+    """
+    if provider != "openrouter" or mid != ORFREE_ID:
+        return True
+    if not isinstance(routed, str) or routed == ORFREE_ID + ":free":
+        return False
+    return bool(OPENROUTER_FREE_ID.fullmatch(routed))
 
 
 def model_not_found(error) -> bool:

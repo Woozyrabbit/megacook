@@ -112,7 +112,11 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
 [INSTALL.md](INSTALL.md).
 
 - **Free only by design.** Every configured model must be declared `free = true`, and
-  OpenRouter model IDs must end in `:free`. Providers outside the built-in free
+  OpenRouter model IDs must end in `:free`. The one exception is OpenRouter's own auto
+  free router, `openrouter/free` (exact id only): it picks a free model per call, and
+  because some free models train on prompts it must be declared `training = true` with
+  `no_personal_context = true` on the provider, so the router's non-personal label gate
+  and hard filter apply. Providers outside the built-in free
   allowlist (e.g. Nous, whose `:free` ids still bill a paid balance) are refused
   outright — enabling one is a config error and the router never lists or routes it.
 - **Quota aware.** Per-provider requests-per-minute and daily limits, persistent token

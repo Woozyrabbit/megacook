@@ -55,14 +55,17 @@ FREE_IDS = {
     }),
 }
 
-# Models verified to train on request data (OpenCode Go "contributor" models
-# and Kilo's kilo-auto/free, which advertises mayTrainOnYourPrompts = true).
+# Models verified to train on request data (OpenCode Go "contributor" models,
+# Kilo's kilo-auto/free, which advertises mayTrainOnYourPrompts = true, and
+# OpenRouter's auto free router "openrouter/free", which picks any free model
+# on the fly and some of those train on prompts).
 # A model in this set MUST be declared training = true; no other model may claim it.
 # The router refuses any request to a training = true model unless it passes the
 # public, credential-free hard filter in privacy.training_data_ok.
 TRAINING_MODELS = {
     "opencode-go": frozenset({"beam-contributor", "iceman-contributor-free"}),
     "kilo": frozenset({"kilo-auto/free"}),
+    "openrouter": frozenset({"openrouter/free"}),
 }
 
 EXTRA_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
