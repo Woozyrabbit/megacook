@@ -1037,7 +1037,7 @@ class Router:
             out = self._attempt_pass(
                 work, candidates, streaming, errors, task_id=task_id, role=role,
                 max_attempts=max_attempts, pinned_cohere=pinned_cohere,
-                session=session, primary=primary, retry_pass=tries > 0)
+                session=session, primary=primary, retry_pass=tries > 0 or queued > 0)
             if out[0] is not None:
                 if queued > 0:
                     self.last_flags["queued_seconds"] = round(queued, 2)
@@ -1052,6 +1052,14 @@ class Router:
                 queue_tried = True
                 delay = self._next_retry_delay(candidates)
                 if delay is not None and delay > 0:
+                    if task_id and self.store.task_attempts(task_id) >= max_attempts:
+                        # The per-task attempt budget is spent: waiting for a
+                        # lane could not buy an attempt, so refuse at once
+                        # with the documented queue error, never a 429.
+                        raise RequestError(
+                            503, "every free lane is cooling and the task attempt "
+                                 f"budget is spent; earliest free lane in {math.ceil(delay)}s",
+                            "free_lanes_exhausted_queued", retry_after=math.ceil(delay))
                     if delay > queue_bound:
                         raise RequestError(
                             503, "every free lane is cooling; earliest free lane in "
@@ -1091,6 +1099,14 @@ class Router:
         message = "no free model is currently available (missing credentials, quota, cooldown, or upstream failure)"
         if errors:
             message += "; " + "; ".join(errors)
+        if queued > 0 and retryable_only:
+            # We waited for a lane and the post-queue walk still found only
+            # 429/503: keep the documented queue error and Retry-After.
+            delay = self._next_retry_delay(candidates) or 0.0
+            raise RequestError(
+                503, "every free lane is still cooling after queueing "
+                     f"{queued:.1f}s; earliest free lane in {math.ceil(delay)}s",
+                "free_lanes_exhausted_queued", retry_after=math.ceil(delay))
         raise RequestError(status, message, "no_free_model_available")
 
     def _attempt_pass(self, work, candidates, streaming, errors, task_id=None, role=None,

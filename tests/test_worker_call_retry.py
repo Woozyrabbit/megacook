@@ -431,6 +431,48 @@ def test_bound_refusal_when_queue_exceeded(cfg, router, store, upstream, sleeps)
     assert upstream.calls == []
 
 
+def test_queue_never_turns_a_spent_task_budget_into_a_429(
+        cfg, router, store, upstream, clock, sleeps):
+    """Sentinel's #217 probe: every lane cooling and the task attempt budget
+    already spent by the first pass, queueing enabled. Refuse at once with the
+    documented 503 free_lanes_exhausted_queued + Retry-After — never a 429
+    task_attempt_limit after a pointless wait."""
+    only(cfg, "openrouter", "gemini")
+    add_model(cfg)  # three candidates
+    _all_three_429(upstream)
+    cfg["limits"]["max_attempts_per_task"] = 3  # exactly one pass of budget
+    cfg["retry"]["queue_when_exhausted"] = True
+    cfg["retry"]["queue_max_wait_seconds"] = 30
+    with pytest.raises(RequestError) as err:
+        router.complete(request(), task_id="queue-budget")
+    assert err.value.status == 503
+    assert err.value.code == "free_lanes_exhausted_queued"
+    assert err.value.retry_after and err.value.retry_after > 0
+    assert "task_attempt_limit" not in str(err.value)
+    assert sleeps == []  # refused without waiting: no attempt could follow
+    assert len(upstream.calls) == 3
+
+
+def test_queue_then_budget_spent_still_reports_the_queue_error(
+        cfg, router, store, upstream, clock, sleeps):
+    """Budget left for one more attempt: the post-queue pass spends it on
+    another 429 and stops at the budget (retry_pass) — the call still ends with
+    the 503 queue error and Retry-After, not a 429 breaker."""
+    only(cfg, "openrouter", "gemini")
+    add_model(cfg)
+    _all_three_429(upstream)
+    cfg["limits"]["max_attempts_per_task"] = 4
+    cfg["retry"]["queue_when_exhausted"] = True
+    cfg["retry"]["queue_max_wait_seconds"] = 30
+    with pytest.raises(RequestError) as err:
+        router.complete(request(), task_id="queue-budget-2")
+    assert (err.value.status, err.value.code) == (503, "free_lanes_exhausted_queued")
+    assert err.value.retry_after and err.value.retry_after > 0
+    assert "task_attempt_limit" not in str(err.value)
+    assert len(upstream.calls) == 4  # budget honoured exactly
+    assert sleeps  # it did wait for the cooldown before that last attempt
+
+
 def test_queue_header_enables_and_is_clamped(cfg, router, store, upstream, sleeps):
     """x-megacook-queue asks for a bounded wait per request, clamped by
     retry.queue_max_wait_seconds; with queue_when_exhausted off it still works."""

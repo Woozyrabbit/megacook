@@ -435,12 +435,16 @@ lane) and the same number as `retry_after` in the JSON body — never an indefin
 A per-request `x-megacook-queue: <seconds>` header asks for a queue wait for that call
 only, clamped by `queue_max_wait_seconds` (it needs `queue_max_wait_seconds > 0`).
 Privacy and policy refusals are never queued: a private request with no local model is
-still refused immediately.
+still refused immediately. If the task's own attempt budget is already spent there is no
+point waiting: the call is refused at once with the same 503 queue error and
+`Retry-After`.
 
 **Load spread.** `auto` requests rotate the start of the leading equal-priority group of
 free candidates (round-robin, in-process counter), so one free provider's per-minute
 limit is not hit first by every call. Task-class preference, adaptive health ordering,
-the failover tail and explicitly requested models are not rotated.
+the failover tail and explicitly requested models are not rotated. This has no config
+key and is **on by default**: unlike queueing, which is opt-in, it takes effect as soon
+as this version is installed.
 
 ## Adaptive provider routing
 
