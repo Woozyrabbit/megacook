@@ -228,7 +228,7 @@ def test_run_gate_timeout_returns_minus_nine(tmp_path, monkeypatch):
 
     monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", boom)
 
-    result = _run_gate(["gate"], cwd=tmp_path, timeout=2.5)
+    result = _run_gate([sys.executable, "gate"], cwd=tmp_path, timeout=2.5)
 
     assert result == {"ok": False, "rc": -9, "output": "timed out after 2.5s"}
 
@@ -409,3 +409,45 @@ def test_sandbox_command_binds_user_site_packages_for_python(tmp_path):
     )
 
     assert (str(site.resolve()), str(site)) in ro
+
+
+def test_sandbox_command_never_binds_all_of_dot_local_or_home(tmp_path):
+    home = tmp_path / "home"
+    (home / ".local" / "lib").mkdir(parents=True)
+    (home / ".local" / "bin").mkdir(parents=True)
+    py_local = home / ".local" / "bin" / "python3"
+    py_local.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    py_local.chmod(0o755)
+    (home / "lib").mkdir()
+    (home / "bin").mkdir()
+    py_home = home / "bin" / "python3"
+    py_home.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    py_home.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    for py in (py_local, py_home):
+        _argv, ro = _sandbox_command([str(py), "-m", "pytest"], workdir=work,
+                                     home=str(home))
+        dests = {d for _s, d in ro}
+        assert str(home.resolve()) not in dests
+        assert str((home / ".local").resolve()) not in dests
+
+
+def test_sandbox_command_pins_absolute_argv0_for_bare_name(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    argv, _ro = _sandbox_command(["true"], workdir=work)
+    assert argv[0].startswith("/") and Path(argv[0]).name == "true"
+
+
+def test_run_gate_spoofed_execvp_stderr_is_failure_not_missing(tmp_path):
+    gate = tmp_path / "fake_gate"
+    gate.write_text("#!/bin/sh\necho 'bwrap: execvp fake' >&2\nexit 1\n", encoding="utf-8")
+    gate.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+    res = _run_gate([str(gate)], cwd=work)
+    assert res["ok"] is False
+    assert not res.get("missing")
+

@@ -258,11 +258,24 @@ def _symlink_chain(path: Path) -> list[Path]:
     return chain
 
 
-def _python_base(target: Path) -> Path | None:
-    """Install prefix of a real python binary (e.g. uv-managed CPython)."""
+def _python_base(target: Path, home: Path | None = None) -> Path | None:
+    """Install prefix of a real python binary (e.g. uv-managed CPython).
+
+    Refuses generic prefixes: a python at ``~/.local/bin/python3`` would make
+    ``parent.parent`` the whole of ``~/.local`` (keyrings, credentials, tool
+    config) and ``~/bin/python3`` would make it all of home.  Only a dedicated
+    install tree is safe to bind; the symlink-chain loop still finds the real
+    prefix for a shim there.
+    """
     if not target.name.lower().startswith("python"):
         return None
     base = target.parent.parent
+    if home is not None:
+        home = home.resolve()
+        if base.resolve() in (home, Path("/"), Path("/usr"), Path("/usr/local")):
+            return None
+        if base.name == ".local" and base.parent.resolve() == home:
+            return None
     if (base / "lib").is_dir() and (base / "bin").is_dir():
         return base
     return None
@@ -301,8 +314,10 @@ def _sandbox_command(argv: list[str], *, workdir, ro_files=(), home=None) -> tup
         found = shutil.which(word)
         if found:
             candidate = Path(found)
-            if masked(candidate):
-                argv[0] = str(candidate)
+            # Always pin the absolute path: SANDBOX_PATH is a fixed list and a
+            # venv under /opt or similar would otherwise resolve to the system
+            # python instead of itself.
+            argv[0] = str(candidate)
     if candidate is None or not candidate.exists():
         return argv, ro
 
@@ -316,7 +331,7 @@ def _sandbox_command(argv: list[str], *, workdir, ro_files=(), home=None) -> tup
         if not py.exists():
             continue
         for target in _symlink_chain(py):
-            base = _python_base(target)
+            base = _python_base(target, home=home_path)
             if base is not None and masked(base):
                 add_bind(base.resolve(), base)
     if prefix is None:
@@ -351,8 +366,20 @@ def _user_site_dirs(home_path: Path) -> list[Path]:
     return dirs
 
 
-def _bwrap_exec_failed(stderr: str) -> bool:
-    return "bwrap: execvp " in (stderr or "")
+def _command_missing(argv: list[str]) -> bool:
+    """True when argv[0] cannot be executed (resolved, not from stderr text).
+
+    The old check matched bwrap's ``bwrap: execvp `` stderr line; repo code
+    could print that string and turn a failure into a "missing" gate that
+    ``allow_missing_gates`` then skipped.  Resolve existence up front instead.
+    """
+    word = argv[0] if argv else ""
+    if not word:
+        return True
+    if "/" in word:
+        p = Path(word)
+        return not (p.exists() and os.access(p, os.X_OK))
+    return shutil.which(word, path=SANDBOX_PATH) is None
 
 
 def run_tests(worktree, cfg: BuildConfig) -> dict:
@@ -367,6 +394,9 @@ def run_tests(worktree, cfg: BuildConfig) -> dict:
         return {"ok": False, "rc": 127, "output_tail":
                 "bwrap is not installed: refusing to run tests outside the sandbox"}
     argv, ro_files = _sandbox_command(argv, workdir=worktree)
+    if _command_missing(argv):
+        return {"ok": False, "rc": 127,
+                "output_tail": f"test command not found: {argv[0]}"}
     sandbox_argv = bwrap_argv(argv, workdir=worktree, ro_files=ro_files,
                               env={"PYTHONDONTWRITEBYTECODE": "1"})
     try:
@@ -379,9 +409,6 @@ def run_tests(worktree, cfg: BuildConfig) -> dict:
     except subprocess.TimeoutExpired:
         return {"ok": False, "rc": -9, "output_tail": f"tests timed out after {cfg.test_timeout:g}s"}
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    if proc.returncode != 0 and _bwrap_exec_failed(proc.stderr or ""):
-        return {"ok": False, "rc": 127,
-                "output_tail": f"test command not found: {argv[0]}\n{output}"[-4000:]}
     return {"ok": proc.returncode == 0 and "no tests ran" not in output.lower(),
             "rc": proc.returncode, "output_tail": output[-4000:]}
 
@@ -502,6 +529,9 @@ def _run_gate(argv: list[str], *, cwd, timeout: float = 300.0, ro_files=(),
             return {"ok": False, "rc": None, "missing": True,
                     "output": "bwrap is not installed: refusing to run gate outside the sandbox"}
         argv, ro_files = _sandbox_command(argv, workdir=cwd, ro_files=ro_files)
+        if _command_missing(argv):
+            return {"ok": False, "rc": None, "missing": True,
+                    "output": f"gate binary not found: {argv[0]}"}
         run_argv = bwrap_argv(argv, workdir=cwd, ro_files=ro_files)
         env = _bwrap_env()
     else:
@@ -518,8 +548,6 @@ def _run_gate(argv: list[str], *, cwd, timeout: float = 300.0, ro_files=(),
     except subprocess.TimeoutExpired:
         return {"ok": False, "rc": -9, "output": f"timed out after {timeout:g}s"}
     output = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
-    if sandbox and proc.returncode != 0 and _bwrap_exec_failed(proc.stderr or ""):
-        return {"ok": False, "rc": None, "missing": True, "output": output[-1500:]}
     return {"ok": proc.returncode == 0, "rc": proc.returncode, "output": output[-1500:]}
 
 
@@ -527,6 +555,11 @@ def run_gates(job: dict, store: JobStore, cfg: BuildConfig) -> bool:
     """Run the pre-PR gates on the built worktree.  True when all passed."""
     wt = Path(job["worktree"])
     results: dict = {}
+    if not sandbox_available():
+        # Never fail open: without bwrap every gate would look "missing" and
+        # allow_missing_gates would skip them all.
+        park(job, store, "bwrap is not installed: refusing to run gates outside the sandbox")
+        return False
     # Stage everything first so the security-gate artifact includes new files.
     git(wt, "add", "-A")
     for gate in cfg.gates:
