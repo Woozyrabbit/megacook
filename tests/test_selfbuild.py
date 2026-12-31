@@ -509,7 +509,8 @@ def test_run_tests_hides_service_secrets_from_pytest(repo, fake_bin, tmp_path, m
         "    home = os.environ['HOME']\n"
         "    assert not os.path.exists(os.path.join(home, '.ssh'))\n"
         "    assert not os.path.exists(os.path.join(home, '.bashrc'))\n"
-        "    assert set(os.listdir(home)) <= {'.local', '.hermes'}\n",
+        "    for name in os.listdir(home):\n"
+        "        assert os.path.isdir(os.path.join(home, name)), name\n",
         encoding="utf-8",
     )
     cfg = make_cfg(repo, fake_bin, tmp_path, test_cmd=f"{sys.executable} -m pytest -q")

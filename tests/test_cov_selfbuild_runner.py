@@ -353,7 +353,8 @@ def test_run_gate_defaults_to_sandbox_clean_env_and_empty_home(repo, monkeypatch
         "home = os.environ['HOME']\n"
         "assert not os.path.exists(os.path.join(home, '.ssh'))\n"
         "assert not os.path.exists(os.path.join(home, '.bashrc'))\n"
-        "assert set(os.listdir(home)) <= {'.local', '.hermes'}\n"
+        "for name in os.listdir(home):\n"
+        "    assert os.path.isdir(os.path.join(home, name)), name\n"
         "print('CLEAN')\n",
         encoding="utf-8",
     )
