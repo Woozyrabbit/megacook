@@ -4,6 +4,7 @@ Exercises git failures, changed-file filtering, worktree preparation edge cases,
 test-runner failures/timeouts, gate runner failures and PR fallback/error paths
 against a throwaway git repo and stubbed processes (no sleeps, no network).
 """
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -253,7 +254,7 @@ def test_open_pr_falls_back_to_create_when_listing_errors(repo, tmp_path, monkey
         seen["gh_args"] = args
         raise error
 
-    def fake_gate(argv, *, cwd, timeout=300.0):
+    def fake_gate(argv, *, cwd, timeout=300.0, **kwargs):
         seen["argv"] = argv
         seen["cwd"] = cwd
         return {"ok": True, "rc": 0, "output": "https://github.com/owner/repo/pull/123\n"}
@@ -280,7 +281,7 @@ def test_open_pr_falls_back_to_create_on_invalid_listing_json(repo, tmp_path, mo
     def fake_gh(cfg_, *args, cwd, timeout=120.0):
         return SimpleNamespace(returncode=0, stdout="{not json", stderr="")
 
-    def fake_gate(argv, *, cwd, timeout=300.0):
+    def fake_gate(argv, *, cwd, timeout=300.0, **kwargs):
         return {"ok": True, "rc": 0, "output": "https://github.com/owner/repo/pull/9"}
 
     monkeypatch.setattr("megacook.selfbuild.runner._gh", fake_gh)
@@ -298,7 +299,7 @@ def test_open_pr_create_failure_raises_git_error_and_leaves_job_pushed(repo, tmp
     def fake_gh(cfg_, *args, cwd, timeout=120.0):
         return SimpleNamespace(returncode=0, stdout="[]", stderr="")
 
-    def fake_gate(argv, *, cwd, timeout=300.0):
+    def fake_gate(argv, *, cwd, timeout=300.0, **kwargs):
         return {"ok": False, "rc": 1, "output": "permission denied"}
 
     monkeypatch.setattr("megacook.selfbuild.runner._gh", fake_gh)
@@ -310,3 +311,79 @@ def test_open_pr_create_failure_raises_git_error_and_leaves_job_pushed(repo, tmp
     assert job["stage"] == "pushed" and job["status"] != "done"
     assert job.get("pr_url") is None
     assert (store.jobs_dir / f"{job['id']}.pr.md").exists()
+
+
+# --------------------------------------------------------------------------- sandbox by default
+
+def test_run_tests_executes_inside_bwrap_with_private_tmp(repo, tmp_path, monkeypatch):
+    name = f"megacook-sb-probe-{os.getpid()}-{tmp_path.name}"
+    host_path = Path("/tmp") / name
+    host_path.unlink(missing_ok=True)
+    script = repo / "probe.sh"
+    script.write_text(f"#!/bin/sh\necho x > /tmp/{name}\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    calls = []
+    real_run = subprocess.run
+
+    def spy(*args, **kwargs):
+        calls.append(args[0] if args else kwargs.get("args"))
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", spy)
+    cfg = make_cfg(repo, tmp_path, test_cmd=str(script))
+
+    result = run_tests(repo, cfg)
+
+    assert result["ok"] is True, result["output_tail"]
+    assert calls and Path(calls[-1][0]).name == "bwrap"
+    assert "--clearenv" in calls[-1]
+    assert not host_path.exists()
+
+
+def test_run_gate_defaults_to_sandbox_clean_env_and_empty_home(repo, monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-secret")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "oc-secret")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-secret")
+    probe = repo / "envprobe.py"
+    probe.write_text(
+        "import os\n"
+        "for key in ('CLOUDFLARE_API_TOKEN', 'OPENCODE_GO_API_KEY', 'OPENROUTER_API_KEY'):\n"
+        "    assert key not in os.environ, key\n"
+        "home = os.environ['HOME']\n"
+        "assert not os.path.exists(os.path.join(home, '.ssh'))\n"
+        "assert not os.path.exists(os.path.join(home, '.bashrc'))\n"
+        "assert set(os.listdir(home)) <= {'.local', '.hermes'}\n"
+        "print('CLEAN')\n",
+        encoding="utf-8",
+    )
+
+    result = _run_gate([sys.executable, str(probe)], cwd=repo)
+
+    assert result["ok"] is True, result["output"]
+    assert "CLEAN" in result["output"]
+
+
+def test_run_tests_refuses_without_bwrap(repo, tmp_path, monkeypatch):
+    monkeypatch.setattr("megacook.selfbuild.runner.sandbox_available", lambda: False)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("run_tests fell back to the host when bwrap was missing")
+
+    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", fail)
+    result = run_tests(repo, make_cfg(repo, tmp_path, test_cmd="true"))
+
+    assert result["ok"] is False
+    assert "bwrap" in result["output_tail"] and "sandbox" in result["output_tail"]
+
+
+def test_run_gate_refuses_without_bwrap(tmp_path, monkeypatch):
+    monkeypatch.setattr("megacook.selfbuild.runner.sandbox_available", lambda: False)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("_run_gate fell back to the host when bwrap was missing")
+
+    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", fail)
+    result = _run_gate(["true"], cwd=tmp_path)
+
+    assert result["ok"] is False and result["missing"] is True
+    assert "bwrap" in result["output"] and "sandbox" in result["output"]

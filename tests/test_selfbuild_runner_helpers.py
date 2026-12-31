@@ -258,9 +258,9 @@ def test_run_gates_unknown_gate_parks_job(repo, tmp_path):
 def test_run_gates_all_pass_stages_gated_and_caps_patch(repo, tmp_path):
     (repo / "calc.py").write_text("x" * 100, encoding="utf-8")
     store, job = prep_job(tmp_path, repo, stage="built")
-    secgate_log = tmp_path / "secgate.argv"
+    secgate_log = repo / "secgate.argv"
     secgate = write_exec(tmp_path / "secgate", f"#!/bin/sh\necho \"$@\" > {secgate_log}\nexit 0\n")
-    gitleaks_log = tmp_path / "gitleaks.argv"
+    gitleaks_log = repo / "gitleaks.argv"
     gitleaks = write_exec(tmp_path / "gitleaks", f"#!/bin/sh\necho \"$@\" > {gitleaks_log}\nexit 0\n")
     cfg = make_cfg(repo, tmp_path, gates=("tests", "gitleaks", "secgate"),
                    gitleaks_bin=gitleaks, secgate_cmd=(secgate, "{patch}"),
@@ -327,7 +327,7 @@ def test_run_gates_secgate_cmd_without_placeholder_gets_patch_arg(repo, tmp_path
     store, job = prep_job(tmp_path, repo, stage="built")
     seen = {}
 
-    def fake_run_gate(argv, *, cwd, timeout=300.0):
+    def fake_run_gate(argv, *, cwd, timeout=300.0, **kwargs):
         seen["argv"] = argv
         seen["cwd"] = cwd
         seen["timeout"] = timeout
@@ -347,7 +347,7 @@ def test_run_gates_empty_secgate_cmd_uses_default_and_substitutes_patch(repo, tm
     store, job = prep_job(tmp_path, repo, stage="built")
     seen = {}
 
-    def fake_run_gate(argv, *, cwd, timeout=300.0):
+    def fake_run_gate(argv, *, cwd, timeout=300.0, **kwargs):
         seen["argv"] = argv
         return {"ok": True, "rc": 0, "output": ""}
 

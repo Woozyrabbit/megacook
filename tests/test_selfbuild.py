@@ -85,7 +85,7 @@ def repo(tmp_path, origin):
     (r / "tests").mkdir()
     (r / "tests" / "test_calc.py").write_text(TEST_CALC, encoding="utf-8")
     (r / "pytest.ini").write_text("[pytest]\npythonpath = .\n", encoding="utf-8")
-    (r / ".gitignore").write_text("__pycache__/\n*.pyc\n.pytest_cache/\n", encoding="utf-8")
+    (r / ".gitignore").write_text("__pycache__/\n*.pyc\n.pytest_cache/\ngate-*.log\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(r), "add", "-A"], check=True)
     subprocess.run(["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@t",
                     "commit", "-qm", "base"], check=True)
@@ -116,15 +116,30 @@ if [ "$1 $2" = "pr create" ]; then
 fi
 exit 1
 """)
-    gitleaks = write_exec(d / "gitleaks", f"""#!/bin/sh
-echo "gitleaks $@" >> {tmp_path}/gitleaks.log
-exit ${{FAKE_GITLEAKS_RC:-0}}
+    # Gate binaries run inside bwrap with a private /tmp, so they log into the
+    # worktree (the one writable bind) instead of the host tmp_path.
+    gitleaks = write_exec(d / "gitleaks", """#!/bin/sh
+echo "gitleaks $@" >> gate-gitleaks.log
+exit 0
 """)
-    secgate = write_exec(d / "secgate", f"""#!/bin/sh
-echo "secgate $@" >> {tmp_path}/secgate.log
-exit ${{FAKE_SECGATE_RC:-0}}
+    secgate = write_exec(d / "secgate", """#!/bin/sh
+echo "secgate $@" >> gate-secgate.log
+exit 0
 """)
     return {"dir": d, "log": log, "gh": gh, "gitleaks": gitleaks, "secgate": secgate}
+
+
+def set_fake_rc(fake_bin, name, rc):
+    """Rewrite a sandboxed fake gate binary with a fixed exit code.
+
+    The sandbox clears FAKE_*_RC from the environment, so the exit code has to
+    be baked into the script rather than inherited from monkeypatch.setenv.
+    """
+    assert name in ("gitleaks", "secgate")
+    write_exec(Path(fake_bin[name]), f"""#!/bin/sh
+echo "{name} $@" >> gate-{name}.log
+exit {rc}
+""")
 
 
 class ScriptedWorker:
@@ -479,15 +494,22 @@ def test_test_env_scrubs_secrets_and_keeps_tmp_off_system_tmp(tmp_path, monkeypa
 
 def test_run_tests_hides_service_secrets_from_pytest(repo, fake_bin, tmp_path, monkeypatch):
     monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-secret")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "oc-secret")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-secret")
     monkeypatch.setenv("TMPDIR", "/tmp")
     wt = tmp_path / "wt-env"
     (wt / "tests").mkdir(parents=True)
-    expected_tmp = str(wt.parent / ".testtmp" / "wt-env")
     (wt / "tests" / "test_envprobe.py").write_text(
         "import os\n\n\n"
         "def test_clean_env():\n"
-        "    assert 'CLOUDFLARE_API_TOKEN' not in os.environ\n"
-        f"    assert os.environ['TMPDIR'] == {expected_tmp!r}\n",
+        "    for key in ('CLOUDFLARE_API_TOKEN', 'OPENCODE_GO_API_KEY', 'OPENROUTER_API_KEY'):\n"
+        "        assert key not in os.environ, key\n"
+        "    assert os.environ['TMPDIR'] == '/tmp'\n"
+        "    assert os.environ['HOME'] == " + repr(str(Path.home())) + "\n"
+        "    home = os.environ['HOME']\n"
+        "    assert not os.path.exists(os.path.join(home, '.ssh'))\n"
+        "    assert not os.path.exists(os.path.join(home, '.bashrc'))\n"
+        "    assert set(os.listdir(home)) <= {'.local', '.hermes'}\n",
         encoding="utf-8",
     )
     cfg = make_cfg(repo, fake_bin, tmp_path, test_cmd=f"{sys.executable} -m pytest -q")
@@ -534,9 +556,10 @@ def test_plain_request_becomes_draft_pr_without_touching_main(repo, origin, fake
     assert "--base main" in creates[0]
 
     # gates and the security artifact ran
+    wt = tmp_path / "worktrees" / saved["id"]
     assert "diff" in (store.jobs_dir / f"{saved['id']}.diff").name
-    assert "secgate" in (tmp_path / "secgate.log").read_text()
-    assert "gitleaks" in (tmp_path / "gitleaks.log").read_text()
+    assert "secgate" in (wt / "gate-secgate.log").read_text()
+    assert "gitleaks" in (wt / "gate-gitleaks.log").read_text()
     body = (store.jobs_dir / f"{saved['id']}.pr.md").read_text()
     assert REQUEST in body and "Gates" in body
 
@@ -673,8 +696,8 @@ def test_os_error_and_timeout_park_job(repo, fake_bin, tmp_path, exc, needle):
 
 # --------------------------------------------------------------------------- gates
 
-def test_gitleaks_failure_parks_before_commit_and_push(repo, origin, fake_bin, tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_GITLEAKS_RC", "1")
+def test_gitleaks_failure_parks_before_commit_and_push(repo, origin, fake_bin, tmp_path):
+    set_fake_rc(fake_bin, "gitleaks", 1)
     store = new_store(tmp_path)
     cfg = make_cfg(repo, fake_bin, tmp_path)
     job = run_job(store.create(REQUEST, repo=repo, base="main", base_branch="main"),
@@ -686,8 +709,8 @@ def test_gitleaks_failure_parks_before_commit_and_push(repo, origin, fake_bin, t
     assert not fake_bin["log"].exists() or "pr create" not in fake_bin["log"].read_text()
 
 
-def test_secgate_block_parks_job(repo, fake_bin, tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_SECGATE_RC", "20")
+def test_secgate_block_parks_job(repo, fake_bin, tmp_path):
+    set_fake_rc(fake_bin, "secgate", 20)
     store = new_store(tmp_path)
     cfg = make_cfg(repo, fake_bin, tmp_path)
     job = run_job(store.create(REQUEST, repo=repo, base="main", base_branch="main"),
@@ -698,8 +721,8 @@ def test_secgate_block_parks_job(repo, fake_bin, tmp_path, monkeypatch):
     assert job["gates"]["secgate"]["verdict"] == "block"
 
 
-def test_secgate_warn_is_recorded_and_allowed(repo, fake_bin, tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_SECGATE_RC", "10")
+def test_secgate_warn_is_recorded_and_allowed(repo, fake_bin, tmp_path):
+    set_fake_rc(fake_bin, "secgate", 10)
     store = new_store(tmp_path)
     cfg = make_cfg(repo, fake_bin, tmp_path)
     job = run_job(store.create(REQUEST, repo=repo, base="main", base_branch="main"),
