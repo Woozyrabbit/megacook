@@ -4,6 +4,7 @@ Exercises git failures, changed-file filtering, worktree preparation edge cases,
 test-runner failures/timeouts, gate runner failures and PR fallback/error paths
 against a throwaway git repo and stubbed processes (no sleeps, no network).
 """
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,6 +22,7 @@ from megacook.selfbuild.runner import (
     open_pr,
     prepare_worktree,
     run_tests,
+    _sandbox_command,
 )
 
 REQUEST = "Add a mul(a, b) function to calc.py so the existing tests pass."
@@ -204,7 +206,7 @@ def test_run_tests_timeout_returns_minus_nine(repo, tmp_path, monkeypatch):
         raise subprocess.TimeoutExpired(cmd="tests", timeout=5.0)
 
     monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", boom)
-    cfg = make_cfg(repo, tmp_path, test_cmd="pytest", test_timeout=5.0)
+    cfg = make_cfg(repo, tmp_path, test_cmd=f"{sys.executable} -m pytest", test_timeout=5.0)
 
     result = run_tests(repo, cfg)
 
@@ -226,7 +228,7 @@ def test_run_gate_timeout_returns_minus_nine(tmp_path, monkeypatch):
 
     monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", boom)
 
-    result = _run_gate(["gate"], cwd=tmp_path, timeout=2.5)
+    result = _run_gate([sys.executable, "gate"], cwd=tmp_path, timeout=2.5)
 
     assert result == {"ok": False, "rc": -9, "output": "timed out after 2.5s"}
 
@@ -253,7 +255,7 @@ def test_open_pr_falls_back_to_create_when_listing_errors(repo, tmp_path, monkey
         seen["gh_args"] = args
         raise error
 
-    def fake_gate(argv, *, cwd, timeout=300.0):
+    def fake_gate(argv, *, cwd, timeout=300.0, **kwargs):
         seen["argv"] = argv
         seen["cwd"] = cwd
         return {"ok": True, "rc": 0, "output": "https://github.com/owner/repo/pull/123\n"}
@@ -280,7 +282,7 @@ def test_open_pr_falls_back_to_create_on_invalid_listing_json(repo, tmp_path, mo
     def fake_gh(cfg_, *args, cwd, timeout=120.0):
         return SimpleNamespace(returncode=0, stdout="{not json", stderr="")
 
-    def fake_gate(argv, *, cwd, timeout=300.0):
+    def fake_gate(argv, *, cwd, timeout=300.0, **kwargs):
         return {"ok": True, "rc": 0, "output": "https://github.com/owner/repo/pull/9"}
 
     monkeypatch.setattr("megacook.selfbuild.runner._gh", fake_gh)
@@ -298,7 +300,7 @@ def test_open_pr_create_failure_raises_git_error_and_leaves_job_pushed(repo, tmp
     def fake_gh(cfg_, *args, cwd, timeout=120.0):
         return SimpleNamespace(returncode=0, stdout="[]", stderr="")
 
-    def fake_gate(argv, *, cwd, timeout=300.0):
+    def fake_gate(argv, *, cwd, timeout=300.0, **kwargs):
         return {"ok": False, "rc": 1, "output": "permission denied"}
 
     monkeypatch.setattr("megacook.selfbuild.runner._gh", fake_gh)
@@ -310,3 +312,142 @@ def test_open_pr_create_failure_raises_git_error_and_leaves_job_pushed(repo, tmp
     assert job["stage"] == "pushed" and job["status"] != "done"
     assert job.get("pr_url") is None
     assert (store.jobs_dir / f"{job['id']}.pr.md").exists()
+
+
+# --------------------------------------------------------------------------- sandbox by default
+
+def test_run_tests_executes_inside_bwrap_with_private_tmp(repo, tmp_path, monkeypatch):
+    name = f"megacook-sb-probe-{os.getpid()}-{tmp_path.name}"
+    host_path = Path("/tmp") / name
+    host_path.unlink(missing_ok=True)
+    script = repo / "probe.sh"
+    script.write_text(f"#!/bin/sh\necho x > /tmp/{name}\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    calls = []
+    real_run = subprocess.run
+
+    def spy(*args, **kwargs):
+        calls.append(args[0] if args else kwargs.get("args"))
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", spy)
+    cfg = make_cfg(repo, tmp_path, test_cmd=str(script))
+
+    result = run_tests(repo, cfg)
+
+    assert result["ok"] is True, result["output_tail"]
+    assert calls and Path(calls[-1][0]).name == "bwrap"
+    assert "--clearenv" in calls[-1]
+    assert not host_path.exists()
+
+
+def test_run_gate_defaults_to_sandbox_clean_env_and_empty_home(repo, monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-secret")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "oc-secret")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-secret")
+    probe = repo / "envprobe.py"
+    probe.write_text(
+        "import os\n"
+        "for key in ('CLOUDFLARE_API_TOKEN', 'OPENCODE_GO_API_KEY', 'OPENROUTER_API_KEY'):\n"
+        "    assert key not in os.environ, key\n"
+        "home = os.environ['HOME']\n"
+        "assert not os.path.exists(os.path.join(home, '.ssh'))\n"
+        "assert not os.path.exists(os.path.join(home, '.bashrc'))\n"
+        "for name in os.listdir(home):\n"
+        "    assert os.path.isdir(os.path.join(home, name)), name\n"
+        "print('CLEAN')\n",
+        encoding="utf-8",
+    )
+
+    result = _run_gate([sys.executable, str(probe)], cwd=repo)
+
+    assert result["ok"] is True, result["output"]
+    assert "CLEAN" in result["output"]
+
+
+def test_run_tests_refuses_without_bwrap(repo, tmp_path, monkeypatch):
+    monkeypatch.setattr("megacook.selfbuild.runner.sandbox_available", lambda: False)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("run_tests fell back to the host when bwrap was missing")
+
+    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", fail)
+    result = run_tests(repo, make_cfg(repo, tmp_path, test_cmd="true"))
+
+    assert result["ok"] is False
+    assert "bwrap" in result["output_tail"] and "sandbox" in result["output_tail"]
+
+
+def test_run_gate_refuses_without_bwrap(tmp_path, monkeypatch):
+    monkeypatch.setattr("megacook.selfbuild.runner.sandbox_available", lambda: False)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("_run_gate fell back to the host when bwrap was missing")
+
+    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", fail)
+    result = _run_gate(["true"], cwd=tmp_path)
+
+    assert result["ok"] is False and result["missing"] is True
+    assert "bwrap" in result["output"] and "sandbox" in result["output"]
+
+
+def test_sandbox_command_binds_user_site_packages_for_python(tmp_path):
+    home = tmp_path / "home"
+    site = home / ".local" / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    fake_python = home / ".local" / "bin" / "python3"
+    fake_python.parent.mkdir(parents=True)
+    fake_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_python.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    _argv, ro = _sandbox_command(
+        [str(fake_python), "-m", "pytest"],
+        workdir=work,
+        home=str(home),
+    )
+
+    assert (str(site.resolve()), str(site)) in ro
+
+
+def test_sandbox_command_never_binds_all_of_dot_local_or_home(tmp_path):
+    home = tmp_path / "home"
+    (home / ".local" / "lib").mkdir(parents=True)
+    (home / ".local" / "bin").mkdir(parents=True)
+    py_local = home / ".local" / "bin" / "python3"
+    py_local.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    py_local.chmod(0o755)
+    (home / "lib").mkdir()
+    (home / "bin").mkdir()
+    py_home = home / "bin" / "python3"
+    py_home.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    py_home.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    for py in (py_local, py_home):
+        _argv, ro = _sandbox_command([str(py), "-m", "pytest"], workdir=work,
+                                     home=str(home))
+        dests = {d for _s, d in ro}
+        assert str(home.resolve()) not in dests
+        assert str((home / ".local").resolve()) not in dests
+
+
+def test_sandbox_command_pins_absolute_argv0_for_bare_name(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    argv, _ro = _sandbox_command(["true"], workdir=work)
+    assert argv[0].startswith("/") and Path(argv[0]).name == "true"
+
+
+def test_run_gate_spoofed_execvp_stderr_is_failure_not_missing(tmp_path):
+    gate = tmp_path / "fake_gate"
+    gate.write_text("#!/bin/sh\necho 'bwrap: execvp fake' >&2\nexit 1\n", encoding="utf-8")
+    gate.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+    res = _run_gate([str(gate)], cwd=work)
+    assert res["ok"] is False
+    assert not res.get("missing")
+

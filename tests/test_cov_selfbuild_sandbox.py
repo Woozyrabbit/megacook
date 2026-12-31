@@ -11,6 +11,19 @@ from megacook.selfbuild import sandbox as sandbox_mod
 from megacook.selfbuild.sandbox import bwrap_argv, probe, run_sandboxed
 
 
+def test_bwrap_argv_mounts_worktree_git_read_only(tmp_path):
+    """The sandbox must not be able to plant git config/hooks in .git: the
+    host runner then runs git and gh against this worktree with the real HOME."""
+    home = tmp_path / "home"
+    home.mkdir()
+    work = tmp_path / "work"
+    (work / ".git").mkdir(parents=True)
+    argv = bwrap_argv(["true"], workdir=work, home=home)
+    git_path = str(work / ".git")
+    i = argv.index(git_path)
+    assert argv[i - 1:i + 1] == ["--ro-bind", git_path]
+
+
 def test_bwrap_argv_rebinds_resolver_dir_when_resolv_conf_lives_in_run(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()

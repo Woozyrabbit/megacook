@@ -119,6 +119,15 @@ def bwrap_argv(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap"
         "--tmpfs", "/tmp",
         "--bind", str(work), str(work),
     ]
+    # .git must stay read-only inside the sandbox: the host runner runs git
+    # and gh against this worktree afterwards, and a writable .git lets
+    # sandboxed code plant core.fsmonitor / hooks / clean filters that the
+    # host-side git then executes with the real HOME and provider keys.
+    # (A linked worktree has .git as a file pointing outside the worktree;
+    # binding the file read-only stops it being replaced either way.)
+    git_path = work / ".git"
+    if git_path.exists() or git_path.is_symlink():
+        argv += ["--ro-bind", str(git_path), str(git_path)]
     for item in ro_files:
         if isinstance(item, (tuple, list)) and len(item) == 2:
             src, dest = Path(item[0]), item[1]
