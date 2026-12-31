@@ -378,12 +378,19 @@ def validate(cfg: dict) -> dict:
         rt.setdefault("enabled", True)
         rt.setdefault("max_retries", 2)
         rt.setdefault("max_wait_seconds", 8.0)
+        rt.setdefault("queue_when_exhausted", False)
+        rt.setdefault("queue_max_wait_seconds", 0)
         if not isinstance(rt["enabled"], bool):
             raise ConfigError("retry.enabled must be boolean")
         _int(rt, "max_retries", 0, 10)
         _num(rt, "max_wait_seconds", 0)
         if rt["max_wait_seconds"] > 60:
             raise ConfigError("retry.max_wait_seconds must be <= 60")
+        _num(rt, "queue_max_wait_seconds", 0)
+        if rt["queue_max_wait_seconds"] > 300:
+            raise ConfigError("retry.queue_max_wait_seconds must be <= 300")
+        if rt["queue_when_exhausted"] not in (True, False):
+            raise ConfigError("retry.queue_when_exhausted must be true or false")
         cfg["retry"] = rt
 
         tr = cfg.get("tool_results")

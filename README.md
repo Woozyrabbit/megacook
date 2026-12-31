@@ -393,6 +393,8 @@ in the shipped template):
 enabled = true
 max_retries = 2          # extra passes over the candidate chain after a 429/503-only pass
 max_wait_seconds = 8.0   # never wait longer than this inside one request (max 60)
+queue_when_exhausted = false  # £0 mode: wait for a free lane instead of failing
+queue_max_wait_seconds = 0    # longest queue wait when enabled (0 = off, max 300)
 ```
 
 - **Explicitly requested model.** It is tried first. On 429/503 the router fails over to
@@ -420,6 +422,29 @@ max_wait_seconds = 8.0   # never wait longer than this inside one request (max 6
   still gets the `task_attempt_limit` breaker.
 - `enabled = false` restores the previous behaviour exactly (no wait, no failover for an
   explicitly requested model).
+
+### Queueing when every free lane is cooling (£0 mode)
+
+With `queue_when_exhausted = true` and `queue_max_wait_seconds` above 0, a call that can
+only be served after a cooldown ends waits instead of failing: the router sleeps in 0.1 s
+slices up to the bound, rechecks the soonest cooldown, and serves the call on the lane
+that frees up. The response carries `X-Megacook-Queued-Seconds`. If the soonest cooldown
+is longer than the bound the call is refused at once with 503, code
+`free_lanes_exhausted_queued`, a `Retry-After` header (seconds until the earliest free
+lane) and the same number as `retry_after` in the JSON body — never an indefinite hang.
+A per-request `x-megacook-queue: <seconds>` header asks for a queue wait for that call
+only, clamped by `queue_max_wait_seconds` (it needs `queue_max_wait_seconds > 0`).
+Privacy and policy refusals are never queued: a private request with no local model is
+still refused immediately. If the task's own attempt budget is already spent there is no
+point waiting: the call is refused at once with the same 503 queue error and
+`Retry-After`.
+
+**Load spread.** `auto` requests rotate the start of the leading equal-priority group of
+free candidates (round-robin, in-process counter), so one free provider's per-minute
+limit is not hit first by every call. Task-class preference, adaptive health ordering,
+the failover tail and explicitly requested models are not rotated. This has no config
+key and is **on by default**: unlike queueing, which is opt-in, it takes effect as soon
+as this version is installed.
 
 ## Adaptive provider routing
 
