@@ -64,6 +64,12 @@ arguments, `response_format` schemas, `stop`, message `name`) are serialised and
 and a conversation with no scannable message text is refused rather than treated as clean. The
 address rule requires a capitalised street name, so prose like "2 minutes each way" passes.
 
+OpenRouter's auto free router, `openrouter/free` (the one openrouter id without a `:free`
+suffix; exact id only), is treated the same way: it picks a free model per call and some free
+models train on prompts, so config requires `training = true` on that model and
+`no_personal_context = true` on `[providers.openrouter]`. The non-personal label gate and the
+hard filter above therefore apply to every request routed through it.
+
 ## Enable a disabled adapter
 
 After confirming the account is on a free or trial plan that matches these limits:
