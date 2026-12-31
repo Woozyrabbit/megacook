@@ -107,3 +107,71 @@ given, artifact text is read from stdin.
 ```bash
 megacook secgate --kind merge --file artifact.txt
 ```
+
+## megacook enable-provider
+
+`megacook enable-provider <provider>` clears a hard-disable on a provider after
+the owner has checked the account. A disabled provider is skipped by the router
+until it is re-enabled this way; the provider name is the only argument.
+
+```bash
+megacook enable-provider deepseek
+```
+
+## megacook alert
+
+`megacook alert` raises or clears a deduplicated local alert for a systemd
+unit. `--unit` is required, `--reason` defaults to `failed`, and `--clear`
+removes the alert instead of raising it. While an alert for a unit is open,
+further raises for that unit are suppressed until it is cleared.
+
+```bash
+megacook alert --unit my.service --reason "disk full"
+megacook alert --unit my.service --clear
+```
+
+## megacook stats
+
+`megacook stats` shows the current model ranking, the quota state and the last
+autoscaler decision in one view. Related commands: `megacook rank --json`
+(measured model rankings), `megacook usage --json` (token usage per model) and
+`megacook health` (local router, autoscaler and quota health).
+
+```bash
+megacook stats
+```
+
+## megacook health
+
+`megacook health` checks the quota state and the autoscaler's state and probes
+the local router's `/health` endpoint over HTTP, then prints one JSON report
+with a section per check plus an overall `ok`, exiting non-zero when a check
+fails. It takes no arguments.
+
+```bash
+megacook health
+```
+
+## megacook restore
+
+`megacook restore` restores the quota database and config from a backup
+snapshot. Choose the snapshot with `--from <dir>`; with `--latest` or no
+snapshot it takes the newest valid backup. It is deliberately guarded: it must
+be run as root (`sudo`), with `--i-am-owner`, from an interactive terminal,
+outside systemd/agent contexts, and the live quota database must be moved out
+of the way first (stop services first) — the command refuses otherwise.
+
+```bash
+megacook restore --latest --i-am-owner
+```
+
+## megacook record-crash
+
+`megacook record-crash --unit <unit>` appends a crash record for a systemd unit
+to the persistent crash log: the `SERVICE_RESULT`, `EXIT_CODE` and `EXIT_STATUS`
+from the service environment plus the last 30 `journalctl --user` lines for the
+unit, so the detail survives after the journal rotates. `--unit` is required.
+
+```bash
+megacook record-crash --unit megacook-router.service
+```
