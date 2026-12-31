@@ -325,7 +325,30 @@ def _sandbox_command(argv: list[str], *, workdir, ro_files=(), home=None) -> tup
                 continue
             if masked(target):
                 add_bind(target.resolve(), target)
+    if candidate.name.lower().startswith("python"):
+        for site in _user_site_dirs(home_path):
+            if masked(site):
+                add_bind(site.resolve(), site)
     return argv, ro
+
+
+def _user_site_dirs(home_path: Path) -> list[Path]:
+    """User-site package directories a python interpreter would find in home.
+
+    ``pip install --user`` puts packages under ``$HOME/.local/lib/pythonX.Y/
+    site-packages``; the tmpfs home hides them, so the sandboxed interpreter
+    loses pytest and everything else installed there.  Bind just those package
+    directories read-only (not ``~/.local`` itself, which holds tokens and
+    config).
+    """
+    dirs: list[Path] = []
+    user_base = home_path / ".local"
+    for pattern in ("lib/python*/site-packages", "lib/python*/dist-packages",
+                    "lib64/python*/site-packages"):
+        for d in user_base.glob(pattern):
+            if d.is_dir():
+                dirs.append(d)
+    return dirs
 
 
 def _bwrap_exec_failed(stderr: str) -> bool:

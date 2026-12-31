@@ -22,6 +22,7 @@ from megacook.selfbuild.runner import (
     open_pr,
     prepare_worktree,
     run_tests,
+    _sandbox_command,
 )
 
 REQUEST = "Add a mul(a, b) function to calc.py so the existing tests pass."
@@ -387,3 +388,23 @@ def test_run_gate_refuses_without_bwrap(tmp_path, monkeypatch):
 
     assert result["ok"] is False and result["missing"] is True
     assert "bwrap" in result["output"] and "sandbox" in result["output"]
+
+
+def test_sandbox_command_binds_user_site_packages_for_python(tmp_path):
+    home = tmp_path / "home"
+    site = home / ".local" / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    fake_python = home / ".local" / "bin" / "python3"
+    fake_python.parent.mkdir(parents=True)
+    fake_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_python.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    _argv, ro = _sandbox_command(
+        [str(fake_python), "-m", "pytest"],
+        workdir=work,
+        home=str(home),
+    )
+
+    assert (str(site.resolve()), str(site)) in ro
