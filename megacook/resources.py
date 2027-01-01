@@ -16,6 +16,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -42,6 +43,12 @@ MAX_PROBE_BYTES = 4 * 1024 * 1024
 MAX_PROBE_OUTPUT_CHARS = 64 * 1024
 MAX_GPU_DEVICES = 64
 _MAX_GPU_NAME_CHARS = 256
+# Same shapes config.py enforces for a provider name and for the env-var name
+# in api_key_env/account_id_env, with length caps.  detect_keys reports those
+# names in present/report/JSON, so anything that does not match -- e.g. a key
+# *value* pasted into api_key_env -- must be refused, never echoed.
+_PROVIDER_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
 
 
 def _figure(name, value, minimum=0) -> int:
@@ -256,28 +263,52 @@ def probe_gpu(system, machine, which=shutil.which, run=subprocess.run) -> dict:
 
 
 def detect_keys(env=None, env_file=None) -> dict:
-    """Provider key *names* that are present, plus which providers are ready to route."""
+    """Provider key *names* that are present, plus which providers are ready to route.
+
+    Fail closed on a malformed template instead of crashing the installer or
+    echoing unvalidated strings: unparseable TOML or a non-table ``providers``
+    reports nothing present/ready/waiting; a malformed provider entry or an
+    ``api_key_env``/``account_id_env`` that is not a plain env-var name makes
+    only that provider not-ready (waiting, when ``enabled`` is exactly True)
+    and is never echoed.  ``enabled`` counts only as boolean True -- the
+    string "false" used to count as ready.  Only a non-empty string env
+    value counts as a present key.
+    """
     env = dict(os.environ if env is None else env)
     try:
         merged = config_mod.env_with_file(env, env_file)
     except OSError:
         merged = env
+    if not isinstance(merged, dict):
+        merged = env
     template_text = read_text(config_mod.DEFAULT_TEMPLATE)
     if template_text is None:
         raise OSError(f"config template {config_mod.DEFAULT_TEMPLATE} is "
                       "unreadable or exceeds the probe size cap")
-    template = tomllib.loads(template_text)
+    try:
+        template = tomllib.loads(template_text)
+    except tomllib.TOMLDecodeError:
+        return {"present": [], "ready_providers": [], "waiting_providers": []}
     providers = template.get("providers", {})
+    if not isinstance(providers, dict):
+        return {"present": [], "ready_providers": [], "waiting_providers": []}
     present, ready, waiting = [], [], []
     for name, prov in providers.items():
-        keys = [prov[k] for k in ("api_key_env", "account_id_env") if prov.get(k)]
-        if not keys:
+        if not isinstance(name, str) or not _PROVIDER_NAME.fullmatch(name) \
+                or not isinstance(prov, dict):
             continue
-        have = all(str(merged.get(var, "")).strip() for var in keys)
+        fields = [prov[k] for k in ("api_key_env", "account_id_env") if k in prov]
+        if not fields:
+            continue
+        keys = [var for var in fields
+                if isinstance(var, str) and _ENV_NAME.fullmatch(var)]
+        have = len(keys) == len(fields) and all(
+            isinstance(merged.get(var), str) and merged[var].strip() for var in keys)
         for var in keys:
-            if str(merged.get(var, "")).strip() and var not in present:
+            if isinstance(merged.get(var), str) and merged[var].strip() \
+                    and var not in present:
                 present.append(var)
-        if prov.get("enabled"):
+        if prov.get("enabled") is True:
             (ready if have else waiting).append(name)
     return {"present": sorted(present), "ready_providers": ready, "waiting_providers": waiting}
 
