@@ -70,8 +70,15 @@ MAX_CATALOGUE_DEPTH = 64
 
 
 def _json_depth(raw) -> int:
-    """Bounded scan of bracket nesting outside JSON strings; O(len(raw))."""
-    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    """Bounded scan of bracket nesting outside JSON strings; O(len(raw)).
+
+    ``raw`` must already be decoded strictly as UTF-8 by the caller:
+    scanning bytes decoded with replacement while ``json.loads(bytes)``
+    auto-detects UTF-16/32 let a UTF-16 body hide its real nesting from
+    this scan (a code unit containing byte 0x22 flipped the scanner into
+    in-string state), bypassing the depth cap on Python 3.14.
+    """
+    text = raw if isinstance(raw, str) else str(raw)
     depth = 0
     peak = 0
     in_str = False
@@ -91,6 +98,8 @@ def _json_depth(raw) -> int:
             depth += 1
             if depth > peak:
                 peak = depth
+                if peak > MAX_CATALOGUE_DEPTH:
+                    return peak  # already over cap; no need to scan on
         elif ch in "]}":
             depth -= 1
             if depth < 0:
@@ -267,6 +276,15 @@ def fetch_source(name, env=None, timeout=25.0):
     if len(raw) > MAX_CATALOGUE_BYTES:
         raise WatchError(
             f"{name}: catalogue exceeds {MAX_CATALOGUE_BYTES} bytes (refused)")
+    # Decode once, strictly as UTF-8, and scan/parse that same text.
+    # json.loads(bytes) auto-detects UTF-16/32 via BOM, which the depth
+    # scan cannot see; no charset handling exists in freewatch, so a
+    # non-UTF-8 catalogue fails this source closed.
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise WatchError(f"{name}: catalogue is not JSON") from exc
     if _json_depth(raw) > MAX_CATALOGUE_DEPTH:
         # A deeply nested body (well under the byte cap) is a malformed
         # catalogue for this source, not a reason to crash the whole run.
