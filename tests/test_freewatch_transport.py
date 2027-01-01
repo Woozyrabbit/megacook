@@ -118,3 +118,14 @@ def test_well_behaved_catalogue_still_parses(catalogue_url):
             "nvidia", env={"NVIDIA_API_KEY": "DUMMY"}, timeout=5) == payload
     finally:
         origin.close()
+
+
+def test_catalogue_depth_cap_rejects_modest_deep_nesting(catalogue_url):
+    body = b"[" * (100) + b"]" * (100)
+    origin = _Server(lambda path: (200, {}, body))
+    try:
+        catalogue_url("openrouter", origin.url)
+        with pytest.raises(freewatch.WatchError, match="not JSON"):
+            freewatch.fetch_source("openrouter", env={}, timeout=5)
+    finally:
+        origin.close()

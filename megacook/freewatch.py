@@ -66,6 +66,36 @@ USER_AGENT = "megacook-freewatch/1 (catalogue diff)"
 # memory (the socket timeout bounds time, not total bytes).  fetch_source
 # reads at most cap + 1 byte and refuses anything beyond the cap.
 MAX_CATALOGUE_BYTES = 8 * 1024 * 1024
+MAX_CATALOGUE_DEPTH = 64
+
+
+def _json_depth(raw) -> int:
+    """Bounded scan of bracket nesting outside JSON strings; O(len(raw))."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    depth = 0
+    peak = 0
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            if depth > peak:
+                peak = depth
+        elif ch in "]}":
+            depth -= 1
+            if depth < 0:
+                return peak  # malformed; json.loads will reject it
+    return peak
 
 # openrouter ids the router accepts (same shape as config.check_free).
 OR_ID = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:free")
@@ -237,12 +267,15 @@ def fetch_source(name, env=None, timeout=25.0):
     if len(raw) > MAX_CATALOGUE_BYTES:
         raise WatchError(
             f"{name}: catalogue exceeds {MAX_CATALOGUE_BYTES} bytes (refused)")
+    if _json_depth(raw) > MAX_CATALOGUE_DEPTH:
+        # A deeply nested body (well under the byte cap) is a malformed
+        # catalogue for this source, not a reason to crash the whole run.
+        # Python 3.14's C json decoder tolerates 10k-deep nesting without
+        # RecursionError, so an explicit depth cap is required to fail closed.
+        raise WatchError(f"{name}: catalogue is not JSON")
     try:
         return json.loads(raw)
     except (ValueError, TypeError, RecursionError) as exc:
-        # A deeply nested body (well under the byte cap) exhausts the JSON
-        # decoder's recursion; that is a malformed catalogue for this
-        # source, not a reason to crash the whole run.
         raise WatchError(f"{name}: catalogue is not JSON") from exc
 
 
