@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import monotonic
 from urllib.parse import urlsplit
 
+from .cache import dumps_utf8
 from .router import RequestError, Stream
 from .store import NodeLimitError, clean_node_capabilities
 
@@ -192,7 +193,7 @@ def make_server(router, port=None):
             pass
 
         def send_json(self, status, obj, selected=None, extra_headers=None):
-            data = json.dumps(obj, ensure_ascii=False).encode()
+            data = dumps_utf8(obj)
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))

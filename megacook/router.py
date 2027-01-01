@@ -14,7 +14,7 @@ import urllib.request
 
 from .cache import (
     Inflight, ResponseCache, cache_key, cache_opt_out, completion_to_events,
-    continuation_suffix, events_to_completion, stream_text_and_flags,
+    continuation_suffix, dumps_utf8, events_to_completion, stream_text_and_flags,
 )
 from .context import (
     MAX_TOKEN_COUNT, compact_messages, estimate_message_tokens,
@@ -465,7 +465,7 @@ def event_usage(event):
 def task_hash(body):
     """Stable hash of a client request for repeated-call detection (ignores stream fields)."""
     probe = {k: v for k, v in body.items() if k not in ("stream", "stream_options")}
-    encoded = json.dumps(probe, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    encoded = dumps_utf8(probe, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded).hexdigest()[:24]
 
 
@@ -534,9 +534,9 @@ def prefix_fingerprint(body):
         else:
             break
     tools = body.get("tools") if isinstance(body.get("tools"), list) else []
-    raw = json.dumps({"system": head, "tools": tools}, ensure_ascii=False)
-    canonical = json.dumps({"system": head, "tools": tools}, sort_keys=True,
-                           ensure_ascii=False, separators=(",", ":"))
+    raw = dumps_utf8({"system": head, "tools": tools})
+    canonical = dumps_utf8({"system": head, "tools": tools}, sort_keys=True,
+                           separators=(",", ":"))
     text = json.dumps(head, ensure_ascii=False)
     volatile = []
     if TIMESTAMP_RE.search(text):
@@ -545,8 +545,8 @@ def prefix_fingerprint(body):
         volatile.append("system_uuid")
     names = [(t.get("function", {}).get("name") if isinstance(t.get("function"), dict) else None)
              if isinstance(t, dict) else None for t in tools]
-    return {"hash": hashlib.sha256(raw.encode()).hexdigest()[:24],
-            "canonical": hashlib.sha256(canonical.encode()).hexdigest()[:24],
+    return {"hash": hashlib.sha256(raw).hexdigest()[:24],
+            "canonical": hashlib.sha256(canonical).hexdigest()[:24],
             "tool_names": names, "volatile": volatile}
 
 
@@ -836,9 +836,9 @@ class ManagedStream:
         suffix = continuation_suffix(text, cont_text)
         suffix_events = []
         if suffix:
-            suffix_events.append(b"data: " + json.dumps({"choices": [{
+            suffix_events.append(b"data: " + dumps_utf8({"choices": [{
                 "index": 0, "delta": {"content": suffix},
-                "finish_reason": "stop"}]}, ensure_ascii=False).encode() + b"\n\n")
+                "finish_reason": "stop"}]}) + b"\n\n")
         usage = None
         for event in cont_events:
             obj, _ = parse_sse_obj(event)
@@ -1391,7 +1391,7 @@ class Router:
             output = max(output, min(floor, cap))
         payload.pop("max_completion_tokens", None)
         payload["max_tokens"] = output
-        encoded = json.dumps(payload, ensure_ascii=False).encode()
+        encoded = dumps_utf8(payload)
         if m.get("max_request_bytes") and len(encoded) > m["max_request_bytes"]:
             return None
         neurons = 0
@@ -2883,9 +2883,9 @@ def opencode_session_id(body, session=None, task_id=None) -> str:
         return task_id
     messages = body.get("messages") if isinstance(body, dict) else None
     head = messages[0] if isinstance(messages, list) and messages and isinstance(messages[0], dict) else {}
-    seed = json.dumps({"role": head.get("role"), "content": head.get("content")},
-                      ensure_ascii=False, sort_keys=True, default=str)
-    return "megacook-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+    seed = dumps_utf8({"role": head.get("role"), "content": head.get("content")},
+                      sort_keys=True, default=str)
+    return "megacook-" + hashlib.sha256(seed).hexdigest()[:24]
 
 
 class RoutedModelError(UpstreamError):
