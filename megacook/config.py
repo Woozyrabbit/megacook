@@ -885,8 +885,49 @@ def validate(cfg: dict) -> dict:
     return cfg
 
 
-def config_path(path=None) -> Path:
-    return Path(path or os.environ.get("MEGACOOK_CONFIG") or "/etc/megacook/config.toml").expanduser()
+def _discovered_config_exists(candidate: Path) -> bool:
+    """Fail closed while probing a discovered config path.
+
+    A missing path is a normal miss; anything unreadable, dangling, looping or
+    non-regular raises ConfigError instead of silently dropping a user config
+    (and with it a custom kill_switch_path).
+    """
+    try:
+        st = candidate.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as e:
+        raise ConfigError(f"cannot stat config candidate {candidate}: {e}") from e
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            st = candidate.stat()
+        except OSError as e:
+            raise ConfigError(f"cannot resolve config symlink {candidate}: {e}") from e
+    if not stat.S_ISREG(st.st_mode):
+        raise ConfigError(f"config candidate {candidate} is not a regular file")
+    return True
+
+
+def config_path(path=None, env=None) -> Path:
+    if path is not None:
+        return Path(path).expanduser()
+    environ = os.environ if env is None else env
+    override = environ.get("MEGACOOK_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    xdg_home = environ.get("XDG_CONFIG_HOME")
+    candidates = []
+    if xdg_home:
+        expanded = Path(xdg_home).expanduser()
+        # XDG base-directory spec: relative paths must be ignored.
+        if expanded.is_absolute():
+            candidates.append(expanded / "megacook" / "config.toml")
+    home = Path(environ.get("HOME") or Path.home()).expanduser()
+    candidates.append(home / ".config" / "megacook" / "config.toml")
+    for candidate in candidates:
+        if _discovered_config_exists(candidate):
+            return candidate
+    return DEFAULT_TEMPLATE
 
 
 def env_file_path(path=None) -> Path:
