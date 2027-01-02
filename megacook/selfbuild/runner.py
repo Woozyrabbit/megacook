@@ -30,6 +30,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .. import secgate as _secgate
 from .checkpoint import CheckpointError, JobStore, atomic_write_text, job_title
 from .sandbox import SANDBOX_PATH, bwrap_argv, masked_paths, sandbox_available
 from .worker import WorkerError
@@ -56,7 +57,7 @@ class BuildConfig:
     stuck_after: int = 2               # identical failure signature this many times -> stuck
     gates: tuple = ("tests", "gitleaks", "secgate")
     gitleaks_bin: str = "gitleaks"
-    secgate_cmd: tuple = ()            # default: <python> -m megacook secgate --kind code --file {patch}
+    secgate_cmd: tuple = ()            # default: <python> -P -m megacook secgate --kind code --file {patch}
     allow_missing_gates: bool = False  # False: a missing gate blocks the PR
     fork_remote: str = "origin"        # git remote the self-build branch is pushed to
     fork_owner: str = "Woozyrabbit"    # fork owner prefix for `gh pr create --head`
@@ -69,8 +70,33 @@ class BuildConfig:
     notify = None                      # callable(str) for progress lines
 
 
+# The only provider keys the default secgate may see. They live in
+# ~/.config/megacook/env, which the sandbox tmpfs home masks, so without
+# handing them over explicitly the gate can never reach a free route and
+# blocks every change. Read host-side (this process runs the installed
+# package, never worktree code) and pass only these names.
+SECGATE_ENV_NAMES = ("GROQ_API_KEY", "NVIDIA_API_KEY",
+                     "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID")
+
+
+def secgate_env() -> dict:
+    """Present secgate provider keys, for the default secgate command only."""
+    env = {}
+    for name in SECGATE_ENV_NAMES:
+        value = _secgate.get_env(name)
+        if value and "\n" not in value and "\r" not in value:
+            env[name] = value
+    return env
+
+
 def default_secgate_cmd() -> tuple:
-    return (sys.executable, "-m", "megacook", "secgate", "--kind", "code", "--file", "{patch}")
+    # -P (safe path): cwd is the worktree, and without it `python -m megacook`
+    # imports the worker's own megacook package from the worktree -- a worker
+    # editing megacook/secgate.py to exit 0 would approve its own diff. With
+    # -P the installed package runs; the sandbox's clean env (no PYTHONPATH)
+    # and read-only binds keep every other sys.path entry worker-proof.
+    return (sys.executable, "-P", "-m", "megacook", "secgate", "--kind", "code",
+            "--file", "{patch}")
 
 
 # --------------------------------------------------------------------------- git
@@ -682,8 +708,45 @@ def run_gates(job: dict, store: JobStore, cfg: BuildConfig) -> bool:
             argv = [str(part).replace("{patch}", str(patch)) for part in template]
             if not any("{patch}" in str(part) for part in template):
                 argv.append(str(patch))
-            res = _run_gate(argv, cwd=wt, timeout=420.0,
-                            ro_files=[(str(patch), str(patch))])
+            # Keys only for the default (installed-package) secgate, as a
+            # 0600 env file bound over the masked ~/.config/megacook/env
+            # (never in argv, where ps would show them; never the whole
+            # real env file, which holds every provider key). An
+            # operator-supplied custom command gets no keys at all.
+            ro_files = [(str(patch), str(patch))]
+            env_file = None
+            if not cfg.secgate_cmd:
+                # Bind the trusted installed package read-only at its own
+                # path: an editable install lives under the masked home,
+                # so without this the gate cannot import it at all. If
+                # this process itself is running from the worktree, there
+                # is no independent gate -- fail closed instead.
+                trusted_pkg = Path(_secgate.__file__).resolve().parent
+                if _under(trusted_pkg, wt.resolve()):
+                    results["secgate"] = {
+                        "ok": False, "rc": None, "missing": False,
+                        "verdict": "block",
+                        "error": ("installed megacook package is inside the "
+                                  "worktree; no independent secgate"),
+                    }
+                    store.event(job, "gate_blocked", gate="secgate",
+                                reason="secgate-not-independent")
+                    continue
+                ro_files.append((str(trusted_pkg), str(trusted_pkg)))
+                keys = secgate_env()
+                if keys:
+                    env_file = store.jobs_dir / f"{job['id']}.secgate-env"
+                    atomic_write_text(
+                        env_file, "".join(f"{k}={v}\n" for k, v in keys.items()))
+                    ro_files.append((str(env_file), str(_secgate.ENV_PATH)))
+            try:
+                res = _run_gate(argv, cwd=wt, timeout=420.0, ro_files=ro_files)
+            finally:
+                if env_file is not None:
+                    try:
+                        env_file.unlink()
+                    except FileNotFoundError:
+                        pass
             missing = bool(res.get("missing"))
             # Exit codes: 0 pass, 10 warn (allowed, recorded), 20 block, 30 error.
             ok = res["rc"] in (0, 10)
