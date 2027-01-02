@@ -623,6 +623,12 @@ def run_gates(job: dict, store: JobStore, cfg: BuildConfig) -> bool:
     """Run the pre-PR gates on the built worktree.  True when all passed."""
     wt = Path(job["worktree"])
     results: dict = {}
+    if not cfg.gates:
+        # Never fail open: an empty gate list (e.g. --gates "") would
+        # otherwise let a self-proposed change reach commit/push/PR with
+        # no tests and no security gate at all.
+        park(job, store, "no gates configured: refusing to proceed ungated")
+        return False
     if not sandbox_available():
         # Never fail open: without bwrap every gate would look "missing" and
         # allow_missing_gates would skip them all.

@@ -344,6 +344,19 @@ def test_run_gates_secgate_exit_code_verdicts(repo, tmp_path, code, verdict, ok)
         assert job["status"] == "parked" and "secgate:block" in job["parked_reason"]
 
 
+def test_run_gates_empty_gate_list_fails_closed(repo, tmp_path):
+    # Tier 7 proof: a self-proposed change must not reach commit/push/PR
+    # with no gates at all (e.g. --gates ""). Empty means park, not pass.
+    (repo / "calc.py").write_text("changed\n", encoding="utf-8")
+    store, job = prep_job(tmp_path, repo, stage="built")
+    cfg = make_cfg(repo, tmp_path, gates=())
+
+    assert run_gates(job, store, cfg) is False
+    assert job["status"] == "parked"
+    assert "no gates" in job["parked_reason"]
+    assert job["stage"] == "built"
+
+
 def test_run_gates_missing_gate_fails_closed_unless_allowed(repo, tmp_path):
     (repo / "calc.py").write_text("changed\n", encoding="utf-8")
     missing = str(tmp_path / "no-such-gitleaks")
