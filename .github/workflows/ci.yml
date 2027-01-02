@@ -37,6 +37,17 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      # tests/test_app_grade_hardening.py drives eval/lib/app_grade.mjs
+      # through node and skips itself when node is absent.  Install a pinned
+      # node here so those tests always run in this job instead of silently
+      # skipping (or depending on whatever the runner image preinstalls).
+      # eval/README.md requires Node 22+; 24.22.1 is the pinned version the
+      # eval-js job below also uses.  No cache: the repo has no lockfile and
+      # no npm dependencies to install.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.22.1'
+
       - name: Install bubblewrap sandbox (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -52,6 +63,58 @@ jobs:
 
       - name: Run test suite
         run: python -m pytest -q
+
+  eval-js:
+    # The repo's JavaScript tests: the habit-lib baseline suite and the
+    # eight feature/fix grade.test.mjs suites under eval/tasks/.  Nothing
+    # else in CI ran them (pytest only reaches app_grade.mjs), so a broken
+    # grader or fixture could merge green.  Every step here exits non-zero
+    # on failure, which fails the job: no continue-on-error anywhere.
+    name: eval JS tests (node 24.22.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # eval/selftest.py is stdlib-only; it just needs a python to drive
+      # the node graders.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.22.1'
+
+      # Dependency-free fixture: `npm test` runs the package.json test
+      # script (node --test) with no npm install and no network.
+      - name: habit-lib baseline suite
+        working-directory: eval/fixtures/habit-lib
+        run: npm test
+
+      # Syntax-check every JS file in eval/, including the app graders
+      # (run.mjs) and lib/*.mjs that the steps above do not execute.
+      # xargs exits non-zero if any node --check fails; the count guard
+      # keeps an empty find from passing vacuously.
+      - name: Syntax-check eval JavaScript
+        run: |
+          count=$(find eval -type f \( -name '*.js' -o -name '*.mjs' \) | wc -l)
+          echo "checking $count JS files"
+          test "$count" -gt 0
+          find eval -type f \( -name '*.js' -o -name '*.mjs' \) -print0 \
+            | xargs -0 -r -n 1 node --check
+
+      # Oracle/noop/mutant integrity controls over the eight feature/fix
+      # tasks: each grade.test.mjs must pass on its golden, fail on the
+      # pristine fixture, and fail on its mutant.  --skip-app-arms leaves
+      # out the four browser-backed app graders (they need headless
+      # Chromium); their run.mjs files are still syntax-checked above.
+      # The report goes to RUNNER_TEMP so CI never dirties the committed
+      # eval/selftest_report.json.
+      - name: eval harness integrity controls (feature/fix JS graders)
+        run: python eval/selftest.py --skip-app-arms --report "$RUNNER_TEMP/eval-selftest-report.json"
 
   clean-container:
     name: clean container install from source (python:3.12-slim)

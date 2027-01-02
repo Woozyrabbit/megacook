@@ -34,6 +34,7 @@ from ..opencode_workers import (
 from .sandbox import (
     SandboxError,
     bwrap_argv,
+    communicate_capped,
     default_auth_file,
     opencode_realpath,
     sandbox_available,
@@ -58,6 +59,10 @@ _SANDBOX_FLAGS = ["--ro-bind / /", "--tmpfs $HOME", "--tmpfs /run",
                   "--unshare-pid", "--unshare-ipc", "--unshare-uts",
                   "--die-with-parent", "--new-session", "--clearenv"]
 _SANDBOX_ENV_NAMES = ["HOME", "LANG", "PATH", "TMPDIR"]
+# Per-stream cap on captured worker output.  A 900s opencode run streams JSON
+# events, so this is roomier than the 1MiB test/gate cap, but still bounded:
+# the answer is truncated to ANSWER_CHARS after capture either way.
+MAX_WORKER_OUTPUT_BYTES = 8 * 1024 * 1024
 
 
 class WorkerError(RuntimeError):
@@ -239,18 +244,19 @@ def _kill_group(proc: subprocess.Popen) -> None:
 
 
 def _wait(proc: subprocess.Popen, timeout: float):
-    """Return ``(rc, stdout, stderr, timed_out, seconds)`` for a started worker."""
+    """Return ``(rc, stdout, stderr, timed_out, seconds)`` for a started worker.
+
+    Capture is bounded per stream (``MAX_WORKER_OUTPUT_BYTES``): a worker
+    flooding stdout/stderr is killed at the cap (rc -9, marker in stderr)
+    instead of buffered unbounded in host memory for the whole timeout.
+    """
     t0 = time.monotonic()
     try:
-        out, err = proc.communicate(timeout=timeout)
-        return proc.returncode, out, err, False, round(time.monotonic() - t0, 3)
-    except subprocess.TimeoutExpired:
-        _kill_group(proc)
-        try:
-            out, err = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
-            out, err = "", ""
-        return -9, out, err, True, round(time.monotonic() - t0, 3)
+        rc, out, err, _exceeded = communicate_capped(
+            proc, timeout, cap=MAX_WORKER_OUTPUT_BYTES)
+        return rc, out, err, False, round(time.monotonic() - t0, 3)
+    except subprocess.TimeoutExpired as e:
+        return -9, e.output or "", e.stderr or "", True, round(time.monotonic() - t0, 3)
 
 
 class OpencodeCodeWorker:
@@ -389,7 +395,7 @@ class OpencodeCodeWorker:
         try:
             proc = subprocess.Popen(
                 argv, cwd=str(work), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL, text=True, env=self.env(), start_new_session=True,
+                stdin=subprocess.DEVNULL, env=self.env(), start_new_session=True,
             )
         except FileNotFoundError as e:
             raise WorkerError(f"worker binary not found: {e}") from e
@@ -576,7 +582,7 @@ class CommandWorker:
         try:
             proc = subprocess.Popen(
                 self.argv(prompt, workdir=work), cwd=str(work), stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, env=self.env(),
+                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=self.env(),
                 start_new_session=True,
             )
         except FileNotFoundError as e:

@@ -1,9 +1,11 @@
 """Behavioural coverage for megacook/server.py (loopback only, no external network)."""
 import io
 import json
+import os
 import signal
 import socket
 import threading
+import time
 from email.message import Message
 
 import pytest
@@ -200,6 +202,112 @@ def test_config_watcher_missing_reappearing_and_failed_reload(tmp_path):
     watcher.check_once()
     assert len(dr.reloads) == 3
     assert watcher.signature is not None
+
+
+def test_config_watcher_ignores_timestamp_only_changes(tmp_path):
+    """Metadata/timestamp churn must not reload an unchanged config.
+
+    A chmod to the mode the file already has (as permission/ACL sync tools
+    do) bumps ctime, and a touch bumps mtime+ctime, without changing the
+    bytes or the mode the reload trust check cares about. Fingerprinting
+    those timestamps made the unchanged-file poll reload again whenever
+    such churn landed between polls (the flaky
+    test_config_watcher_missing_reappearing_and_failed_reload).
+    """
+    class DummyRouter:
+        def __init__(self):
+            self.cfg_error = None
+            self.reloads = []
+
+        def reload_config(self, path):
+            self.reloads.append(path)
+            return True
+
+    path = tmp_path / "config.toml"
+    dr = DummyRouter()
+    watcher = ConfigWatcher(dr, str(path), interval=0.01)
+    path.write_text("a = 1\n", encoding="utf-8")
+    watcher.check_once()
+    assert len(dr.reloads) == 1
+
+    # ctime-only change: chmod to the existing mode until ctime moves
+    # (coarse-timestamp filesystems may need a tick to pass).
+    before = os.stat(path)
+    for _ in range(200):
+        os.chmod(path, before.st_mode & 0o7777)
+        if os.stat(path).st_ctime_ns != before.st_ctime_ns:
+            break
+        time.sleep(0.01)
+    after = os.stat(path)
+    assert after.st_ctime_ns != before.st_ctime_ns
+    assert after.st_mode == before.st_mode
+    assert after.st_mtime_ns == before.st_mtime_ns
+    watcher.check_once()
+    assert len(dr.reloads) == 1  # unchanged bytes+mode: no reload
+
+    # mtime+ctime change only: touch with identical content.
+    os.utime(path, ns=(after.st_atime_ns, after.st_mtime_ns + 2_000_000_000))
+    assert os.stat(path).st_mtime_ns != after.st_mtime_ns
+    watcher.check_once()
+    assert len(dr.reloads) == 1
+
+    # A real mode change still reloads: mode is part of the trust check
+    # (a writable config must be refused, a locked-down one accepted).
+    os.chmod(path, 0o440)
+    watcher.check_once()
+    assert len(dr.reloads) == 2
+
+    # A same-size content change still reloads via the digest.
+    os.chmod(path, 0o640)
+    watcher.check_once()
+    assert len(dr.reloads) == 3  # mode change back
+    path.write_text("b = 2\n", encoding="utf-8")
+    watcher.check_once()
+    assert len(dr.reloads) == 4
+
+
+def test_config_watcher_reloads_on_trust_metadata_changes(tmp_path):
+    """Ownership/link/parent changes must reload even with identical bytes.
+
+    Dropping ctime from the fingerprint also dropped the only signal that
+    the file was chowned or hardlinked, or that its parent directory (also
+    covered by the config trust check: root-owned, not writable) changed
+    mode. The fingerprint must carry uid/gid/nlink and the parent
+    directory's identity/mode/owner explicitly instead.
+    """
+    class DummyRouter:
+        def __init__(self):
+            self.cfg_error = None
+            self.reloads = []
+
+        def reload_config(self, path):
+            self.reloads.append(path)
+            return True
+
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    os.chmod(sub, 0o755)
+    path = sub / "config.toml"
+    path.write_text("a = 1\n", encoding="utf-8")
+    dr = DummyRouter()
+    watcher = ConfigWatcher(dr, str(path), interval=0.01)
+    watcher.check_once()
+    assert len(dr.reloads) == 0  # signature latched at construction
+
+    # A hardlink to the config changes st_nlink: another name now reaches
+    # the same inode, so trust must be re-evaluated.
+    os.link(path, sub / "alias.toml")
+    watcher.check_once()
+    assert len(dr.reloads) == 1
+
+    # Parent directory mode change: the trust check covers the directory
+    # too (a writable directory lets the config be replaced).
+    os.chmod(sub, 0o777)
+    try:
+        watcher.check_once()
+        assert len(dr.reloads) == 2
+    finally:
+        os.chmod(sub, 0o755)
 
 
 def test_config_watcher_thread_survives_check_exception(tmp_path):
