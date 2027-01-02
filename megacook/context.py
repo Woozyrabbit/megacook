@@ -177,6 +177,12 @@ def _safe_repr(value) -> str:
     return shown if len(shown) <= 80 else shown[:77] + "..."
 
 
+# Message keys already counted explicitly in estimate_message_tokens.
+_COUNTED_MESSAGE_KEYS = frozenset({
+    "role", "name", "tool_call_id", "content", "tool_calls", "function_call",
+})
+
+
 def estimate_message_tokens(message) -> int:
     if not isinstance(message, dict):
         return MESSAGE_OVERHEAD_TOKENS + _estimate_value(message)
@@ -193,6 +199,19 @@ def estimate_message_tokens(message) -> int:
         total += _estimate_value(message["tool_calls"])
     if message.get("function_call"):
         total += _estimate_value(message["function_call"])
+    # Message dicts are forwarded upstream verbatim (only request-level
+    # fields are allowlisted), so any other field a client resends in its
+    # history -- reasoning_content, audio, annotations, ... -- also
+    # consumes the model's context window.  Count it (key and value, via
+    # the same bounded/cycle-safe estimator) instead of treating it as
+    # free, or fit and compaction decisions are made on a fiction.
+    # Messages without extra fields estimate exactly as before.
+    for key, value in message.items():
+        if key in _COUNTED_MESSAGE_KEYS:
+            continue
+        total += estimate_text_tokens(key if isinstance(key, str)
+                                      else _safe_str(key))
+        total += _estimate_value(value)
     return total
 
 
