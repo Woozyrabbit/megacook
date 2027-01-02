@@ -23,6 +23,8 @@ def test_rules_classify_ack_status_chat_and_heavy():
     assert classify("how's it going") == "status"
     assert classify("tell me a joke") == "chat"
     assert classify("fix the failing CI and push a PR") == "heavy"
+    assert classify("send me an update") == "heavy"
+    assert classify("send me an update?") == "heavy"
     assert classify("```python\nprint(1)\n```") == "heavy"
     assert classify("x" * 500) == "heavy"
 
