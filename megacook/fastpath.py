@@ -39,7 +39,7 @@ _STATUS = ("status", "progress", "how's it going", "hows it going",
 _HEAVY = re.compile(
     r"\b(build|fix|debug|code|write|implement|refactor|research|plan|"
     r"email|push|merge|deploy|review|analyse|analyze|investigate|"
-    r"create|open a pr|pull request|run the tests?|test suite)\b")
+    r"create|open a pr|pull request|run the tests?|test suite|send)\b")
 
 
 def classify(text) -> str:
@@ -50,10 +50,12 @@ def classify(text) -> str:
     lowered = stripped.lower().rstrip("!. ")
     if lowered in _ACKS or lowered.startswith(("thanks", "thank you", "cheers")):
         return "ack"
-    if any(s in lowered for s in _STATUS):
-        return "status"
+    # An action request beats a status phrase: "send me an update" is work,
+    # not a status query. Checked first so the verbs can't be shadowed.
     if "```" in stripped or len(stripped) > _HEAVY_CHARS or _HEAVY.search(lowered):
         return "heavy"
+    if any(s in lowered for s in _STATUS):
+        return "status"
     return "chat"
 
 
