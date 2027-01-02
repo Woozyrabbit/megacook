@@ -2,7 +2,8 @@
 """Fast-reply integration probe: ack + first-token through Cookie's router,
 warm-pool executor and Milk's metrics harness."""
 import json, sys, time
-sys.path.insert(0, "/home/big-zenith/bigz-work/wt-fastreply-20270102")
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from megacook.fastpath import FastPathRouter
 from megacook.metrics_harness import MetricsHarness, RequestTimer
 from megacook.warm_pool import WarmPool
