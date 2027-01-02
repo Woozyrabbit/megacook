@@ -86,3 +86,25 @@ def test_local_health_malformed_config_reports_not_ok(monkeypatch):
     assert report["ok"] is False
     assert report["quota"]["ok"] is False
     assert report["autoscaler"] == {"ok": False, "status": "unavailable"}
+
+
+# --- Cream shepherd: newer main hardening must not be reverted by the
+# old-base PR (strict JSON, bounded state/staleness, huge-int safety).
+def test_autoscaler_duplicate_timestamp_key_is_invalid():
+    raw = '{"timestamp": 0, "timestamp": 1000}'
+    assert check_autoscaler({}, _Store(raw=raw), now=1000.0) == INVALID
+
+
+def test_autoscaler_absurd_stale_threshold_is_invalid():
+    cfg = {"health": {"autoscaler_stale_seconds": 10**12}}
+    assert check_autoscaler(cfg, _Store(), now=1000.0) == INVALID
+
+
+def test_autoscaler_oversized_state_is_invalid():
+    raw = json.dumps({"timestamp": 1000, "pad": "x" * 70000})
+    assert check_autoscaler({}, _Store(raw=raw), now=1000.0) == INVALID
+
+
+def test_router_huge_int_timeout_reports_down():
+    result = health_mod.check_router({}, timeout=10**400)
+    assert result["ok"] is False

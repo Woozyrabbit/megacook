@@ -384,3 +384,88 @@ def test_read_env_oversized_refused(tmp_path):
 def test_read_env_directory_and_missing(tmp_path):
     assert model_client._read_env("FOO_KEY", str(tmp_path)) is None
     assert model_client._read_env("FOO_KEY", str(tmp_path / "nope")) is None
+
+
+# --- Cream shepherd: strict-reviewer regressions ---------------------------
+
+def test_huge_int_quota_and_params_fail_closed(transport, monkeypatch):
+    transport.add("https://openrouter.ai/api/v1/key",
+                  body=b'{"data": {"limit_remaining": 1' + b"0" * 400 + b"}}")
+    with pytest.raises(model_client.QuotaError):
+        model_client.RouterClient(retries=0).openrouter_remaining()
+    rc = model_client.RouterClient(min_or_remaining=10)
+    monkeypatch.setattr(rc, "openrouter_remaining", lambda: 10**400)
+    with pytest.raises(model_client.QuotaError):
+        rc.guard_quota(["openrouter/free"])
+    transport.add("http://127.0.0.1:8787/v1/chat/completions", body=CHAT_OK)
+    res = model_client.RouterClient(retries=0).chat(
+        "m", [{"role": "user", "content": "x"}], max_tokens=10**400)
+    assert res["ok"] is False and transport.requests == [
+        ("https://openrouter.ai/api/v1/key", "Bearer fake-or-key")]
+
+
+def test_guard_quota_string_or_invalid_models_never_skips(monkeypatch):
+    rc = model_client.RouterClient(min_or_remaining=10)
+    monkeypatch.setattr(rc, "openrouter_remaining", lambda: 0)
+    with pytest.raises(model_client.QuotaError):
+        rc.guard_quota("openrouter/free")
+    with pytest.raises(model_client.QuotaError):
+        rc.guard_quota(123)
+
+
+def test_quota_deep_duplicate_and_non_utf8_payloads_fail_closed(transport):
+    for body in (b"[" * 5000 + b"]" * 5000,
+                 b'{"data": {"limit_remaining": 0, "limit_remaining": 999}}',
+                 b'{"data": {"limit_remaining": 999}}\xff'):
+        transport.add("https://openrouter.ai/api/v1/key", body=body)
+        with pytest.raises(model_client.QuotaError):
+            model_client.RouterClient(retries=0).openrouter_remaining()
+
+
+def test_usage_negative_or_huge_percent_is_none(transport):
+    for pct in (-50, 10**400):
+        transport.add(model_client.GO_BASE + "/usage",
+                      body={"usage": {"rolling": {"percent": pct},
+                                      "weekly": {"percent": 1},
+                                      "monthly": {"percent": 1}}})
+        assert model_client.ModelClient(retries=0).opencode_go_usage() is None
+
+
+def test_chat_bad_model_or_task_id_refused_before_request(transport):
+    transport.add(model_client.GO_BASE + "/chat/completions", body=CHAT_OK)
+    assert model_client.ModelClient(retries=0).chat(None, [])["ok"] is False
+    res = model_client.ModelClient(retries=0).chat(
+        "go/m", [{"role": "user", "content": "x"}], task_id="a\r\nX-Evil: 1")
+    assert res["ok"] is False
+    assert transport.requests == []
+
+
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1:8787/?x=1", "http://127.0.0.1:8787/#frag",
+    "http://127.0.0.1:99999", "http://127.0.0.1:8787/\r\nX: y",
+    "http://127.0.0.1:8787/a b",
+])
+def test_router_base_url_ambiguous_refused(url):
+    with pytest.raises(ValueError):
+        model_client.RouterClient(base_url=url)
+
+
+def test_read_env_hardlink_and_control_value_refused(tmp_path):
+    real = tmp_path / "real"
+    real.write_text("FOO_KEY=abc123\n")
+    hard = tmp_path / "hard"
+    os.link(real, hard)
+    assert model_client._read_env("FOO_KEY", str(hard)) is None
+    p = tmp_path / "env"
+    p.write_text("FOO_KEY=abc\x7f123\n")
+    assert model_client._read_env("FOO_KEY", str(p)) is None
+
+
+def test_error_body_never_echoes_key_or_controls(transport):
+    transport.add(model_client.GO_BASE + "/chat/completions", status=500,
+                  body=b"boom fake-go-key \x1b[31m\r\nforged")
+    res = model_client.ModelClient(retries=0).chat(
+        "go/m", [{"role": "user", "content": "x"}])
+    assert res["ok"] is False
+    assert "fake-go-key" not in res["error"]
+    assert "\x1b" not in res["error"] and "\r" not in res["error"]

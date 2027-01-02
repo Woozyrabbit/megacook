@@ -35,6 +35,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -83,6 +84,13 @@ MAX_REDUCE_GROUP = 256
 MAX_REPLY_BYTES = 4 * 1024 * 1024
 MAX_ERROR_BODY_BYTES = 64 * 1024
 MAX_RECORD_DEPTH = 100
+# `batch list` discovery bounds: a scan never walks an unbounded directory
+# and never reads an unbounded (possibly planted) manifest into memory.
+# The manifest cap matches load_manifest: a checkpoint status/resume
+# refuse as corrupt must not list as healthy.
+MAX_LIST_ENTRIES = 10_000
+MAX_LIST_MANIFEST_BYTES = MAX_MANIFEST_BYTES
+STATE_DIR_SUFFIX = ".megacook-batch"
 DOCUMENT_TASKS = ("summarise", "extract", "translate")
 DOCUMENT_SUFFIXES = {".txt", ".md", ".markdown"}
 _QUOTA_CODES = ("free_lanes_exhausted", "free_lanes_exhausted_queued",
@@ -618,6 +626,198 @@ def batch_status(state_dir, manifest=None) -> dict:
             "pending": max(0, total - done), "calls_made": manifest.get("calls_made", 0),
             "max_calls": manifest.get("max_calls"), "out": manifest.get("out"),
             "state_dir": str(state_dir)}
+
+
+def _list_row(state_dir: Path, parent_fd=None) -> dict:
+    """Counts-only status row for one checkpoint, or raise BatchError.
+
+    Never follows a symlink (state dir or manifest), never opens anything
+    but a single-link regular file, reads a bounded number of bytes, and
+    never echoes manifest content: only kind/status/counts leave this
+    function.  The state dir is pinned by fd and the manifest opened
+    relative to it, so a path swapped mid-scan cannot redirect the read.
+    """
+    name = state_dir.name if parent_fd is not None else str(state_dir)
+    try:
+        info = os.lstat(name, dir_fd=parent_fd)
+    except (OSError, ValueError):
+        raise BatchError("checkpoint cannot be inspected") from None
+    if stat.S_ISLNK(info.st_mode):
+        raise BatchError("checkpoint directory is a symlink; refusing to follow it")
+    if not stat.S_ISDIR(info.st_mode):
+        raise BatchError("checkpoint path is not a directory")
+    try:
+        dir_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                         | os.O_NONBLOCK, dir_fd=parent_fd)
+    except (OSError, ValueError):
+        raise BatchError("checkpoint cannot be inspected") from None
+    try:
+        pinned = os.fstat(dir_fd)
+        if not stat.S_ISDIR(pinned.st_mode) \
+                or (pinned.st_dev, pinned.st_ino) != (info.st_dev, info.st_ino):
+            raise BatchError("checkpoint directory changed while listing")
+        try:
+            info = os.lstat(MANIFEST_NAME, dir_fd=dir_fd)
+        except OSError:
+            raise BatchError("no manifest in checkpoint directory") from None
+        if stat.S_ISLNK(info.st_mode):
+            raise BatchError("manifest is a symlink; refusing to follow it")
+        if not stat.S_ISREG(info.st_mode):
+            raise BatchError("manifest is not a regular file")
+        if info.st_nlink != 1:
+            raise BatchError("manifest is hardlinked; refusing to follow it")
+        try:
+            fd = os.open(MANIFEST_NAME, os.O_RDONLY | os.O_NOFOLLOW
+                         | os.O_NONBLOCK, dir_fd=dir_fd)
+        except OSError:
+            raise BatchError("manifest cannot be read") from None
+        try:
+            pinned = os.fstat(fd)
+            if not stat.S_ISREG(pinned.st_mode) or pinned.st_nlink != 1 \
+                    or (pinned.st_dev, pinned.st_ino) != (info.st_dev, info.st_ino):
+                raise BatchError("manifest changed while listing")
+            chunks, remaining = [], MAX_LIST_MANIFEST_BYTES + 1
+            while remaining > 0:
+                chunk = os.read(fd, min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
+        except OSError:
+            raise BatchError("manifest cannot be read") from None
+        finally:
+            os.close(fd)
+        if len(data) > MAX_LIST_MANIFEST_BYTES:
+            raise BatchError(
+                f"manifest is too large (over {MAX_LIST_MANIFEST_BYTES} bytes); refusing")
+        try:
+            manifest = json.loads(data.decode("utf-8"),
+                                  object_pairs_hook=_strict_json_pairs,
+                                  parse_constant=_reject_constant,
+                                  parse_float=_finite_float)
+        except (ValueError, RecursionError):
+            raise BatchError("manifest is unreadable/corrupt") from None
+        if not isinstance(manifest, dict) \
+                or not _is_nonneg_int(manifest.get("version")) \
+                or manifest["version"] != 1:
+            raise BatchError("manifest has an unknown format")
+        try:
+            _validate_manifest(manifest, state_dir)
+        except BatchError:
+            raise BatchError("manifest has an unknown format") from None
+        kind, status = manifest.get("kind"), manifest.get("status")
+        order, results = manifest.get("order"), manifest.get("results")
+        calls_made = manifest.get("calls_made", 0)
+        max_calls = manifest.get("max_calls")
+        # "error" is a real persisted status (document batches); the rest
+        # are the runner's.  Counts must reconcile: unique order ids and
+        # results only for ids in the order, or the row would fabricate
+        # totals a corrupt/planted manifest never earned.
+        if kind not in ("run", "document") \
+                or status not in ("running", "paused", "complete",
+                                  "cancelled", "error") \
+                or not isinstance(order, list) \
+                or not isinstance(results, dict) \
+                or len(set(order)) != len(order) \
+                or not set(results) <= set(order) \
+                or calls_made > MAX_CALLS_CAP \
+                or (max_calls is not None and max_calls > MAX_CALLS_CAP):
+            raise BatchError("manifest has an unknown format")
+        counts = {"ok": 0, "error": 0}
+        for row in results.values():
+            counts[row["status"]] += 1
+        if status != "complete":
+            try:
+                cancel = os.lstat(CANCEL_NAME, dir_fd=dir_fd)
+            except OSError:
+                cancel = None
+            # Only the regular file cancel_batch writes counts; a planted
+            # symlink/directory named "cancel" must not fabricate a
+            # cancellation.
+            if cancel is not None and stat.S_ISREG(cancel.st_mode):
+                status = "cancelled"
+        total = len(order)
+        return {"kind": kind, "status": status, "total": total,
+                "completed": counts["ok"], "errors": counts["error"],
+                "pending": total - counts["ok"] - counts["error"],
+                "calls_made": calls_made, "max_calls": max_calls,
+                "state_dir": str(state_dir)}
+    finally:
+        os.close(dir_fd)
+
+
+def list_batches(directory=".") -> list:
+    """Discover resumable checkpoints in *directory*, read-only (#248).
+
+    Immediate ``*.megacook-batch`` children are listed in sorted order; if
+    *directory* is itself a state dir (it holds a manifest, e.g. a custom
+    ``--state-dir``, or its name carries the state-dir suffix) only it is
+    listed.  Rows carry counts only -- never prompt or result content.
+    A corrupt or planted entry (bad/duplicate-key JSON, symlinked or
+    hardlinked state dir or manifest, non-directory, oversize manifest)
+    becomes a ``status: "corrupt"`` row instead of hiding the good
+    batches; links are never followed and nothing is written.  A
+    missing, non-directory or symlinked scan root raises BatchError.
+    """
+    try:
+        raw = os.fspath(directory)
+    except TypeError:
+        raise BatchError("batch list directory must be a path") from None
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise BatchError("batch list directory must be a path")
+    try:
+        root = Path(raw)
+        info = os.lstat(root)
+    except (OSError, ValueError, TypeError):
+        raise BatchError("batch list directory does not exist") from None
+    if stat.S_ISLNK(info.st_mode):
+        raise BatchError("batch list directory is a symlink; refusing")
+    if not stat.S_ISDIR(info.st_mode):
+        raise BatchError("batch list path is not a directory")
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                          | os.O_NONBLOCK)
+    except (OSError, ValueError):
+        raise BatchError("batch list directory cannot be read") from None
+    try:
+        pinned = os.fstat(root_fd)
+        if not stat.S_ISDIR(pinned.st_mode) \
+                or (pinned.st_dev, pinned.st_ino) != (info.st_dev, info.st_ino):
+            raise BatchError("batch list directory changed while listing")
+        try:
+            os.lstat(MANIFEST_NAME, dir_fd=root_fd)
+            is_state_dir = True
+        except OSError:
+            is_state_dir = root.name.endswith(STATE_DIR_SUFFIX)
+        if is_state_dir:
+            candidates = [(root, None)]
+        else:
+            names, scanned = [], 0
+            try:
+                with os.scandir(root_fd) as entries:
+                    for entry in entries:
+                        scanned += 1
+                        if scanned > MAX_LIST_ENTRIES:
+                            raise BatchError(
+                                f"batch list directory has over "
+                                f"{MAX_LIST_ENTRIES} entries; refusing to scan")
+                        if entry.name.endswith(STATE_DIR_SUFFIX):
+                            names.append(entry.name)
+            except OSError:
+                raise BatchError(
+                    "batch list directory cannot be read") from None
+            candidates = [(root / name, root_fd) for name in sorted(names)]
+        rows = []
+        for candidate, parent_fd in candidates:
+            try:
+                rows.append(_list_row(candidate, parent_fd))
+            except BatchError as exc:
+                rows.append({"status": "corrupt", "error": str(exc),
+                             "state_dir": str(candidate)})
+        return rows
+    finally:
+        os.close(root_fd)
 
 
 # ---------------------------------------------------------------------------

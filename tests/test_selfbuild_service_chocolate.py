@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from megacook.selfbuild.checkpoint import JobStore, job_id_for
+from megacook.selfbuild.checkpoint import CheckpointError, JobStore, job_id_for
 from megacook.selfbuild.service import service_status_report
 
 NOW = 1_767_225_600.0  # 2026-01-01T00:00:00Z
@@ -297,6 +297,50 @@ def test_corrupt_job_fields_are_sanitised(tmp_path):
     assert report["jobs"]["items"] == [{
         "id": "sb-odd", "status": "active", "stage": "queued",
         "rounds": None, "updated_at": None}]
+    assert "SECRET" not in json.dumps(report)
+
+
+def test_corrupt_active_job_blocks_plan_and_load_all_refuse_it(tmp_path):
+    """Hardening preserved: reported sanitised, never resumed/adopted."""
+    store = make_store(tmp_path)
+    store.path("sb-odd").write_text(json.dumps({
+        "id": "sb-odd", "stage": "queued", "status": "active",
+        "request": "Odd job", "rounds": "SECRET-ROUNDS",
+        "updated_at": "SECRET-TIME",
+        "created_at": "2026-01-01T00:00:00Z"}), encoding="utf-8")
+    write_request(store, "later.request", "Wait in the inbox")
+
+    report = service_status_report(store, now_epoch=NOW)
+
+    assert report["jobs"]["total"] == 1
+    assert report["jobs"]["unreadable_checkpoints"] == 0
+    assert report["jobs"]["by_status"]["active"] == 1
+    assert report["jobs"]["by_stage"]["queued"] == 1
+    assert report["plan"]["next_action"] == {
+        "kind": "blocked", "reason": "corrupt_checkpoint"}
+    assert "SECRET" not in json.dumps(report)
+    with pytest.raises(CheckpointError):
+        store.load("sb-odd")
+    assert store.all() == []
+    assert store.active() == []
+
+
+def test_corrupt_duplicate_blocks_plan_instead_of_move_to_done(tmp_path):
+    store = make_store(tmp_path)
+    jid = job_id_for("Already finished")
+    store.path(jid).write_text(json.dumps({
+        "id": jid, "stage": "queued", "status": "parked",
+        "request": "Already finished", "pushed": "SECRET-PUSHED",
+        "created_at": "2026-01-01T00:00:00Z"}), encoding="utf-8")
+    write_request(store, "dupe.request", "Already finished")
+
+    report = service_status_report(store, now_epoch=NOW)
+
+    assert report["jobs"]["items"] == [{
+        "id": jid, "status": "parked", "stage": "queued",
+        "rounds": None, "updated_at": None}]
+    assert report["plan"]["next_action"] == {
+        "kind": "blocked", "reason": "corrupt_checkpoint"}
     assert "SECRET" not in json.dumps(report)
 
 

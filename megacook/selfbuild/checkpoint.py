@@ -21,6 +21,19 @@ Layout::
         service.lock            flock guarding against two services
 
 Nothing here touches the network, a model or git: it is plain JSON files.
+
+Fail-closed rules: job ids match a strict safe pattern (no separators or
+dots, so an id can never traverse out of ``jobs/``); ``save`` validates
+stage/status/request/field types and serialises strict JSON before
+touching disk; reads are bounded, regular-file, no-follow and strict JSON
+(duplicate keys and non-finite numbers refused); ``create`` refuses an
+existing id whose request differs (a hash collision is loud, never
+adoption of another job). The minted id length is unchanged so existing
+checkpoints keep resuming; the collision check is what makes the short
+id safe. ``all()`` keeps listing-level tolerance for minimal legacy
+checkpoints; strictness is enforced on load/save.  Corrupt field types
+are refused by load/all/active but surfaced sanitised (never echoed,
+never resumable) by the report-only ``inventory_jobs()``/``report()``.
 """
 from __future__ import annotations
 
@@ -43,6 +56,8 @@ STAGES = ("queued", "prepared", "built", "gated", "committed", "pushed", "done")
 TERMINAL_STATUSES = ("done", "parked", "failed", "dry-run")
 
 MAX_EVENTS = 400
+
+MAX_JOBS = 10000
 
 # Bounds for report(): rows returned per list, and directory entries scanned
 # before the inventory declares itself truncated instead of walking (and
@@ -136,9 +151,14 @@ def job_title(request: str, limit: int = 68) -> str:
     return first or "self-build change"
 
 
+def _short(value) -> str:
+    text = repr(value)
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
 def _validate_job_id(job_id) -> str:
     if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
-        raise CheckpointError(f"invalid job id {job_id!r}")
+        raise CheckpointError(f"invalid job id {_short(job_id)}")
     return job_id
 
 
@@ -190,15 +210,54 @@ def _validate_json_value(root) -> None:
             f"checkpoint value of type {type(value).__name__} is not JSON")
 
 
-def _validate_job_shape(job) -> str:
-    """The shape load() requires, checked before save() persists anything."""
+_STRING_FIELDS = ("title", "branch", "repo", "base", "base_branch",
+                  "worktree", "base_commit", "commit", "pr_url",
+                  "parked_reason", "request_file", "created_at",
+                  "updated_at", "last_signature")
+
+
+def _validate_job_shape(job, *, strict=True, inventory=False) -> str:
+    """The shape load() requires, checked before save() persists anything.
+
+    ``strict=False`` is the listing level used by ``all()``: id/stage and
+    the types of fields that are present, tolerating minimal legacy
+    checkpoints (no request/status, odd created_at) in listings while
+    ``load`` and ``save`` still refuse them.  ``inventory=True`` is the
+    ``report()`` level: corrupt field types (bad rounds/pushed/request)
+    are inventoried as fixed issue codes by the payload-free report
+    instead of making the file unreadable, so only id/stage, status if
+    present, and the events shape are required there.
+    """
     if not isinstance(job, dict):
         raise CheckpointError("checkpoint job is not an object")
     job_id = _validate_job_id(job.get("id"))
     if job.get("stage") not in STAGES:
-        raise CheckpointError(f"checkpoint has unknown stage {job.get('stage')!r}")
-    if "status" in job and job["status"] not in STATUSES:
-        raise CheckpointError(f"checkpoint has unknown status {job['status']!r}")
+        raise CheckpointError(
+            f"checkpoint has unknown stage {_short(job.get('stage'))}")
+    if strict or "status" in job:
+        if job.get("status") not in STATUSES:
+            raise CheckpointError(
+                f"checkpoint has unknown status {_short(job.get('status'))}")
+    request = job.get("request")
+    if strict and (not isinstance(request, str) or not request.strip()):
+        raise CheckpointError("checkpoint request is missing or empty")
+    if not inventory:
+        if request is not None and not isinstance(request, str):
+            raise CheckpointError("checkpoint request is not a string")
+        for field in ("rounds", "max_rounds"):
+            value = job.get(field)
+            if value is not None and (isinstance(value, bool)
+                                      or not isinstance(value, int)
+                                      or value < 0):
+                raise CheckpointError(
+                    f"checkpoint {field} is not a non-negative integer")
+        if "pushed" in job and not isinstance(job["pushed"], bool):
+            raise CheckpointError("checkpoint pushed is not a boolean")
+    if strict:
+        for field in _STRING_FIELDS:
+            value = job.get(field)
+            if value is not None and not isinstance(value, str):
+                raise CheckpointError(f"checkpoint {field} is not a string")
     if "events" in job:
         events = job["events"]
         if not isinstance(events, list) or not all(
@@ -298,7 +357,7 @@ class JobStore:
         try:
             info = os.lstat(self.jobs_dir)
         except FileNotFoundError:
-            self.jobs_dir.mkdir(parents=True, exist_ok=True)
+            self.jobs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             info = os.lstat(self.jobs_dir)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise CheckpointError(f"{self.jobs_dir} is not a real directory")
@@ -374,21 +433,11 @@ class JobStore:
             raise CheckpointError(f"cannot read checkpoint {path}: {e}") from e
         return data
 
-    def _validated(self, data, job_id: str, path: Path) -> dict:
+    def _validated(self, data, job_id: str, path: Path, *, strict=True,
+                   inventory=False) -> dict:
         if not isinstance(data, dict) or data.get("id") != job_id:
             raise CheckpointError(f"checkpoint {path} is not a job for {job_id}")
-        if data.get("stage") not in STAGES:
-            raise CheckpointError(
-                f"checkpoint {path} has unknown stage {data.get('stage')!r}")
-        if "status" in data and data["status"] not in STATUSES:
-            raise CheckpointError(
-                f"checkpoint {path} has unknown status {data['status']!r}")
-        if "events" in data:
-            events = data["events"]
-            if not isinstance(events, list) or not all(
-                    isinstance(row, dict) for row in events):
-                raise CheckpointError(
-                    f"checkpoint {path} events is not a list of objects")
+        _validate_job_shape(data, strict=strict, inventory=inventory)
         return data
 
     def load(self, job_id: str) -> dict | None:
@@ -406,25 +455,87 @@ class JobStore:
             raise CheckpointError(f"no checkpoint for job {job_id}")
         return job
 
-    def all(self) -> list[dict]:
-        """Every readable job, oldest first; skips anything untrustworthy.
+    def _listed_jobs(self, *, inventory=False) -> list:
+        """(job, corrupt) pairs, oldest first; skips anything untrustworthy.
 
         Planted links/FIFOs, oversized or strict-JSON-violating files, and
         dicts whose id/stage/status/events shape load() would reject are
-        skipped rather than crashing or hanging the listing.
+        skipped rather than crashing or hanging the listing.  With
+        ``inventory=True`` a job whose corrupt field types (bad
+        rounds/max_rounds/pushed/request) listing-level validation refuses
+        is kept and flagged ``corrupt`` instead of skipped, so an operator
+        report can surface it sanitised; it is never a resumable job.
         """
         self._check_jobs_dir()
+        paths = []
+        try:
+            entries_ctx = os.scandir(self.jobs_dir)
+        except FileNotFoundError:
+            return []
+        with entries_ctx as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json"):
+                    continue
+                paths.append(self.jobs_dir / entry.name)
+                if len(paths) > MAX_JOBS:
+                    raise CheckpointError(
+                        f"too many checkpoints in {self.jobs_dir}")
         jobs = []
-        for path in sorted(self.jobs_dir.glob("*.json")):
+        for path in sorted(paths):
             if not _JOB_ID_RE.fullmatch(path.stem):
                 continue
             try:
                 data = self._read_checkpoint(path)
-                jobs.append(self._validated(data, path.stem, path))
+                job = self._validated(data, path.stem, path, strict=False,
+                                      inventory=inventory)
             except (CheckpointError, FileNotFoundError):
                 continue
-        jobs.sort(key=lambda j: (str(j.get("created_at") or ""), j.get("id") or ""))
+            corrupt = False
+            if inventory:
+                try:
+                    _validate_job_shape(job, strict=False)
+                except CheckpointError:
+                    corrupt = True
+            jobs.append((job, corrupt))
+        jobs.sort(key=lambda row: (str(row[0].get("created_at") or ""),
+                                   row[0].get("id") or ""))
         return jobs
+
+    def all(self) -> list[dict]:
+        """Every readable job, oldest first; skips anything untrustworthy.
+
+        Corrupt field types are refused here (and by load()/active()):
+        only the sanitised inventory below may report such a job.
+        """
+        return [job for job, _corrupt in self._listed_jobs()]
+
+    def inventory_jobs(self) -> list[dict]:
+        """Sanitised job rows for operator reports; never resumable jobs.
+
+        Like report(), corrupt field types are inventoried rather than
+        making the checkpoint vanish from the listing: each row carries
+        only the validated id/status/stage, rounds/updated_at sanitised
+        to None when corrupt, and a ``corrupt`` flag for jobs listing-
+        level validation (all()/load()) refuses.  No other checkpoint
+        field is copied, so a corrupt or secret value cannot ride out
+        through a report built on these rows, and callers must fail
+        closed (never resume/adopt) on a ``corrupt`` row.
+        """
+        rows = []
+        for job, corrupt in self._listed_jobs(inventory=True):
+            rounds = job.get("rounds")
+            updated = job.get("updated_at")
+            rows.append({
+                "id": job["id"],
+                "status": job.get("status"),
+                "stage": job["stage"],
+                "rounds": (rounds if type(rounds) is int
+                           and 0 <= rounds <= 1_000_000 else None),
+                "updated_at": (updated if _parse_timestamp(updated)
+                               is not None else None),
+                "corrupt": corrupt,
+            })
+        return rows
 
     def find_by_request(self, request: str) -> dict | None:
         return self.load(job_id_for(request))
@@ -459,6 +570,10 @@ class JobStore:
         jid = job_id_for(request)
         existing = self.load(jid)
         if existing is not None:
+            if normalise_request(existing["request"]) != normalise_request(request):
+                raise CheckpointError(
+                    f"job id {jid} already belongs to a different request; "
+                    "refusing to adopt it")
             return existing
         job = new_job(request, repo=repo, base=base, base_branch=base_branch,
                       branch=branch, now=now)
@@ -467,6 +582,8 @@ class JobStore:
     def update(self, job: dict, **fields) -> dict:
         if not isinstance(job, dict):
             raise CheckpointError("checkpoint job is not an object")
+        if "id" in fields and fields["id"] != job.get("id"):
+            raise CheckpointError("a checkpoint id cannot be changed")
         candidate = dict(job)
         candidate.update(fields)
         self.save(candidate)
@@ -478,8 +595,10 @@ class JobStore:
         """Append an event to the checkpoint and persist immediately."""
         if not isinstance(job, dict):
             raise CheckpointError("checkpoint job is not an object")
-        if not isinstance(kind, str) or not kind:
-            raise CheckpointError("checkpoint event kind is not a string")
+        if not isinstance(kind, str) or not kind.strip() or len(kind) > 128:
+            raise CheckpointError("checkpoint event kind is not a valid string")
+        if "ts" in data or "kind" in data:
+            raise CheckpointError("event data cannot forge ts/kind")
         row = {"ts": utc_now(), "kind": kind}
         row.update(data)
         candidate = dict(job)
@@ -668,7 +787,8 @@ class JobStore:
                                     data = self._read_checkpoint(
                                         name, dir_fd=dir_fd)
                                     job = self._validated(
-                                        data, stem, self.jobs_dir / name)
+                                        data, stem, self.jobs_dir / name,
+                                        strict=False, inventory=True)
                                 except FileNotFoundError:
                                     reason = "vanished"
                                 except CheckpointError:

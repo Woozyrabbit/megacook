@@ -64,7 +64,14 @@ def _open(req, timeout):
 
 
 def _is_number(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    # Bound ints before any float conversion: math.isfinite(10**400) raises
+    # OverflowError, which must read as "not a usable number", not crash a
+    # quota/usage guard open or closed by accident.
+    if isinstance(v, int):
+        return -10**18 <= v <= 10**18
+    return math.isfinite(v)
 
 
 def _valid_timeout(v):
@@ -79,10 +86,26 @@ def _read_capped(resp, cap):
 
 
 def _parse_json(data):
+    # Strict JSON: duplicate keys (limit_remaining 0 then 999), NaN/Infinity
+    # literals, non-UTF8 bytes and absurd nesting are all malformed data,
+    # never a value a guard may read permissively or an exception type a
+    # caller could mistake for a transport outage.
+    def _no_dupes(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError("duplicate key in JSON response")
+            out[k] = v
+        return out
+
+    def _no_constant(name):
+        raise ValueError(f"non-finite constant {name} in JSON response")
+
     try:
-        return json.loads(data.decode("utf-8", "replace"))
-    except ValueError as e:
-        raise _BadResponse(f"invalid JSON response: {e}") from e
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_no_dupes,
+                          parse_constant=_no_constant)
+    except (ValueError, RecursionError) as e:
+        raise _BadResponse("invalid JSON response") from None
 
 
 def _get_json(url, headers, timeout, cap=MAX_PROBE_BYTES):
@@ -103,7 +126,8 @@ def _read_env(name, *paths):
             continue
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_ENV_BYTES:
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 \
+                    or st.st_size > MAX_ENV_BYTES:
                 continue
             chunks, total = [], 0
             while total <= MAX_ENV_BYTES:
@@ -130,7 +154,7 @@ def _read_env(name, *paths):
                     value = value[1:-1]
                 # A key with whitespace/control characters is malformed;
                 # treat it as not found rather than sending it as a header.
-                if value and not any(c.isspace() or ord(c) < 0x20 for c in value):
+                if value and all(0x21 <= ord(c) <= 0x7e for c in value):
                     return value
                 return None
     return None
@@ -155,13 +179,32 @@ def _check_chat_params(max_tokens, temperature):
     return int(max_tokens), temperature
 
 
+def _valid_model(model):
+    return isinstance(model, str) and 0 < len(model) <= 256 and all(
+        0x21 <= ord(c) <= 0x7e for c in model)
+
+
+def _valid_task_id(task_id):
+    return task_id is None or (isinstance(task_id, str)
+                               and 0 < len(task_id) <= 128 and all(
+                                   0x21 <= ord(c) <= 0x7e for c in task_id))
+
+
 def _check_client_config(base_url, timeout, retries, min_or_remaining):
     if not isinstance(base_url, str) or not base_url:
         raise ValueError("base_url must be a non-empty string")
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in base_url):
+        raise ValueError("base_url must not contain whitespace or controls")
     parts = urllib.parse.urlsplit(base_url)
-    if parts.scheme not in ("http", "https") or not parts.netloc \
-            or parts.username or parts.password:
-        raise ValueError("base_url must be an http(s) URL without credentials")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("base_url has an invalid port") from None
+    if parts.scheme not in ("http", "https") or not parts.hostname \
+            or parts.username or parts.password or parts.query or parts.fragment \
+            or (port is not None and not 1 <= port <= 65535):
+        raise ValueError("base_url must be an http(s) URL without credentials, "
+                         "query or fragment")
     if not _valid_timeout(timeout):
         raise ValueError("timeout must be a finite number in (0, 3600]")
     if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= 10:
@@ -213,21 +256,26 @@ class RouterClient:
             return None
         if not _is_number(remaining):
             raise QuotaError(
-                f"OpenRouter limit_remaining is not a finite number: {remaining!r}")
+                "OpenRouter limit_remaining is not a finite number")
         return remaining
 
     def guard_quota(self, models):
         if not _is_number(self.min_or_remaining) or self.min_or_remaining < 0:
             raise QuotaError("min_or_remaining is not a finite number >= 0; refusing")
-        if not any(isinstance(m, str) and m.startswith("openrouter/") for m in models) \
-                or self.min_or_remaining <= 0:
+        if self.min_or_remaining <= 0:
+            return
+        if isinstance(models, str):
+            models = [models]
+        if not isinstance(models, (list, tuple, set, frozenset)):
+            raise QuotaError("models is not a list of model ids; refusing")
+        if not any(isinstance(m, str) and m.startswith("openrouter/") for m in models):
             return
         remaining = self.openrouter_remaining()
         if remaining is None:
             return  # probe unavailable (transport), as before
         if not _is_number(remaining):
             raise QuotaError(
-                f"OpenRouter remaining {remaining!r} is not a finite number; "
+                "OpenRouter remaining is not a finite number; "
                 "not starting this run")
         if remaining < self.min_or_remaining:
             raise QuotaError(
@@ -244,6 +292,12 @@ class RouterClient:
         return d
 
     def chat(self, model, messages, max_tokens=900, temperature=0, task_id=None):
+        if not _valid_model(model) or not _valid_task_id(task_id) \
+                or not isinstance(messages, (list, tuple)):
+            return _fail(model if isinstance(model, str) else None,
+                         "invalid model, messages or task_id",
+                         transport=None, drop_transport=True)
+        messages = list(messages)
         try:
             max_tokens, temperature = _check_chat_params(max_tokens, temperature)
         except ValueError as e:
@@ -276,13 +330,28 @@ class RouterClient:
                     detail = e.read(MAX_ERROR_BYTES + 1).decode("utf-8", "replace")[:MAX_ERROR_BYTES]
                 except Exception:  # noqa: BLE001 - error detail is best effort
                     detail = ""
+                # A hostile/buggy endpoint can reflect our Authorization key
+                # or terminal controls in its error body; neither may reach
+                # logs or the scoreboard.
+                auth = headers.get("Authorization", "")
+                secret = auth[len("Bearer "):] if auth.startswith("Bearer ") else ""
+                if secret:
+                    detail = detail.replace(secret, "<redacted>")
+                detail = "".join(c if 0x20 <= ord(c) <= 0x7e else " "
+                                 for c in detail)
                 last_err = f"HTTP {e.code}: {detail}"
                 retryable = e.code in (429, 500, 502, 503, 504)
             except _BadResponse as e:
                 last_err = f"bad response: {e}"
                 retryable = False
             except Exception as e:  # noqa: BLE001 - timeout / connection reset
-                last_err = f"{type(e).__name__}: {e}"
+                msg = "".join(c if 0x20 <= ord(c) <= 0x7e else " "
+                              for c in str(e))[:MAX_ERROR_BYTES]
+                auth = headers.get("Authorization", "")
+                secret = auth[len("Bearer "):] if auth.startswith("Bearer ") else ""
+                if secret:
+                    msg = msg.replace(secret, "<redacted>")
+                last_err = f"{type(e).__name__}: {msg}"
                 retryable = True
             if attempt < self.retries and retryable:
                 time.sleep(3 * (attempt + 1))
@@ -354,12 +423,18 @@ class ModelClient:
         out = {}
         for w in ("rolling", "weekly", "monthly"):
             window = u.get(w)
-            if not isinstance(window, dict) or not _is_number(window.get("percent")):
+            percent = window.get("percent") if isinstance(window, dict) else None
+            if not _is_number(percent) or not 0 <= percent <= 1000:
                 return None
             out[w] = window["percent"]
         return out
 
     def chat(self, model, messages, max_tokens=1200, temperature=0, task_id=None):
+        if not _valid_model(model) or not _valid_task_id(task_id) \
+                or not isinstance(messages, (list, tuple)):
+            return _fail(model if isinstance(model, str) else None,
+                         "invalid model, messages or task_id")
+        messages = list(messages)
         try:
             max_tokens, temperature = _check_chat_params(max_tokens, temperature)
         except ValueError as e:
