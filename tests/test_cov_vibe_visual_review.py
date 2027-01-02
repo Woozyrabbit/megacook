@@ -6,7 +6,9 @@ an external network and no real credentials are used.
 from __future__ import annotations
 
 import json
+import struct
 import urllib.error
+import zlib
 import urllib.request
 
 import pytest
@@ -299,12 +301,22 @@ TEXT_TARGET = {"name": "stub-text", "via": "stub",
                "url": "http://127.0.0.1:9/v1/chat/completions", "model": "tm"}
 
 
+def _valid_png() -> bytes:
+    def chunk(kind, body):
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00\x00"))
+            + chunk(b"IEND", b""))
+
+
 def _tiny_report(tmp_path, with_shots=True):
     shots = {}
     if with_shots:
         for name in ("desktop", "mobile", "desktop_after", "mobile_after"):
             p = tmp_path / f"{name}.png"
-            p.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            p.write_bytes(_valid_png())
             shots[name] = str(p)
     return {"url": "http://127.0.0.1:8000/", "viewports": {}, "screenshots": shots,
             "flow": {}, "console_errors": [], "page_errors": [], "failed_requests": [],

@@ -29,6 +29,7 @@ import base64
 import json
 import os
 import re
+import stat
 import sys
 import time
 import urllib.error
@@ -36,6 +37,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..consult.screens import _png_dimensions
 from ..privacy import content_private, kill_switch_on, tagged_private
 
 DEFAULT_ROUTER_URL = "http://127.0.0.1:8787"
@@ -55,6 +57,11 @@ MAX_TEXT_CHARS = 1500
 # 4 MiB is far above any legitimate reply and bounds what a spewing or
 # wrong service can make this process buffer inside the timeout.
 MAX_REPLY_BYTES = 4 * 1024 * 1024
+# Screenshots are egress: up to four shots are base64-sent together (+33%).
+# 8 MiB per shot / 16 MiB total is comfortably above viewport PNGs while
+# bounding the wire payload; an over-cap shot is dropped, never truncated.
+MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
+MAX_SCREENSHOTS_TOTAL_BYTES = 16 * 1024 * 1024
 
 
 class ReviewError(RuntimeError):
@@ -488,22 +495,84 @@ def build_messages(report: dict, spec_text: str, images: list[tuple[str, str]] |
 # ---------------------------------------------------------------------------
 
 def _shot_paths(report: dict) -> list[tuple[str, str]]:
-    shots = report.get("screenshots") or {}
+    shots = report.get("screenshots")
+    if not isinstance(shots, dict):
+        return []
     ordered = []
     for vp in ("desktop", "mobile"):
         for key in (vp, vp + "_after"):
             p = shots.get(key)
-            if p and Path(p).is_file():
+            if isinstance(p, str) and p:
                 ordered.append((key, p))
     return ordered
 
 
+def _read_screenshot(path: str, budget: int) -> bytes | None:
+    """Bytes of one screenshot, or ``None`` to refuse it. Never follows links.
+
+    A SEE report is data, not trust: its paths must not let the reviewer
+    read (and base64-send) an arbitrary local file.  Only a regular,
+    single-link, size-capped, structurally real PNG opened ``O_NOFOLLOW``
+    is loaded -- the same fail-closed shape as ``consult.screens`` -- so a
+    symlink/hardlink to a secret, a non-PNG file, trailing junk after IEND,
+    or an oversized file is omitted and the review falls back to structure
+    evidence instead of exfiltrating or buffering it.
+    """
+    cap = min(MAX_SCREENSHOT_BYTES, budget)
+    if cap <= 0:
+        return None
+    try:
+        before = os.lstat(path)
+    except (OSError, ValueError):  # ValueError: embedded NUL in report path
+        return None
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+            or not 0 < before.st_size <= cap):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError):
+        return None
+    try:
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or (opened.st_dev, opened.st_ino)
+                != (before.st_dev, before.st_ino)
+                or opened.st_size != before.st_size):
+            return None
+        chunks: list[bytes] = []
+        remaining = cap + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        after = os.fstat(fd)
+        data = b"".join(chunks)
+        if (len(data) != before.st_size or after.st_size != before.st_size
+                or after.st_mtime_ns != opened.st_mtime_ns
+                or after.st_nlink != 1
+                or _png_dimensions(data) is None):
+            return None
+        return data
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def _load_images(report: dict) -> list[tuple[str, str]]:
-    """[(label, base64_png), ...] for every screenshot that exists on disk."""
+    """[(label, base64_png), ...] for every screenshot safe to send."""
     out = []
+    budget = MAX_SCREENSHOTS_TOTAL_BYTES
     for key, p in _shot_paths(report):
-        b64 = base64.b64encode(Path(p).read_bytes()).decode("ascii")
-        out.append((f"{key} ({Path(p).name})", b64))
+        data = _read_screenshot(p, budget)
+        if data is None:
+            continue
+        budget -= len(data)
+        out.append((f"{key} ({Path(p).name})",
+                    base64.b64encode(data).decode("ascii")))
     return out
 
 
