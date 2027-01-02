@@ -1,0 +1,199 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # Supersede a PR's previous run when it is pushed to again; main pushes are
+  # never cancelled.  on: pull_request has no ref (it lives on
+  # refs/pull/N/merge), so the group uses the PR number when there is one.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: python ${{ matrix.python-version }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # pyproject.toml declares requires-python >= 3.11 (megacook.config imports
+        # tomllib), so 3.10 is not a supported interpreter and is not in the matrix.
+        os: [ubuntu-latest]
+        python-version: ['3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # tests/test_app_grade_hardening.py drives eval/lib/app_grade.mjs
+      # through node and skips itself when node is absent.  Install a pinned
+      # node here so those tests always run in this job instead of silently
+      # skipping (or depending on whatever the runner image preinstalls).
+      # eval/README.md requires Node 22+; 24.22.1 is the pinned version the
+      # eval-js job below also uses.  No cache: the repo has no lockfile and
+      # no npm dependencies to install.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.22.1'
+
+      - name: Install bubblewrap sandbox (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          # Ubuntu 24.04 blocks unprivileged user namespaces via AppArmor by default.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Install package with dev extra
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[dev]'
+
+      - name: Run test suite
+        run: python -m pytest -q
+
+  eval-js:
+    # The repo's JavaScript tests: the habit-lib baseline suite and the
+    # eight feature/fix grade.test.mjs suites under eval/tasks/.  Nothing
+    # else in CI ran them (pytest only reaches app_grade.mjs), so a broken
+    # grader or fixture could merge green.  Every step here exits non-zero
+    # on failure, which fails the job: no continue-on-error anywhere.
+    name: eval JS tests (node 24.22.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # eval/selftest.py is stdlib-only; it just needs a python to drive
+      # the node graders.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.22.1'
+
+      # Dependency-free fixture: `npm test` runs the package.json test
+      # script (node --test) with no npm install and no network.
+      - name: habit-lib baseline suite
+        working-directory: eval/fixtures/habit-lib
+        run: npm test
+
+      # Syntax-check every JS file in eval/, including the app graders
+      # (run.mjs) and lib/*.mjs that the steps above do not execute.
+      # xargs exits non-zero if any node --check fails; the count guard
+      # keeps an empty find from passing vacuously.
+      - name: Syntax-check eval JavaScript
+        run: |
+          count=$(find eval -type f \( -name '*.js' -o -name '*.mjs' \) | wc -l)
+          echo "checking $count JS files"
+          test "$count" -gt 0
+          find eval -type f \( -name '*.js' -o -name '*.mjs' \) -print0 \
+            | xargs -0 -r -n 1 node --check
+
+      # Oracle/noop/mutant integrity controls over the eight feature/fix
+      # tasks: each grade.test.mjs must pass on its golden, fail on the
+      # pristine fixture, and fail on its mutant.  --skip-app-arms leaves
+      # out the four browser-backed app graders (they need headless
+      # Chromium); their run.mjs files are still syntax-checked above.
+      # The report goes to RUNNER_TEMP so CI never dirties the committed
+      # eval/selftest_report.json.
+      - name: eval harness integrity controls (feature/fix JS graders)
+        run: python eval/selftest.py --skip-app-arms --report "$RUNNER_TEMP/eval-selftest-report.json"
+
+  clean-container:
+    name: clean container install from source (python:3.12-slim)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: pip install . and pytest in a bare python:3.12-slim
+        run: |
+          # Install and test as an unprivileged user: install.sh refuses to run
+          # as root, and its --help/--dry-run tests must exercise the real
+          # normal-user path.  The image puts Python in /usr/local/bin while
+          # some tests invoke "#!/usr/bin/python3" fakes, so link it.  The suite
+          # also exercises the bubblewrap sandbox with --unshare-pid, which
+          # mounts a fresh /proc inside a new PID namespace; Docker's default
+          # seccomp/AppArmor profiles and masked /proc paths deny that
+          # ("Can't mount proc on /proc"), and --cap-add SYS_ADMIN + unconfined
+          # seccomp/AppArmor still fails.  systempaths=unconfined unmasks /proc
+          # for the throwaway container without --privileged.
+          docker run --rm -i \
+            --security-opt seccomp=unconfined \
+            --security-opt apparmor=unconfined \
+            --security-opt systempaths=unconfined \
+            -v "$PWD":/src:ro \
+            python:3.12-slim sh -euxs <<'CONTAINER'
+          apt-get update
+          apt-get install -y --no-install-recommends git bubblewrap
+          ln -s /usr/local/bin/python3 /usr/bin/python3
+          python -m pip install --upgrade pip
+          useradd -m tester
+          TESTER_HOME="$(getent passwd tester | cut -d: -f6)"
+          install -d -o tester -g tester "$TESTER_HOME/src"
+          cp -a /src/. "$TESTER_HOME/src/"
+          chown -R tester:tester "$TESTER_HOME/src"
+          su - tester -c '
+            set -e
+            cd "$HOME/src"
+            python -m pip install --user . pytest
+            cd /tmp
+            python -c "import megacook, megacook.cli; print(\"installed import ok:\", megacook.__file__)"
+            cd "$HOME/src"
+            python -m pytest -q
+          '
+          CONTAINER
+
+  package:
+    name: build wheel and sdist, install wheel in a fresh venv
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install build
+          python -m build
+
+      - name: Sdist carries the offline installer assets
+        run: |
+          tar -tzf dist/megacook-*.tar.gz > sdist-files.txt
+          for f in install.sh uninstall.sh megacook/config.toml megacook/dashboard.html; do
+            grep -q "megacook-.*/${f}$" sdist-files.txt
+          done
+          grep -q "megacook-.*/systemd/megacook-router.service$" sdist-files.txt
+
+      - name: Wheel installs and runs outside the repo
+        run: |
+          python -m venv /tmp/pkg-venv
+          /tmp/pkg-venv/bin/pip install dist/megacook-*.whl
+          cd /tmp
+          /tmp/pkg-venv/bin/megacook --version
+          /tmp/pkg-venv/bin/megacook --help > /dev/null
+          /tmp/pkg-venv/bin/python -c "import importlib.resources as r, megacook.config; assert megacook.config.DEFAULT_TEMPLATE.is_file(); assert r.files('megacook').joinpath('dashboard.html').is_file()"
