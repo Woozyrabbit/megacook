@@ -29,6 +29,7 @@ Exit codes: 0 pass rate >= --min-pass-rate (default 1.0), 1 below threshold,
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import importlib
 import importlib.util
@@ -314,7 +315,14 @@ def _artifact(work: Path, rel):
         return None, f"artifact path escapes workdir: {rel!r}"
     try:
         st = (root / rel).lstat()
-    except (OSError, ValueError):
+    except ValueError:
+        # NUL in the path cannot resolve to a real file.
+        return None, f"artifact path is unresolvable: {rel!r}"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            # Path.resolve() no longer raises on symlink loops (3.13+);
+            # the loop is still an unresolvable artifact path.
+            return None, f"artifact path is unresolvable: {rel!r}"
         return None, f"{rel} is missing"
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         return None, f"{rel} is not a regular file"
