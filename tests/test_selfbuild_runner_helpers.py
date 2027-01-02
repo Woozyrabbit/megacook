@@ -344,6 +344,19 @@ def test_run_gates_secgate_exit_code_verdicts(repo, tmp_path, code, verdict, ok)
         assert job["status"] == "parked" and "secgate:block" in job["parked_reason"]
 
 
+def test_run_gates_empty_gate_list_fails_closed(repo, tmp_path):
+    # Tier 7 proof: a self-proposed change must not reach commit/push/PR
+    # with no gates at all (e.g. --gates ""). Empty means park, not pass.
+    (repo / "calc.py").write_text("changed\n", encoding="utf-8")
+    store, job = prep_job(tmp_path, repo, stage="built")
+    cfg = make_cfg(repo, tmp_path, gates=())
+
+    assert run_gates(job, store, cfg) is False
+    assert job["status"] == "parked"
+    assert "no gates" in job["parked_reason"]
+    assert job["stage"] == "built"
+
+
 def test_run_gates_missing_gate_fails_closed_unless_allowed(repo, tmp_path):
     (repo / "calc.py").write_text("changed\n", encoding="utf-8")
     missing = str(tmp_path / "no-such-gitleaks")
@@ -490,6 +503,14 @@ def test_commit_job_raises_when_worktree_clean(repo, tmp_path):
     assert job["stage"] == "gated" and job.get("commit") is None
 
 
+def _seed_proof(job, repo):
+    gitcmd(repo, "add", "-A")
+    tree = gitcmd(repo, "write-tree").stdout.strip()
+    job["proof"] = {"ok": True, "base_commit": "0" * 40, "tree": tree,
+                    "test_files": [], "changed_files": [],
+                    "base_rc": 1, "change_rc": 0, "test_cmd": "pytest"}
+
+
 def test_commit_job_commits_untracked_and_modified_with_config_identity(repo, tmp_path):
     (repo / "calc.py").write_text("modified\n", encoding="utf-8")
     (repo / "newfile.txt").write_text("hello\n", encoding="utf-8")
@@ -497,6 +518,7 @@ def test_commit_job_commits_untracked_and_modified_with_config_identity(repo, tm
     notes = []
     cfg = make_cfg(repo, tmp_path, git_name="Test Builder", git_email="tb@example.test",
                    notify=notes.append)
+    _seed_proof(job, repo)
 
     sha = commit_job(job, store, cfg)
 
@@ -546,6 +568,7 @@ def test_push_job_pushes_branch_to_remote(repo, tmp_path):
     job["branch"] = job_branch
     notes = []
     cfg = make_cfg(repo, tmp_path, fork_remote="origin", notify=notes.append)
+    _seed_proof(job, repo)
 
     push_job(job, store, cfg)
 
@@ -562,6 +585,7 @@ def test_push_job_wraps_push_failure_in_git_error(repo, tmp_path):
     store, job = prep_job(tmp_path, repo, stage="committed")
     job["branch"] = "selfbuild/sb-failpush"
     cfg = make_cfg(repo, tmp_path, fork_remote="no-such-remote")
+    _seed_proof(job, repo)
 
     with pytest.raises(GitError) as exc:
         push_job(job, store, cfg)
@@ -680,3 +704,125 @@ def test_run_gates_secgate_unreadable_diff_fails_closed(repo, tmp_path, monkeypa
     assert job["status"] == "parked"
     assert "secgate:error" in job["parked_reason"]
     assert not (store.jobs_dir / f"{job['id']}.diff").exists()
+
+
+# --------------------------------------------------------------------------- G2 proof gate
+
+def _proof_cfg(repo, tmp_path, **over):
+    over.setdefault("test_cmd", f"{sys.executable} -m pytest -q")
+    over.setdefault("gates", ("tests",))
+    over.setdefault("pr_repo", None)
+    return make_cfg(repo, tmp_path, **over)
+
+
+def _add_mul_with_proof(worktree, prompt):
+    edit_calc(worktree, prompt)
+    (worktree / "tests").mkdir(exist_ok=True)
+    (worktree / "tests" / "test_calc.py").write_text(
+        "import sys; sys.path.insert(0, \".\")\nfrom calc import mul\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n",
+        encoding="utf-8")
+
+
+def test_g2_proof_test_fails_on_main_passes_with_change_recorded(repo, tmp_path):
+    from megacook.selfbuild.runner import run_job
+
+    store, job = prep_job(tmp_path, repo)
+    cfg = _proof_cfg(repo, tmp_path)
+    job = run_job(job, store, cfg, FakeWorker([_add_mul_with_proof]))
+
+    assert job["status"] == "done" and job["commit"]
+    proof = job["proof"]
+    assert proof["ok"] is True
+    assert proof["base_rc"] != 0 and proof["change_rc"] == 0
+    assert proof["test_files"] == ["tests/test_calc.py"]
+    assert proof["base_commit"]
+
+
+def test_g2_no_proof_test_parks_before_commit(repo, tmp_path):
+    from megacook.selfbuild.runner import run_job
+
+    store, job = prep_job(tmp_path, repo)
+    # test_cmd passes on base and with the change alike: no failing-on-main
+    # proof exists, so the change must not reach commit.
+    cfg = _proof_cfg(repo, tmp_path, test_cmd=f"{sys.executable} -c pass")
+    job = run_job(job, store, cfg, FakeWorker([edit_calc]))
+
+    assert job["status"] == "parked"
+    assert "proof" in job["parked_reason"]
+    assert job["commit"] is None
+    assert job["proof"]["ok"] is False
+
+
+def test_g2_proof_that_passes_on_main_parks(repo, tmp_path):
+    from megacook.selfbuild.runner import run_job
+
+    def weak_proof(worktree, prompt):
+        edit_calc(worktree, prompt)
+        (worktree / "tests").mkdir(exist_ok=True)
+        (worktree / "tests" / "test_calc.py").write_text(
+            "import sys; sys.path.insert(0, \".\")\nfrom calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+            encoding="utf-8")
+    
+    store, job = prep_job(tmp_path, repo)
+    cfg = _proof_cfg(repo, tmp_path)
+    job = run_job(job, store, cfg, FakeWorker([weak_proof]))
+
+    assert job["status"] == "parked"
+    assert "proof" in job["parked_reason"]
+    assert job["commit"] is None
+
+
+def test_g2_no_bypass_via_gates_or_allow_missing(repo, tmp_path):
+    from megacook.selfbuild.runner import run_job
+
+    store, job = prep_job(tmp_path, repo)
+    cfg = _proof_cfg(repo, tmp_path, gates=(), allow_missing_gates=True,
+                     test_cmd=f"{sys.executable} -c pass")
+    job = run_job(job, store, cfg, FakeWorker([edit_calc]))
+
+    assert job["status"] == "parked"
+    assert "proof" in job["parked_reason"]
+    assert job["commit"] is None
+
+
+def test_g2_commit_job_refuses_without_proof_record(repo, tmp_path):
+    (repo / "calc.py").write_text("changed\n", encoding="utf-8")
+    store, job = prep_job(tmp_path, repo, stage="gated")
+    cfg = make_cfg(repo, tmp_path)
+
+    with pytest.raises(GitError, match="proof"):
+        commit_job(job, store, cfg)
+
+
+def test_g2_forged_proof_record_on_resume_is_rerun_and_parks(repo, tmp_path):
+    from megacook.selfbuild.runner import run_job
+
+    (repo / "calc.py").write_text("changed\n", encoding="utf-8")
+    store, job = prep_job(tmp_path, repo, stage="gated")
+    job["proof"] = {"ok": True, "base_commit": "0" * 40, "tree": "0" * 40,
+                    "test_files": [], "changed_files": ["calc.py"],
+                    "base_rc": 1, "change_rc": 0, "test_cmd": "forged"}
+    cfg = _proof_cfg(repo, tmp_path, test_cmd=f"{sys.executable} -c pass")
+    job = run_job(job, store, cfg, FakeWorker([edit_calc]))
+
+    assert job["status"] == "parked"
+    assert "proof" in job["parked_reason"]
+    assert job["commit"] is None
+    assert job["proof"]["ok"] is False  # forged record overwritten by re-run
+
+
+def test_g2_test_infrastructure_change_parks(repo, tmp_path):
+    from megacook.selfbuild.runner import run_job
+
+    def infra_edit(worktree, prompt):
+        _add_mul_with_proof(worktree, prompt)
+        (worktree / "tests" / "conftest.py").write_text(
+            "import calc\ncalc.mul = lambda a, b: a * b\n", encoding="utf-8")
+
+    store, job = prep_job(tmp_path, repo)
+    cfg = _proof_cfg(repo, tmp_path)
+    job = run_job(job, store, cfg, FakeWorker([infra_edit]))
+
+    assert job["status"] == "parked"
+    assert "proof" in job["parked_reason"]
+    assert job["commit"] is None

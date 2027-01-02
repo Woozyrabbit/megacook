@@ -79,6 +79,9 @@ MAX_TASKS = 1000
 MAX_CHECKS = 100
 MAX_ARTIFACT_FILES = 1000
 MAX_EXTERNAL_MATCHES = 5
+MAX_EXTERNAL_SCAN_BYTES = 64 * 1024 * 1024
+MAX_CHECK_PATH_LEN = 1024
+MAX_JSON_INT_DIGITS = 100
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
@@ -91,7 +94,7 @@ def _strict_json(raw: bytes, what: str):
         out = {}
         for key, value in pairs:
             if key in out:
-                raise BenchmarkError(f"{what}: duplicate JSON key {key!r}")
+                raise BenchmarkError(f"{what}: duplicate JSON key")
             out[key] = value
         return out
 
@@ -101,12 +104,18 @@ def _strict_json(raw: bytes, what: str):
     def finite_float(text):
         value = float(text)
         if not math.isfinite(value):  # e.g. 1e999 overflows to inf
-            raise BenchmarkError(f"{what}: non-finite JSON number {text}")
+            raise BenchmarkError(f"{what}: non-finite JSON number")
         return value
+
+    def bounded_int(text):
+        if len(text.lstrip("-")) > MAX_JSON_INT_DIGITS:
+            raise BenchmarkError(f"{what}: JSON integer too large")
+        return int(text)
 
     try:
         return json.loads(raw.decode("utf-8"), object_pairs_hook=no_dupes,
-                          parse_constant=no_const, parse_float=finite_float)
+                          parse_constant=no_const, parse_float=finite_float,
+                          parse_int=bounded_int)
     except BenchmarkError:
         raise
     except Exception as exc:
@@ -168,7 +177,8 @@ def _read_regular(path: Path, cap: int, what: str) -> bytes:
         raise BenchmarkError(f"{what} is not readable") from exc
     try:
         fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1 or fst.st_size > cap:
+        if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino) \
+                or not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1 or fst.st_size > cap:
             raise BenchmarkError(f"{what} is not a regular bounded file")
         chunks, total = [], 0
         while True:
@@ -229,7 +239,7 @@ def resolve_tasks(suite: dict, tasks_path: Path, repo_root: Path):
                 raise BenchmarkError(f"task {task['id']}: demo task needs a relative 'spec_ref'")
             spec_dir = _resolve(root / spec_ref, f"task {task['id']} spec_ref")
             if not _within(spec_dir, root):
-                raise BenchmarkError(f"task {task['id']}: spec_ref escapes the repo: {spec_ref!r}")
+                raise BenchmarkError(f"task {task['id']}: spec_ref escapes the repo")
             spec_file = spec_dir / "task.json"
             spec = _strict_json(
                 _read_regular(spec_file, MAX_JSON_BYTES, f"task {task['id']} spec"),
@@ -282,8 +292,9 @@ def validate_tasks(tasks: list[dict]) -> None:
         seen_names = set()
         for index, check in enumerate(checks):
             if not isinstance(check, dict) or check.get("type") not in CHECK_TYPES:
-                raise BenchmarkError(f"task {tid}: check {index} has unknown type {check!r}")
+                raise BenchmarkError(f"task {tid}: check {index} has unknown type")
             if "path" in check and (not isinstance(check["path"], str)
+                                     or len(check["path"]) > MAX_CHECK_PATH_LEN
                                      or "\x00" in check["path"]
                                      or not _encodable(check["path"])):
                 raise BenchmarkError(f"task {tid}: check {index} 'path' must be a string")
@@ -304,15 +315,38 @@ def validate_tasks(tasks: list[dict]) -> None:
 # --------------------------------------------------------------------------- checks
 def _artifact(work: Path, rel):
     """(path, error): a regular non-symlink artifact inside the workdir."""
-    if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
-        return None, f"unsafe artifact path {rel!r}"
+    if not isinstance(rel, str) or not rel or len(rel) > MAX_CHECK_PATH_LEN \
+            or Path(rel).is_absolute():
+        return None, "unsafe artifact path"
     try:
         root = _resolve(work, "workdir")
         path = _resolve(root / rel, "artifact path")
     except BenchmarkError:
-        return None, f"artifact path is unresolvable: {rel!r}"
+        return None, f"artifact path is unresolvable: {_safe_text(rel)[:200]}"
     if not _within(path, root) or path == root:
-        return None, f"artifact path escapes workdir: {rel!r}"
+        return None, f"artifact path escapes workdir: {_safe_text(rel)[:200]}"
+    # A symlinked intermediate directory must not smuggle the artifact in,
+    # even when it currently resolves back inside the workdir.
+    cursor = root
+    for part in Path(rel).parts[:-1]:
+        if part in ("", ".", ".."):
+            continue
+        cursor = cursor / part
+        try:
+            st = cursor.lstat()
+        except (OSError, ValueError):
+            return None, f"{_safe_text(rel)[:200]} is missing"
+        if stat.S_ISLNK(st.st_mode):
+            # A symlinked directory must not smuggle the artifact in. A loop
+            # or dangling link cannot be resolved at all, so it stays
+            # unresolvable instead of being misreported as a symlinked dir.
+            try:
+                target = os.stat(cursor)
+            except OSError:
+                return None, f"artifact path is unresolvable: {_safe_text(rel)[:200]}"
+            if not stat.S_ISDIR(target.st_mode):
+                return None, f"artifact path is unresolvable: {_safe_text(rel)[:200]}"
+            return None, f"{_safe_text(rel)[:200]} is under a symlinked directory"
     try:
         st = (root / rel).lstat()
     except ValueError:
@@ -390,6 +424,7 @@ def _no_external_resources(work: Path, spec: dict):
         walk_errors.append(exc)
 
     entries = 0
+    scanned = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=onerror):
         if walk_errors:
             return False, "unreadable directory in workdir"
@@ -407,6 +442,9 @@ def _no_external_resources(work: Path, spec: dict):
             text, err = _artifact_text(root, str(rel))
             if err:
                 return False, err
+            scanned += len(text)
+            if scanned > MAX_EXTERNAL_SCAN_BYTES:
+                return False, "too much artifact text to scan"
             for regex in (EXTERNAL_ATTR_RE, EXTERNAL_URL_RE):
                 for match in regex.finditer(text):
                     found.append(f"{_safe_text(rel)}: {match.group(0)[:80]}")
@@ -556,14 +594,13 @@ def normalize_usage(record, where: str) -> dict:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0 \
                 or value > MAX_TOKENS:
             raise BenchmarkError(
-                f"{where}: {key} must be an integer in 0..{MAX_TOKENS}, got {value!r}"
-            )
+                f"{where}: {key} must be an integer in 0..{MAX_TOKENS}")
     total = free + paid
     if "total_tokens" in meta:
         declared = meta["total_tokens"]
         if isinstance(declared, bool) or not isinstance(declared, int) or declared != total:
             raise BenchmarkError(
-                f"{where}: total_tokens {declared!r} != free_tokens + paid_tokens ({total})"
+                f"{where}: total_tokens != free_tokens + paid_tokens ({total})"
             )
     out = {"free_tokens": free, "paid_tokens": paid, "total_tokens": total}
     for key in ("model", "provider", "source", "note"):
@@ -583,7 +620,7 @@ def load_usage_file(path: str | Path, task_ids: set[str]) -> dict[str, dict]:
     out = {}
     for task_id, record in raw.items():
         if task_id not in task_ids:
-            raise BenchmarkError(f"{p}: unknown task id {task_id!r}")
+            raise BenchmarkError("usage file: unknown task id")
         out[task_id] = normalize_usage(record, f"{p}: task {task_id}")
         out[task_id].setdefault("source", "usage-file")
     return out
@@ -599,9 +636,8 @@ def run_benchmark(
     keep: bool = False,
 ) -> dict:
     if isinstance(min_pass_rate, bool) or not isinstance(min_pass_rate, (int, float)) \
-            or not math.isfinite(min_pass_rate) or not 0.0 <= min_pass_rate <= 1.0:
-        raise BenchmarkError(
-            f"min_pass_rate must be a finite number in [0, 1], got {min_pass_rate!r}")
+            or not 0.0 <= min_pass_rate <= 1.0:
+        raise BenchmarkError("min_pass_rate must be a finite number in [0, 1]")
     suite, tasks, suite_sha = load_suite(tasks_path, repo_root)
     runner_fn, runner_label = load_runner(runner)
     task_ids = {t["id"] for t in tasks}
@@ -628,8 +664,12 @@ def run_benchmark(
                         raise BenchmarkError("runner must return a dict or None")
                     if any(k in returned for k in ("usage", "free_tokens", "paid_tokens")):
                         runner_usage = normalize_usage(returned, f"runner task {task['id']}")
+            except BenchmarkError as exc:
+                error = _safe_text(f"BenchmarkError: {exc}")[:300]
             except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
+                # Type only: runner exception text can carry secrets, host
+                # paths or lone surrogates that crash table/JSON output.
+                error = f"runner error: {type(exc).__name__}"
             checks = run_checks(task, workdir) if error is None else []
             wall_ms = (time.perf_counter() - task_start) * 1000.0
             passed = error is None and bool(checks) and all(c["ok"] for c in checks)

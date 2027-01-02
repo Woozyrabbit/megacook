@@ -74,7 +74,7 @@ def test_load_and_all_refuse_planted_symlink_and_dangling_link(tmp_path):
     assert store.require(good["id"])["request"] == "Real job"
     # Saving over a planted link replaces the link itself, never its target.
     store.save({"id": "sb-link", "stage": "queued", "status": "active",
-                "events": []})
+                "request": "linked job", "events": []})
     assert not (store.jobs_dir / "sb-link.json").is_symlink()
     assert json.loads(outside.read_text(encoding="utf-8"))["id"] == "sb-link"
     assert store.load("sb-link")["stage"] == "queued"
@@ -297,3 +297,125 @@ def test_jobs_dir_symlink_is_refused(tmp_path):
     with pytest.raises(CheckpointError):
         store.save(job)
     assert list(outside.iterdir()) == []
+
+
+def test_create_collision_is_loud_never_adoption(tmp_path):
+    """#603: same id, different request -> refuse; same request -> resume."""
+    from megacook.selfbuild.checkpoint import job_id_for
+    store = make_store(tmp_path)
+    jid = job_id_for("Original request")
+    write_raw(store, jid, valid_text(jid, request="Original request"))
+    assert store.create("Original request")["id"] == jid
+    # Plant a colliding checkpoint: id of one request, body of another.
+    write_raw(store, jid, valid_text(jid, request="A different request"))
+    with pytest.raises(CheckpointError, match="different request"):
+        store.create("Original request")
+
+
+@pytest.mark.parametrize("mutate", [
+    {"status": None}, {"request": ""}, {"request": 123},
+    {"rounds": -1}, {"rounds": True}, {"max_rounds": "3"},
+    {"pushed": "yes"}, {"commit": 123}, {"created_at": 123},
+])
+def test_save_and_load_refuse_invalid_field_types(tmp_path, mutate):
+    store = make_store(tmp_path)
+    job = store.create("Build the thing", now="2026-01-01T00:00:00Z")
+    path = store.path(job["id"])
+    before = path.read_bytes()
+    bad = dict(job)
+    bad.update(mutate)
+    if mutate.get("status", "x") is None:
+        bad.pop("status")
+    with pytest.raises(CheckpointError):
+        store.save(bad)
+    assert path.read_bytes() == before
+    # The same shape planted on disk is refused on load (all() keeps
+    # listing-level tolerance for some of these; load/save are strict).
+    planted = {"id": "sb-planted", "stage": "queued", "status": "active",
+               "request": "planted", "events": []}
+    planted.update(mutate)
+    if mutate.get("status", "x") is None:
+        planted.pop("status")
+    write_raw(store, "sb-planted", json.dumps(planted))
+    with pytest.raises(CheckpointError):
+        store.load("sb-planted")
+
+
+def test_update_cannot_change_id_and_event_cannot_forge(tmp_path):
+    store = make_store(tmp_path)
+    job = store.create("Build the thing", now="2026-01-01T00:00:00Z")
+    before = store.path(job["id"]).read_bytes()
+    with pytest.raises(CheckpointError):
+        store.update(job, id="sb-other")
+    assert job["id"] != "sb-other"
+    with pytest.raises(CheckpointError):
+        store.event(job, "note", ts="1970-01-01T00:00:00Z")
+    with pytest.raises(CheckpointError):
+        store.event(job, "x" * 129)
+    with pytest.raises(CheckpointError):
+        store.event(job, "   ")
+    assert job["events"] == []
+    assert store.path(job["id"]).read_bytes() == before
+
+
+def test_all_caps_checkpoint_count(tmp_path, monkeypatch):
+    import megacook.selfbuild.checkpoint as checkpoint
+    store = make_store(tmp_path)
+    store.create("One job", now="2026-01-01T00:00:00Z")
+    store.create("Two job", now="2026-01-01T00:00:00Z")
+    monkeypatch.setattr(checkpoint, "MAX_JOBS", 1)
+    with pytest.raises(CheckpointError, match="too many checkpoints"):
+        store.all()
+
+
+def test_report_inventories_corrupt_fields_load_refuses(tmp_path):
+    """Union with main's report(): corrupt field types are issue codes in
+    the payload-free inventory, never readable jobs for load()/all()."""
+    store = make_store(tmp_path)
+    write_raw(store, "sb-legacy", json.dumps({
+        "id": "sb-legacy", "stage": "queued", "rounds": -1,
+        "pushed": "yes", "request": 123, "events": []}))
+    with pytest.raises(CheckpointError):
+        store.load("sb-legacy")
+    assert store.all() == []
+    report = store.report(now="2026-01-01T00:00:00Z")
+    assert report["counts"]["readable"] == 1
+    assert report["counts"]["unreadable"] == 0
+    row = report["jobs"][0]
+    assert row["id"] == "sb-legacy" and row["status"] is None
+    assert {"missing_status", "bad_rounds", "bad_pushed"} <= set(row["issues"])
+    assert "123" not in json.dumps(report)
+
+
+def test_inventory_jobs_sanitises_corrupt_fields_load_all_refuse(tmp_path):
+    """Report-only rows: corrupt job surfaced sanitised + flagged, while
+    load()/all()/active() still refuse it and no corrupt value is copied."""
+    store = make_store(tmp_path)
+    good = store.create("Good job", now="2026-01-01T00:00:00Z")
+    write_raw(store, "sb-odd", json.dumps({
+        "id": "sb-odd", "stage": "queued", "status": "active",
+        "request": "Odd job", "rounds": "SECRET-ROUNDS",
+        "updated_at": "SECRET-TIME",
+        "created_at": "2026-01-02T00:00:00Z", "events": []}))
+    rows = store.inventory_jobs()
+    assert rows == [
+        {"id": good["id"], "status": "active", "stage": "queued",
+         "rounds": 0, "updated_at": "2026-01-01T00:00:00Z",
+         "corrupt": False},
+        {"id": "sb-odd", "status": "active", "stage": "queued",
+         "rounds": None, "updated_at": None, "corrupt": True},
+    ]
+    assert "SECRET" not in json.dumps(rows)
+    with pytest.raises(CheckpointError):
+        store.load("sb-odd")
+    assert [j["id"] for j in store.all()] == [good["id"]]
+    assert [j["id"] for j in store.active()] == [good["id"]]
+
+
+def test_all_tolerates_missing_jobs_dir(tmp_path):
+    store = make_store(tmp_path)
+    store.create("One job", now="2026-01-01T00:00:00Z")
+    for path in store.jobs_dir.iterdir():
+        path.unlink()
+    store.jobs_dir.rmdir()
+    assert store.all() == []

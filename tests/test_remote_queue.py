@@ -724,6 +724,143 @@ def test_worker_llm_timeout_bounds_stalled_headers(hub):
         server.server_close()
 
 
+@pytest.mark.parametrize("bad", [float("inf"), 1e20, True, "1", 10 ** 400])
+def test_worker_rejects_non_finite_or_huge_llm_timeout(bad):
+    client = QueueClient("http://127.0.0.1:1", "tok")
+    with pytest.raises(ValueError, match="llm_timeout"):
+        RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                          llm_url="http://127.0.0.1:1/v1", llm_timeout=bad)
+
+
+def test_worker_llm_timeout_bounds_trickling_headers(hub):
+    # A trickling X-Pad header every 0.03s never lets urllib's per-socket
+    # idle timeout fire; the absolute deadline must still abort it.
+    _url, client = hub
+    raw = json.dumps({"choices": [{"message": {"content": "late"}}]}).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+                for _ in range(30):
+                    self.wfile.write(b"X-Pad: x\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.03)
+                self.wfile.write(("Content-Length: %d\r\n\r\n" % len(raw)).encode() + raw)
+                self.wfile.flush()
+            except OSError:
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client.enqueue("trickling headers")
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                                   llm_url="http://127.0.0.1:%d" % server.server_address[1],
+                                   model="auto", llm_timeout=0.15)
+        started = time.monotonic()
+        record = worker.run(once=True)[0]
+        elapsed = time.monotonic() - started
+        assert record["outcome"] == "failed"
+        assert "wall-clock timeout" in record["error"]
+        assert elapsed < 0.45, "trickling headers outlived budget: %.2fs" % elapsed
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_worker_llm_redirect_refused_not_followed(hub):
+    # Main hardening (#393) refuses redirects outright so the bearer token
+    # and prompt are never forwarded to a 30x target; the PR's stale-base
+    # redirect-chain following must not be restored. Refusal is prompt,
+    # well inside the llm_timeout budget.
+    _url, client = hub
+    hits = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            hits.append("POST")
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(302)
+            self.send_header("Location", "/next")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            hits.append("GET")
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client.enqueue("redirect budget")
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                                   llm_url="http://127.0.0.1:%d" % server.server_address[1],
+                                   model="auto", llm_timeout=5)
+        started = time.monotonic()
+        record = worker.run(once=True)[0]
+        elapsed = time.monotonic() - started
+        assert record["outcome"] == "failed"
+        assert "302" in record["error"]
+        assert hits == ["POST"], "redirect target must never be contacted"
+        assert elapsed < 2
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_deadline_opener_expired_deadline_raises_wall_clock_timeout():
+    # Regression: _remaining() raised LlmWallClockTimeout(<message str>),
+    # but its ctor formats seconds with %.2f, so expiry during
+    # connect/getresponse surfaced as TypeError instead of the timeout.
+    import urllib.request
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        sockets = []
+        opener = RemoteQueueWorker._deadline_opener(
+            sockets, time.monotonic() - 1, 0.15)
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/chat/completions" % server.server_address[1],
+            data=b"{}", method="POST")
+        with pytest.raises(LlmWallClockTimeout) as excinfo:
+            opener.open(req, timeout=5)
+        assert excinfo.value.seconds == 0.15
+        assert "wall-clock timeout" in str(excinfo.value)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_worker_rejects_non_positive_llm_timeout():
     client = QueueClient("http://127.0.0.1:1", "tok")
     for bad in (0, -1.0, float("nan")):
@@ -782,7 +919,7 @@ def test_llm_wall_clock_timeout_wins_on_clean_eof_after_deadline(monkeypatch):
     worker.llm_timeout = 0.12
     worker.llm_token = ""
     worker.llm_url = "http://127.0.0.1:1"
-    def _fake_opener(live):
+    def _fake_opener(live, _deadline, _budget=None):
         live_ref.append(live)
         live.extend(sockets)
         return _Opener()

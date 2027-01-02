@@ -272,12 +272,25 @@ megacook opencode run "summarise this repo" --workdir ~/project --json
 
 ## megacook backup
 
-`megacook backup` writes a rotated backup of the quota database and config. It
-takes no arguments. Use `megacook verify` to restore the newest snapshot to a
-temporary directory and check it, and `megacook restore` for a real restore.
+`megacook backup` writes a rotated backup of the quota database and config.
+`megacook backup --list` instead lists the valid snapshots newest first —
+name, creation time, age, size, manifest presence and path, with the newest
+marked `latest` — without writing anything, so you can inspect what a
+restore would pick before running one. Only snapshots that pass the same
+validity check restore and verify use (intact quota database, private regular
+members, manifest verified when present) are listed, each marked valid;
+corrupt, partial, tampered or stray entries are counted as skipped and never
+listed as valid. Snapshot config contents are never printed. `--json` (only
+with `--list`) prints the same listing as JSON, including `count`,
+`skipped_count` and per-snapshot `age_seconds`/`size_bytes`. Listing exits 0
+even when no valid backup exists yet. Use `megacook verify` to restore the
+newest snapshot to a temporary directory and check it, and
+`megacook restore` for a real restore.
 
 ```bash
 megacook backup
+megacook backup --list
+megacook backup --list --json
 ```
 
 ## megacook router
@@ -431,6 +444,7 @@ call. Results are written locally only.
 ```bash
 megacook batch run records.jsonl --prompt-file template.txt --out results.jsonl
 megacook batch document ./notes --task summarise|extract|translate --out result.json
+megacook batch list [DIR]
 megacook batch status --out results.jsonl
 megacook batch resume --out results.jsonl
 megacook batch cancel --out results.jsonl
@@ -467,6 +481,18 @@ completes. Symlinks are never followed out of a document input directory,
 input files are never overwritten, output must not be inside the document
 input directory, and writing through an existing output symlink is refused.
 Prompts and upstream error bodies never appear in error messages.
+
+`batch list [DIR]` (default: current directory) is read-only discovery: it
+prints a JSON array of counts-only status rows (kind, status,
+total/completed/errors/pending, calls) for each immediate
+`*.megacook-batch` checkpoint in `DIR`, sorted by name -- or for `DIR`
+itself when it is a checkpoint/state directory (e.g. a custom
+`--state-dir`). Prompt and result content is never printed, symlinks are
+never followed, and nothing is written. A corrupt or planted checkpoint
+(bad or duplicate-key JSON, symlinked/hardlinked state dir or manifest,
+non-directory, oversize manifest) appears as a `status: "corrupt"` row
+without hiding the good batches, and the exit code is 1 if any corrupt
+row is present, 2 for a missing/non-directory/symlink `DIR`, else 0.
 
 ## megacook ask
 

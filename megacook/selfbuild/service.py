@@ -641,6 +641,10 @@ def _plan_action_for_request(fd: int, name: str, info, jobs_by_id: dict,
     except CheckpointError:
         return {"kind": "park_request", "reason": "empty_request"}
     existing = jobs_by_id.get(job_id)
+    if existing is not None and existing.get("corrupt"):
+        # load() refuses this checkpoint, so it can neither be resumed
+        # nor treated as a finished duplicate: fail closed.
+        return {"kind": "blocked", "reason": "corrupt_checkpoint"}
     if existing is not None and existing.get("status") != "active":
         return {"kind": "move_duplicate_to_done", "job_id": job_id,
                 "status": existing.get("status")}
@@ -670,6 +674,10 @@ def service_status_report(store: JobStore, *, inbox=None, now_epoch=None,
     and pickups are identified by id alone.  Symlinked/non-directory
     queues, symlink/FIFO/hardlinked/oversized requests and corrupt
     checkpoints fail closed as ``blocked``/counted, never followed.
+    A checkpoint with corrupt field types that load()/all() refuse is
+    still reported, sanitised (rounds/updated_at None, corrupt values
+    never echoed), and the plan fails closed instead of resuming or
+    adopting it or silently dropping it from the inventory.
     """
     if (isinstance(stale_after_seconds, bool)
             or not isinstance(stale_after_seconds, (int, float))
@@ -722,7 +730,9 @@ def service_status_report(store: JobStore, *, inbox=None, now_epoch=None,
         if len(parts) > 1 and _report_timestamp_epoch(parts[1]) is not None:
             lock_at = parts[1]
 
-    # Jobs: readable checkpoints plus an honest unreadable count.
+    # Jobs: sanitised inventory rows (corrupt-field checkpoints reported
+    # with rounds/updated_at None, never echoed or resumed) plus an
+    # honest unreadable count for files even the inventory refuses.
     jobs_state, jobs_fd = _open_report_dir(store.jobs_dir)
     checkpoint_stems: set = set()
     checkpoints_truncated = False
@@ -735,7 +745,7 @@ def service_status_report(store: JobStore, *, inbox=None, now_epoch=None,
     jobs: list = []
     if jobs_state == "present":
         try:
-            jobs = store.all()
+            jobs = store.inventory_jobs()
         except CheckpointError:
             jobs_state, jobs = "invalid", []
     jobs_by_id = {j.get("id"): j for j in jobs}
@@ -775,11 +785,16 @@ def service_status_report(store: JobStore, *, inbox=None, now_epoch=None,
 
         actions: list = []
         active = [j for j in jobs if j.get("status") == "active"]
+        resumable = [j for j in active if not j.get("corrupt")]
         if jobs_state == "invalid":
             actions = [{"kind": "blocked", "reason": "jobs_not_directory"}]
+        elif resumable:
+            actions = [{"kind": "resume", "job_id": resumable[0].get("id"),
+                        "stage": resumable[0].get("stage")}]
         elif active:
-            actions = [{"kind": "resume", "job_id": active[0].get("id"),
-                        "stage": active[0].get("stage")}]
+            # Only corrupt active checkpoint(s): load()/active() refuse
+            # them, so neither resume nor an inbox pickup is safe to plan.
+            actions = [{"kind": "blocked", "reason": "corrupt_checkpoint"}]
         elif inbox_summary["state"] == "invalid":
             actions = [{"kind": "blocked", "reason": "inbox_not_directory"}]
         elif inbox_summary["truncated"]:

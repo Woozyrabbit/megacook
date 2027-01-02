@@ -9,6 +9,8 @@ reviewer tests stub the model call and the conftest guard blocks non-loopback
 sockets.
 """
 import json
+import struct
+import zlib
 from pathlib import Path
 
 import pytest
@@ -282,11 +284,21 @@ def test_validate_review_rejects_unverified_with_a_failure():
 # prompt building
 # ---------------------------------------------------------------------------
 
+def _valid_png() -> bytes:
+    def chunk(kind, body):
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00\x00"))
+            + chunk(b"IEND", b""))
+
+
 def _tiny_report(tmp_path, deterministic="PASS", issues=()):
     shots = {}
     for name in ("desktop", "mobile", "desktop_after", "mobile_after"):
         p = tmp_path / f"shot-{name}.png"
-        p.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        p.write_bytes(_valid_png())
         shots[name] = str(p)
     return {
         "url": "http://127.0.0.1:8000/",

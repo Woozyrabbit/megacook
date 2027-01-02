@@ -136,6 +136,18 @@ class ConfigWatcher(threading.Thread):
         must never block the poll loop, and an unbounded read would). Metadata is
         taken with fstat on the same descriptor as the bytes so a poll can never
         pair one file's stat with another file's content.
+
+        The fingerprint is identity, size, mode, owner, link count and
+        content digest, plus the parent directory's identity, mode and
+        owner. mtime/ctime are deliberately excluded: the digest already
+        detects every content change (even same-size with a restored
+        mtime), and timestamps change without any reload-relevant change
+        — a touch, or a chmod to the existing mode by permission/ACL
+        sync — which made an unchanged config spuriously reload on the
+        next poll. But ctime was also the only signal for a chown or a
+        new hardlink, and the reload trust check covers ownership and
+        the parent directory as well as mode, so those fields are carried
+        explicitly instead of via the timestamp.
         """
         fd = -1
         try:
@@ -152,8 +164,11 @@ class ConfigWatcher(threading.Thread):
             if len(data) > MAX_WATCH_BYTES:
                 return None
             digest = hashlib.sha256(data).hexdigest()
-            return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
-                    st.st_mode, digest)
+            parent = os.stat(os.path.dirname(os.path.abspath(self.path)))
+            return (st.st_ino, st.st_size, st.st_mode, st.st_dev,
+                    st.st_uid, st.st_gid, st.st_nlink,
+                    parent.st_dev, parent.st_ino, parent.st_mode,
+                    parent.st_uid, parent.st_gid, digest)
         except OSError:
             return None
         finally:

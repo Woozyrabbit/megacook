@@ -108,14 +108,28 @@ def month_window(now: float, tz: str = "UTC") -> tuple[float, float]:
     return start.timestamp(), end.timestamp()
 
 
+# Cap on an honoured upstream Retry-After: one hour. Values longer than
+# this are treated as malformed (buggy or hostile upstream) and clamped to
+# the cap rather than persisted as a multi-day cooldown that parks a lane.
+MAX_RETRY_AFTER_SECONDS = 3600.0
+
+
 def parse_retry_after(value, now: float) -> float:
+    """Seconds to wait per an upstream Retry-After, or 0.0 if unusable.
+
+    NaN/inf already returned 0.0 so the capped computed backoff applies.
+    Finite values up to one hour are honoured exactly; anything longer is
+    clamped to one hour so a hostile header cannot park a free lane for
+    days or weeks. Past HTTP-dates and unparseable values return 0.0 and
+    fall back to the computed backoff.
+    """
     if value is None:
         return 0.0
     value = str(value).strip()
     try:
         n = float(value)
         if math.isfinite(n):
-            return max(0.0, n)
+            return min(max(0.0, n), MAX_RETRY_AFTER_SECONDS)
         return 0.0
     except ValueError:
         pass
@@ -123,7 +137,10 @@ def parse_retry_after(value, now: float) -> float:
         d = parsedate_to_datetime(value)
         if d.tzinfo is None:
             d = d.replace(tzinfo=ZoneInfo("UTC"))
-        return max(0.0, d.timestamp() - now)
+        seconds = d.timestamp() - now
+        if seconds <= 0:
+            return 0.0
+        return min(seconds, MAX_RETRY_AFTER_SECONDS)
     except (TypeError, ValueError, OverflowError):
         return 0.0
 

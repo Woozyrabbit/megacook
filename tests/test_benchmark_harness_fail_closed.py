@@ -467,3 +467,56 @@ def test_no_external_resources_directory_flood_fails(tmp_path):
     task = {"id": "t", "checks": [{"type": "no_external_resources", "_name": "x"}]}
     [res] = run_bench.run_checks(task, work)
     assert res["ok"] is False and "too many artifact entries" in res["detail"]
+
+
+# --- Cream shepherd: hostile echoes / huge values / linked dirs -------------
+def test_huge_int_min_pass_rate_and_json_int_refused_cleanly(tmp_path):
+    with pytest.raises(run_bench.BenchmarkError):
+        run_bench.run_benchmark(min_pass_rate=10**400)
+    raw = '{"tasks":[{"id":"a","kind":"standard","prompt":"p","input":' \
+          + "9" * 4000 + ',"checks":[{"type":"file_exists","path":"o"}]}]}'
+    with pytest.raises(run_bench.BenchmarkError):
+        run_bench.load_suite(_suite(tmp_path, [], raw=raw))
+
+
+def test_hostile_suite_content_not_echoed_in_errors(tmp_path):
+    secret = "S" * 5000
+    bad = _std(checks=[{"type": "nope", "expected": secret}])
+    with pytest.raises(run_bench.BenchmarkError) as ei:
+        run_bench.load_suite(_suite(tmp_path, [bad]))
+    assert secret not in str(ei.value) and len(str(ei.value)) < 300
+    dup = '{"' + secret + '":1,"' + secret + '":2}'
+    with pytest.raises(run_bench.BenchmarkError) as ei:
+        run_bench._strict_json(dup.encode(), "tasks file")
+    assert secret not in str(ei.value)
+
+
+def test_runner_exception_is_type_only_and_encodable():
+    def bad(task, workdir):
+        raise RuntimeError("planted-secret \ud800 /host/path")
+    result = run_bench.run_benchmark(runner=bad)
+    assert all("planted-secret" not in r.get("error", "") for r in result["tasks"])
+    run_bench.format_table(result).encode("utf-8")
+    json.dumps(result).encode("utf-8")
+
+
+def test_artifact_under_symlinked_dir_inside_workdir_fails(tmp_path):
+    work = tmp_path / "work"
+    (work / "real").mkdir(parents=True)
+    (work / "real" / "index.html").write_text(
+        "<html><body>" + "x" * 200 + "</body></html>", encoding="utf-8")
+    os.symlink("real", work / "link")
+    task = {"id": "t", "checks": [{"type": "html_page", "path": "link/index.html"}]}
+    [res] = run_bench.run_checks(task, work)
+    assert res["ok"] is False and "symlinked directory" in res["detail"]
+
+
+def test_no_external_resources_aggregate_scan_cap(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    for i in range(3):
+        (work / f"f{i}.html").write_text("x" * 100, encoding="utf-8")
+    monkeypatch.setattr(run_bench, "MAX_EXTERNAL_SCAN_BYTES", 150)
+    task = {"id": "t", "checks": [{"type": "no_external_resources"}]}
+    [res] = run_bench.run_checks(task, work)
+    assert res["ok"] is False and "too much artifact text" in res["detail"]
