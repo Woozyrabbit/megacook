@@ -270,6 +270,7 @@ def new_job(request: str, *, repo=None, base=None, base_branch=None, branch=None
         "changed_files": [],
         "tests": {},
         "gates": {},
+        "proof": None,
         "commit": None,
         "pushed": False,
         "pr_url": None,

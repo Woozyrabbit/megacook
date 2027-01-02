@@ -20,6 +20,7 @@ refusing the change).
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -27,7 +28,8 @@ import shlex
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+import tarfile
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .. import secgate as _secgate
@@ -204,7 +206,8 @@ def build_prompt(job: dict, round_no: int, failure_tail: str | None, test_cmd: s
         "- Never run git commit, git push, git checkout, git reset, or any command that "
         "rewrites history or touches a remote.",
         "- Do not add dependencies.",
-        "- Keep existing tests passing and add or update a test that proves the change.",
+        "- Keep existing tests passing and add or update a test that proves the change: "
+        "it must fail on the base code and pass with your change, or the job parks.",
         f"- Verify with: {test_cmd}",
         "- When finished, reply with one short line saying what you changed.",
     ]
@@ -777,6 +780,154 @@ def run_gates(job: dict, store: JobStore, cfg: BuildConfig) -> bool:
     return True
 
 
+# --------------------------------------------------------------------------- G2 proof gate
+
+def _is_proof_test_file(path: str) -> bool:
+    name = Path(path).name
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def proof_error(job: dict, tree: str | None = None) -> str | None:
+    """Why the recorded proof does not authorise commit/push, or None.
+
+    The record is written host-side by run_proof_gate (the worker sandbox
+    cannot reach the checkpoint), and it is bound to the exact staged tree:
+    a tree that changed after the proof ran is a different change.
+    """
+    proof = job.get("proof")
+    if not isinstance(proof, dict) or proof.get("ok") is not True:
+        return "no recorded proof test (fails on main, passes with the change)"
+    if proof.get("change_rc") != 0:
+        return "proof tests do not pass with the change"
+    base_rc = proof.get("base_rc")
+    if not isinstance(base_rc, int) or isinstance(base_rc, bool) or base_rc == 0:
+        return "proof tests do not fail on the base commit"
+    if not proof.get("base_commit") or not proof.get("tree"):
+        return "proof record is incomplete"
+    if tree is not None and proof["tree"] != tree:
+        return "the staged tree changed after the proof gate ran"
+    return None
+
+
+def run_proof_gate(job: dict, store: JobStore, cfg: BuildConfig) -> bool:
+    """G2: no patch stage without a recorded fail-on-main proof.
+
+    Runs cfg.test_cmd on the changed tree (must pass) and on a clean
+    extraction of the base commit with only the changed test files overlaid
+    (must fail).  That covers both shapes of proof: an existing test that
+    fails on main, and a new/updated test that fails against base code.
+    Mandatory: it is not part of cfg.gates and allow_missing_gates does not
+    skip it, so there is no flag that bypasses it.  Missing or invalid proof
+    parks the job with the reason.
+    """
+    wt = Path(job["worktree"])
+    git(wt, "add", "-A")
+    tree = git(wt, "write-tree").stdout.strip()
+    # Always re-derive and re-run: a checkpoint record alone is never
+    # authority on resume (it is unauthenticated JSON), so a forged or
+    # stale record is overwritten by a fresh proof here.
+    base_commit = job.get("base_commit") or ""
+    if not base_commit:
+        proc = git(wt, "rev-parse", cfg.base, check=False)
+        base_commit = proc.stdout.strip() if proc.returncode == 0 else ""
+    # Diff index against base, not git status: on a committed/pushed resume
+    # the status is clean but the change (and its proof tests) still exists.
+    if base_commit:
+        diff = git(wt, "diff", "--cached", "--name-only", "-z", base_commit,
+                   check=False)
+        changed = [f for f in (diff.stdout or "").split("\0") if f
+                   and not any(part in f for part in JUNK_PARTS)
+                   and not f.endswith(".pyc")] if diff.returncode == 0 else []
+    else:
+        changed = changed_files(wt)
+    test_files = [f for f in changed if _is_proof_test_file(f)]
+    record = {"ok": False, "base_commit": base_commit or None,
+              "test_files": test_files, "changed_files": changed,
+              "base_rc": None, "change_rc": None,
+              "test_cmd": cfg.test_cmd, "tree": tree}
+    job["proof"] = record
+
+    def fail(reason: str) -> bool:
+        store.event(job, "proof_failed", reason=reason,
+                    base_rc=record["base_rc"], change_rc=record["change_rc"])
+        park(job, store, f"proof gate: {reason}")
+        return False
+
+    if not base_commit:
+        return fail(f"cannot resolve base ref {cfg.base!r} to prove against")
+    # Test infrastructure can manufacture a false base failure (a conftest
+    # or pytest config that only exists with the change), so a change that
+    # touches it cannot be proven this way and parks instead of passing.
+    infra = [f for f in changed
+             if Path(f).name in ("conftest.py", "pytest.ini", "setup.cfg", "tox.ini")
+             or (f.startswith("tests/") and f.endswith(".py")
+                 and not _is_proof_test_file(f))]
+    if infra:
+        return fail("test infrastructure changed, cannot prove fail-on-main: "
+                    + ", ".join(infra[:5]))
+    # With changed proof tests, run exactly those, host-fixed: cfg.test_cmd
+    # is operator text and cannot safely take appended paths.  Without
+    # them, the proof is the existing suite failing on base (cfg.test_cmd
+    # both legs; a command that passes on base parks, so no bypass).
+    if test_files:
+        proof_cmd = (f"{sys.executable} -m pytest -q -p no:cacheprovider -- "
+                     + " ".join(shlex.quote(f) for f in test_files))
+    else:
+        proof_cmd = cfg.test_cmd
+    record["test_cmd"] = proof_cmd
+    proof_cfg = replace(cfg, test_cmd=proof_cmd)
+    change = run_tests(wt, proof_cfg)
+    record["change_rc"] = change["rc"]
+    if not change["ok"]:
+        return fail(f"tests do not pass with the change (rc {change['rc']})")
+    base_dir = wt.parent / f".proof-{job['id']}"
+    shutil.rmtree(base_dir, ignore_errors=True)
+    base_dir.mkdir(parents=True)
+    try:
+        archive = subprocess.run(
+            ["git", "-C", str(wt), "archive", base_commit],
+            capture_output=True, timeout=300.0, stdin=subprocess.DEVNULL)
+        if archive.returncode != 0:
+            return fail("could not extract the base commit to prove against")
+        with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+            tar.extractall(base_dir, filter="data")
+        for rel in test_files:
+            src, dst = wt / rel, base_dir / rel
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+            else:
+                dst.unlink(missing_ok=True)
+        base = run_tests(base_dir, proof_cfg)
+    except (OSError, subprocess.SubprocessError, tarfile.TarError) as e:
+        return fail(f"could not run proof against base: {str(e)[:200]}")
+    finally:
+        shutil.rmtree(base_dir, ignore_errors=True)
+    record["base_rc"] = base["rc"]
+    tail = (base.get("output_tail") or "").lower()
+    if base["rc"] == 127 or "no tests ran" in tail or "bwrap is not installed" in tail:
+        return fail(f"proof could not run on the base commit (rc {base['rc']})")
+    if base["ok"] or base["rc"] == 0:
+        return fail("no proof test fails on the base commit "
+                    "(add or update a test that fails on main and passes with the change)")
+    if test_files:
+        change_tail = change.get("output_tail") or ""
+        if not re.search(r"\b[1-9]\d* passed\b", change_tail) or \
+                re.search(r"\b(skipped|xfailed|xpassed|deselected)\b", change_tail):
+            return fail("proof tests did not cleanly pass with the change "
+                        "(skipped/xfail/deselected proof does not count)")
+        if base["rc"] not in (1, 2) or not any(
+                f in (base.get("output_tail") or "") for f in test_files):
+            return fail(f"proof failure on base does not name a proof test (rc {base['rc']})")
+    record["ok"] = True
+    job["_proof_verified_tree"] = tree
+    store.event(job, "proof", base_commit=base_commit, base_rc=base["rc"],
+                change_rc=change["rc"], test_files=test_files)
+    _say(cfg, f"{job['id']} proof recorded: fails on base (rc {base['rc']}), "
+              f"passes with change (rc {change['rc']})")
+    return True
+
+
 def commit_job(job: dict, store: JobStore, cfg: BuildConfig) -> str:
     wt = Path(job["worktree"])
     git(wt, "add", "-A")
@@ -799,6 +950,12 @@ def commit_job(job: dict, store: JobStore, cfg: BuildConfig) -> str:
             raise GitError(
                 "the staged tree changed after the security gate scanned it "
                 f"(scanned {scanned[:12]}, now {staged.stdout.strip()[:12]}); refusing to commit")
+    # G2: the patch stage needs the recorded fail-on-main proof, bound to
+    # this exact staged tree.  No flag bypasses this.
+    staged_tree = git(wt, "write-tree", check=False).stdout.strip()
+    err = proof_error(job, staged_tree or None)
+    if err:
+        raise GitError(f"proof gate: {err}; refusing to commit")
     msg = (f"selfbuild({job['id']}): {job_title(job['request'], 72)}\n\n"
            f"{job['request']}\n\n"
            "Built by the megacook self-build service from a plain request.\n")
@@ -817,6 +974,9 @@ def push_job(job: dict, store: JobStore, cfg: BuildConfig) -> None:
     branch = job["branch"]
     if branch in ("main", "master", cfg.base_branch):
         raise GitError(f"refusing to push to protected branch {branch!r}")
+    err = proof_error(job)
+    if err:
+        raise GitError(f"proof gate: {err}; refusing to push")
     proc = git(wt, "push", "-u", cfg.fork_remote, f"HEAD:refs/heads/{branch}", check=False)
     if proc.returncode != 0:
         detail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-400:]
@@ -848,6 +1008,9 @@ def pr_body(job: dict, cfg: BuildConfig) -> str:
         f"- worker rounds: {job.get('rounds')} of {job.get('max_rounds')} "
         f"(models: {models or 'n/a'})",
         f"- commit: `{job.get('commit')}`",
+        f"- proof: fails on base rc {(job.get('proof') or {}).get('base_rc')}, "
+        f"passes with change rc {(job.get('proof') or {}).get('change_rc')} "
+        f"(base `{(job.get('proof') or {}).get('base_commit')}`)",
         "",
         "## Files",
         "",
@@ -1250,6 +1413,7 @@ def run_job(job: dict, store: JobStore, cfg: BuildConfig, worker, *,
     """Drive one job from its checkpoint to PR (or park it with a reason)."""
     if job.get("status") in ("done", "parked", "failed", "dry-run"):
         return job
+    job.pop("_proof_verified_tree", None)  # in-memory only, never from checkpoint
     try:
         if job["stage"] == "queued":
             wt = prepare_worktree(job, store, cfg)
@@ -1265,7 +1429,19 @@ def run_job(job: dict, store: JobStore, cfg: BuildConfig, worker, *,
             if not run_rounds(job, store, cfg, worker):
                 return job
         if job["stage"] == "built":
-            if not run_gates(job, store, cfg):
+            # G2: the proof gate is the commit authority, so a job with no
+            # cfg.gates still has to produce one; routing it through run_gates
+            # would park on the old empty-gates refusal before the proof runs.
+            if cfg.gates:
+                if not run_gates(job, store, cfg):
+                    return job
+            else:
+                job["stage"] = "gated"
+                store.event(job, "gated", gates={})
+        if job["stage"] == "gated":
+            # Mandatory G2 proof, outside cfg.gates: a resumed gated job
+            # with no valid proof record runs it here, before any commit.
+            if not run_proof_gate(job, store, cfg):
                 return job
         if dry_run:
             job["status"] = "dry-run"
@@ -1276,12 +1452,18 @@ def run_job(job: dict, store: JobStore, cfg: BuildConfig, worker, *,
         if job["stage"] == "gated":
             commit_job(job, store, cfg)
         if job["stage"] == "committed":
+            if not job.get("_proof_verified_tree"):
+                if not run_proof_gate(job, store, cfg):
+                    return job
             if not cfg.pr_repo:
                 job["pushed"] = False
                 open_pr(job, store, cfg)
                 return job
             push_job(job, store, cfg)
         if job["stage"] == "pushed":
+            if not job.get("_proof_verified_tree"):
+                if not run_proof_gate(job, store, cfg):
+                    return job
             open_pr(job, store, cfg)
     except WorkerError as e:
         # A worker that cannot even start (missing binary, bwrap absent, bad
